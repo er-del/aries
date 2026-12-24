@@ -500,9 +500,7 @@ pub(in crate::models) async fn load_memory(
     }
     let profile = ctx.memory.profile.clone();
     tokio::task::spawn_blocking(move || {
-        let root = std::env::home_dir()
-            .ok_or(std::io::ErrorKind::NotFound)?
-            .join(".config/aries");
+        let root = crate::config::default_config_dir().ok_or(std::io::ErrorKind::NotFound)?;
         MemoryStore::new(root, &profile)?.load()
     })
     .await

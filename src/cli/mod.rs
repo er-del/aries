@@ -142,7 +142,7 @@ pub enum Command {
     ///
     /// With no configuration file, voice uses Gemini Live when available.
     /// Typed sessions prefer DeepSeek. Set GEMINI_API_KEY or DEEPSEEK_API_KEY
-    /// in your environment or ~/.config/aries/env. The selected model
+    /// in your environment or %LOCALAPPDATA%\Aries\env. The selected model
     /// receives your commands and screen captures when a display is connected.
     #[command(after_help = examples!("run", "run --text-only --prompt \"Describe the active window.\""))]
     Run {

@@ -286,8 +286,8 @@ fn secret(variable: &str) -> Option<SecretValue> {
         .map(SecretValue::new)
         .filter(|s| !s.expose().trim().is_empty())
         .or_else(|| {
-            let home = env::home_dir()?;
-            crate::config::EnvFileStore::new(home.join(".config/aries/env"))
+            let dir = crate::config::default_config_dir()?;
+            crate::config::EnvFileStore::new(dir.join("env"))
                 .lookup(variable)
                 .ok()
                 .flatten()

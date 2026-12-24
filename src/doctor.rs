@@ -7,8 +7,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(target_os = "linux")]
-use aries::desktop::DesktopBackend;
 use aries::{
     config::{AppConfig, CredentialsStore, EnvFileStore},
     desktop::CaptureRequest,
@@ -233,261 +231,15 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     );
 }
 
-#[cfg(target_os = "linux")]
-const DISPLAY_FIX: &str = "xvfb-run -a aries doctor";
-#[cfg(not(target_os = "linux"))]
 const DISPLAY_FIX: &str = "aries run --headless --text-only";
-
-#[cfg(target_os = "linux")]
-fn extensions(report: &mut Report) {
-    use x11rb::protocol::xproto::ConnectionExt;
-    let Ok((conn, _)) = x11rb::connect(None) else {
-        return;
-    };
-    for name in [
-        "RANDR",
-        "MIT-SHM",
-        "XTEST",
-        "XInputExtension",
-        "SHAPE",
-        "RENDER",
-        "XFIXES",
-        "Composite",
-        "XKEYBOARD",
-    ] {
-        let available = conn
-            .query_extension(name.as_bytes())
-            .is_ok_and(|reply| reply.reply().is_ok_and(|r| r.present));
-        report.check(
-            format!("X11 {name}"),
-            available,
-            if available {
-                CheckText::from(DoctorDetailAvailable)
-            } else {
-                CheckText::translated("unavailable on this server", DoctorDetailUnavailable)
-            },
-            DISPLAY_FIX,
-        );
-    }
-}
-
-/// Probe the overlay independently, even if capture needs additional tools.
-#[cfg(target_os = "linux")]
-async fn wayland_display(
-    report: &mut Report,
-    request: CaptureRequest,
-    exclusions: &[String],
-    _wayland_monitor: bool,
-) -> Result<(), super::Error> {
-    use aries::session::Session;
-    report.check(
-        DoctorCheckInputInjection,
-        false,
-        CheckText::translated(
-            "native Wayland is capture-only. Guide cannot click or type",
-            DoctorDetailUnavailable,
-        ),
-        "use --session x11 to drive XWayland windows only",
-    );
-    #[cfg(feature = "wayland")]
-    {
-        use aries::desktop::wayland::CaptureTool;
-        remote_desktop(
-            report,
-            aries::diagnostics::remote_desktop_device_types().await,
-        );
-        wayland_input_monitor(
-            report,
-            _wayland_monitor,
-            aries::desktop::wayland::probe_evdev_monitor,
-        );
-        let shell = aries::desktop::wayland::has_layer_shell();
-        let detail = match shell {
-            Some(true) => {
-                "zwlr_layer_shell_v1 available for a transparent, click-through Guide overlay"
-            }
-            Some(false) => {
-                "no zwlr_layer_shell_v1 — capture + terminal/MCP mode only (typical on stock GNOME)"
-            }
-            None => "could not verify zwlr_layer_shell_v1 on the current compositor",
-        };
-        report.check(
-            "Wayland overlay",
-            shell == Some(true),
-            detail,
-            "use Guide/DryRun preview in the terminal or X11/wlroots for an on-screen overlay",
-        );
-        // Both paths can open a ScreenCast chooser, including KWin's fallback.
-        // Only check prerequisites here, without constructing a capture session.
-        let prerequisite = match CaptureTool::detect() {
-            CaptureTool::Portal => Some((
-                "gst-inspect-1.0",
-                "pipewiresrc",
-                "Check the GStreamer PipeWire plugin",
-            )),
-            CaptureTool::KWin => {
-                let registration = aries::desktop::kwin::inspect_current();
-                report.check(
-                    "KWin desktop entry",
-                    registration.ok,
-                    registration.detail,
-                    registration.fix.unwrap_or_default(),
-                );
-                if registration.ok {
-                    return Ok(());
-                }
-                Some(("spectacle", "--version", "aries register"))
-            }
-            _ => None,
-        };
-        if let Some((program, arg, fix)) = prerequisite {
-            let present = executable(Command::new(program).arg(arg)).await;
-            report.check(
-                CheckText::translated("Wayland capture", CheckCapture)
-                    .with_context(format!("{program} {arg}")),
-                present,
-                CheckText::availability(format!("{program} {arg} (capture not tested)"), present),
-                fix,
-            );
-            return Ok(());
-        }
-    }
-    let fix = "check that grim is installed and the compositor supports screen capture";
-
-    let desktop = match aries::desktop::desktop_for(Session::Wayland) {
-        Ok(desktop) => desktop,
-        Err(e) => {
-            report.check("Wayland capture", false, e.to_string(), fix);
-            return Ok(());
-        }
-    };
-    desktop.configure_exclusions(exclusions)?;
-    let obs = match desktop.observe(request).await {
-        Ok(obs) => obs,
-        Err(e) => {
-            report.check("Wayland capture", false, e.to_string(), fix);
-            return Ok(());
-        }
-    };
-    let via = desktop.capture_backend().unwrap_or("Wayland capture");
-    report.check("Wayland capture", true, format!("via {via}"), "");
-    #[cfg(feature = "wayland")]
-    if let Some(hint) =
-        aries::desktop::wayland::WaylandDesktop::blank_capture_diagnostic(&obs.frame)
-    {
-        report.check(
-            "Wayland image",
-            false,
-            "the captured frame is entirely black",
-            hint,
-        );
-    }
-    for m in &obs.monitors {
-        let b = m.bounds;
-        report.check(
-            CheckText::translated(format!("Monitor {}", m.id), DoctorCheckMonitor)
-                .with_arg("{id}", &m.id),
-            true,
-            format!(
-                "{}x{} at ({}, {}) · {:.2}x{}",
-                b.width,
-                b.height,
-                b.x,
-                b.y,
-                m.scale_factor,
-                if m.primary { " primary" } else { "" }
-            ),
-            "",
-        );
-    }
-    Ok(())
-}
 
 async fn display(
     report: &mut Report,
     hud: overlay::HudOptions,
     request: CaptureRequest,
     exclusions: &[String],
-    _wayland_monitor: bool,
 ) -> Result<(), super::Error> {
-    #[cfg(target_os = "linux")]
-    let (desktop, xwayland) = {
-        use aries::session::{self, Outcome, Session};
-        let xwayland = match session::resolve() {
-            Outcome::Headless => {
-                report.check(
-                    CheckText::translated("DISPLAY", DoctorCheckDisplay).with_context("DISPLAY"),
-                    false,
-                    CheckText::translated(
-                        "unset. Use a graphical session for desktop control.",
-                        DoctorDetailMissing,
-                    ),
-                    DISPLAY_FIX,
-                );
-                return Ok(());
-            }
-            Outcome::Unreachable { reason } => {
-                report.check(DoctorCheckDisplay, false, reason, DISPLAY_FIX);
-                return Ok(());
-            }
-            Outcome::NeedsChoice { reason, .. } => {
-                report.check(
-                    DoctorCheckDisplay,
-                    false,
-                    reason,
-                    "aries doctor --session wayland (or --session x11)",
-                );
-                return Ok(());
-            }
-            Outcome::Unsupported {
-                session,
-                how,
-                reason,
-            } => {
-                report.check(DoctorCheckDisplay, true, format!("{session}, {how}"), "");
-                report.check(
-                    format!("{session} support"),
-                    false,
-                    reason,
-                    "cargo install --locked --features wayland --git https://example.invalid/aries",
-                );
-                return Ok(());
-            }
-            Outcome::Ready {
-                session,
-                how,
-                control,
-            } => {
-                report.check(DoctorCheckDisplay, true, format!("{session}, {how}"), "");
-                if let Some(note) = control.note {
-                    report.check(DoctorCheckDisplayControl, true, note, "");
-                }
-                if control.backend == Session::Wayland {
-                    return wayland_display(report, request, exclusions, _wayland_monitor).await;
-                }
-                session == Session::Wayland && control.backend == Session::X11
-            }
-        };
-        let display = std::env::var("DISPLAY").unwrap_or_default();
-        if display.is_empty() {
-            report.check(
-                "DISPLAY",
-                false,
-                CheckText::translated(
-                    "unset. Use an X11 session for desktop control.",
-                    DoctorDetailMissing,
-                ),
-                DISPLAY_FIX,
-            );
-            return Ok(());
-        }
-        let desktop = aries::desktop::X11Desktop::new()?;
-        report.check("DISPLAY", true, display, "");
-        extensions(report);
-        (desktop, xwayland)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (desktop, xwayland) = (aries::desktop::platform_desktop()?, false);
+    let desktop = aries::desktop::platform_desktop()?;
     desktop.configure_exclusions(exclusions)?;
     let caps = desktop.capabilities();
     let monitoring = caps.physical_input_monitoring
@@ -496,12 +248,7 @@ async fn display(
             Some(None | Some(Err(_)))
         );
     report.check(
-        if cfg!(target_os = "linux") {
-            CheckText::translated("XI2 physical input monitoring", DoctorCheckInputMonitor)
-                .with_context("XI2")
-        } else {
-            CheckText::from(DoctorCheckInputMonitor)
-        },
+        CheckText::from(DoctorCheckInputMonitor),
         monitoring,
         if monitoring {
             DoctorDetailActive
@@ -514,19 +261,11 @@ async fn display(
         DoctorCheckInputInjection,
         caps.input_injection,
         if caps.input_injection {
-            if xwayland {
-                CheckText::from("available for XWayland windows only")
-            } else {
-                CheckText::from(DoctorDetailAvailable)
-            }
+            CheckText::from(DoctorDetailAvailable)
         } else {
             CheckText::from(DoctorDetailUnavailable)
         },
-        if xwayland {
-            "aries doctor --session wayland (or sign in on Xorg)"
-        } else {
-            DISPLAY_FIX
-        },
+        DISPLAY_FIX,
     );
     let obs = desktop.observe(request.clone()).await?;
     for m in &obs.monitors {
@@ -564,18 +303,6 @@ async fn display(
     let requested = overlay.hud_diagnostics().map(|(_, strategy)| strategy);
     let capture = desktop.observe(request).await;
     overlay.restore_after_capture().await?;
-    // The guarded read may have retired a failed MIT-SHM segment.
-    #[cfg(target_os = "linux")]
-    report.check(
-        "X11 capture",
-        true,
-        if desktop.uses_shm() {
-            "via MIT-SHM"
-        } else {
-            "via GetImage"
-        },
-        "",
-    );
     let clean = capture?;
     let diag = overlay.hud_diagnostics();
     let mode = if let Some((scale, strategy)) = diag {
@@ -729,18 +456,6 @@ pub(crate) async fn models(
         url.set_query(None);
         endpoints.insert(url);
     }
-    #[cfg(target_os = "linux")]
-    if audio {
-        for program in ["arecord", "aplay"] {
-            report.check(
-                program,
-                executable(Command::new(program).arg("--version")).await,
-                "voice audio tool",
-                "sudo apt-get install alsa-utils",
-            );
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
     let _ = audio;
     if dexter {
         worker(
@@ -792,12 +507,8 @@ pub(crate) async fn models(
     Ok(())
 }
 
-fn desktop_error_fix(message: &str) -> &'static str {
-    if message.contains("GNOME XWayland") || message.contains("--session wayland") {
-        "aries doctor --session wayland (or sign in on Xorg with --session x11)"
-    } else {
-        DISPLAY_FIX
-    }
+fn desktop_error_fix(_message: &str) -> &'static str {
+    DISPLAY_FIX
 }
 
 pub async fn run_with_options(
@@ -814,15 +525,7 @@ pub async fn run_with_options(
         monitor_id: config.control.monitor_id.clone(),
         ..Default::default()
     };
-    if let Err(e) = display(
-        &mut report,
-        hud,
-        request,
-        &config.privacy.excluded_apps,
-        config.control.wayland_monitor,
-    )
-    .await
-    {
+    if let Err(e) = display(&mut report, hud, request, &config.privacy.excluded_apps).await {
         let message = e.to_string();
         let fix = desktop_error_fix(&message);
         report.check(DoctorCheckDesktop, false, message, fix);
@@ -890,7 +593,7 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{DISPLAY_FIX, Path, Url, desktop_error_fix, local, worker_python};
+    use super::{Path, Url, local, worker_python};
 
     #[test]
     fn worker_python_uses_windows_scripts_and_unix_bin() {
@@ -937,113 +640,4 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    #[test]
-    fn remote_desktop_distinguishes_zero_unknown_bits_and_unavailable_metadata() {
-        use super::{I18nCatalog, Locale, Report, remote_desktop};
-
-        let catalog = I18nCatalog::new(Locale::ZhCn);
-        for (types, english, localized) in [
-            (
-                Some(0),
-                "advertised devices: 0x0 (passive query only)",
-                "报告的设备类型 0x0（仅只读查询）",
-            ),
-            (
-                Some(12),
-                "advertised devices: TOUCHSCREEN, 0x8 (passive query only)",
-                "报告的设备类型 TOUCHSCREEN, 0x8（仅只读查询）",
-            ),
-            (None, "unavailable", "不可用"),
-        ] {
-            let mut report = Report::default();
-            remote_desktop(&mut report, types);
-            let [check] = report.0.as_slice() else {
-                panic!("expected one metadata check")
-            };
-            assert_eq!(check.name.render(catalog), "远程桌面设备查询");
-            assert_eq!(check.detail.render(catalog), localized);
-            let json = serde_json::to_value(check).unwrap();
-            assert_eq!(json["name"], "Remote desktop devices");
-            assert_eq!(json["detail"], english);
-            assert_eq!(json["ok"], types.is_some());
-        }
-    }
-
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
-    #[test]
-    fn wayland_input_monitor_skips_probe_when_disabled_and_reports_readiness() {
-        use super::{Report, io, wayland_input_monitor};
-
-        let mut report = Report::default();
-        wayland_input_monitor(&mut report, false, || {
-            panic!("disabled wayland_monitor must not touch /dev/input")
-        });
-        let [disabled] = report.0.as_slice() else {
-            panic!("expected one check")
-        };
-        let json = serde_json::to_value(disabled).unwrap();
-        assert_eq!(json["name"], "Wayland input monitor");
-        assert_eq!(json["ok"], true);
-        assert!(
-            json["detail"]
-                .as_str()
-                .unwrap()
-                .contains("wayland_monitor = true")
-        );
-        assert!(json["fix"].is_null());
-
-        for (count, expected_word) in [
-            (1, "1 readable evdev device "),
-            (8, "8 readable evdev devices "),
-        ] {
-            let mut report = Report::default();
-            wayland_input_monitor(&mut report, true, || Ok(count));
-            let json = serde_json::to_value(&report.0[0]).unwrap();
-            assert_eq!(json["ok"], true);
-            assert!(json["detail"].as_str().unwrap().contains(expected_word));
-            assert!(json["fix"].is_null());
-        }
-
-        let mut report = Report::default();
-        wayland_input_monitor(&mut report, true, || {
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        });
-        let json = serde_json::to_value(&report.0[0]).unwrap();
-        assert_eq!(json["ok"], false);
-        assert!(
-            json["detail"]
-                .as_str()
-                .unwrap()
-                .starts_with("Wayland evdev:")
-        );
-        assert!(json["fix"].as_str().unwrap().contains("input group"));
-
-        let mut report = Report::default();
-        wayland_input_monitor(&mut report, true, || {
-            Err(io::Error::other("no verified evdev Escape key"))
-        });
-        let json = serde_json::to_value(&report.0[0]).unwrap();
-        assert_eq!(json["ok"], false);
-        assert!(
-            json["detail"]
-                .as_str()
-                .unwrap()
-                .contains("no verified evdev Escape key")
-        );
-        assert!(
-            json["fix"]
-                .as_str()
-                .unwrap()
-                .contains("wayland_monitor = false")
-        );
-    }
-
-    #[test]
-    fn gnome_masked_root_error_avoids_xvfb_suggestion() {
-        let masked = desktop_error_fix("GNOME XWayland returned a blank desktop.");
-        assert!(!masked.contains("xvfb-run"));
-        assert!(masked.contains("--session wayland"));
-        assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
-    }
 }
