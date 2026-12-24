@@ -112,17 +112,25 @@ where
         {
             req = req.bearer_auth(key);
         }
+        if let Some(timeout) = backoff.request_timeout {
+            req = req.timeout(timeout);
+        }
 
         let response = req
             .send()
             .await
             .map_err(|e| ModelError::Transport(format!("Request to {} failed: {e}", target.name)))?;
 
-        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        if matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        ) {
             if retries >= backoff.max_retries {
                 return Err(ModelError::Transport(format!(
-                    "Rate limited by {} after {} retries",
-                    target.name, retries
+                    "Transient HTTP {} from {} after {} retries",
+                    response.status().as_u16(),
+                    target.name,
+                    retries
                 )));
             }
             let retry_after: Option<Duration> = response

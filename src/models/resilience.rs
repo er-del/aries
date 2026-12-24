@@ -17,6 +17,7 @@ pub struct BackoffPolicy {
     pub max_retries: usize,
     pub base_delay: Duration,
     pub max_delay: Duration,
+    pub request_timeout: Option<Duration>,
 }
 
 impl Default for BackoffPolicy {
@@ -25,6 +26,7 @@ impl Default for BackoffPolicy {
             max_retries: 3,
             base_delay: Duration::from_millis(250),
             max_delay: Duration::from_secs(10),
+            request_timeout: Some(Duration::from_secs(45)),
         }
     }
 }
@@ -181,6 +183,7 @@ mod tests {
             max_retries: 3,
             base_delay: Duration::from_millis(100),
             max_delay: Duration::from_secs(2),
+            ..Default::default()
         };
         assert_eq!(policy.delay_for(0, None), Duration::from_millis(100));
         assert_eq!(policy.delay_for(1, None), Duration::from_millis(200));

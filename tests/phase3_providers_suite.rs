@@ -238,6 +238,7 @@ async fn retries_on_429_rate_limit_with_backoff() {
         max_retries: 2,
         base_delay: Duration::from_millis(10),
         max_delay: Duration::from_millis(100),
+        ..Default::default()
     };
 
     let mut emitted = 0usize;
@@ -305,6 +306,7 @@ async fn failover_hosted_to_hosted_works_and_local_to_hosted_is_blocked_without_
         max_retries: 0,
         base_delay: Duration::from_millis(5),
         max_delay: Duration::from_millis(50),
+        ..Default::default()
     };
 
     // 1. Hosted -> hosted failover succeeds.
@@ -410,4 +412,148 @@ fn models_registry_and_screenshot_disclosure_end_to_end() {
     assert!(prompt.contains("gemini"));
     consent.acknowledge("gemini").unwrap();
     assert!(consent.disclosure_needed("gemini", ProviderHosting::Hosted).is_none());
+}
+
+#[tokio::test]
+async fn failover_triggers_on_503_and_timeout() {
+    // Primary returns 503 on first connection, then hangs on second connection.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_task = tokio::spawn(async move {
+        let (mut sock1, _) = primary_listener.accept().await.unwrap();
+        read_http_request(&mut sock1).await;
+        sock1
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let (mut sock2, _) = primary_listener.accept().await.unwrap();
+        read_http_request(&mut sock2).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secondary_addr = secondary_listener.local_addr().unwrap();
+    let secondary_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = secondary_listener.accept().await.unwrap();
+            read_http_request(&mut sock).await;
+            let body = format!("{}\ndata: [DONE]\n\n", sse_chunk("minimize\n"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let policy = FailoverPolicy::new(FailoverTarget {
+        name: "primary-flaky".into(),
+        base_url: format!("http://{primary_addr}/v1"),
+        model: "p".into(),
+        hosting: ProviderHosting::Hosted,
+    })
+    .with_secondary(FailoverTarget {
+        name: "backup-ok".into(),
+        base_url: format!("http://{secondary_addr}/v1"),
+        model: "s".into(),
+        hosting: ProviderHosting::Hosted,
+    });
+    let backoff = BackoffPolicy {
+        max_retries: 0,
+        base_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(20),
+        request_timeout: Some(Duration::from_millis(120)),
+    };
+
+    // 1. HTTP 503 fails over.
+    let s1 = stream_commands_with_resilience(
+        &client,
+        &policy,
+        &backoff,
+        None,
+        "test",
+        (None, None),
+        CoordinateSpace::Pixels,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(s1.failed_over);
+    assert_eq!(s1.provider_used, "backup-ok");
+
+    // 2. Request timeout fails over.
+    let s2 = stream_commands_with_resilience(
+        &client,
+        &policy,
+        &backoff,
+        None,
+        "test",
+        (None, None),
+        CoordinateSpace::Pixels,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(s2.failed_over);
+    assert_eq!(s2.provider_used, "backup-ok");
+
+    primary_task.abort();
+    secondary_task.abort();
+}
+
+#[test]
+fn keys_import_uses_isolated_prefix_and_deletes_only_when_all_verify() {
+    use aries::{
+        cli::dispatch_keys_import,
+        config::{CredManStore, CredentialsStore},
+    };
+
+    let prefix = format!("AriesTest-{}/", uuid::Uuid::new_v4());
+    let store = CredManStore::new(prefix);
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing key case: file MUST be kept.
+    let partial_env = dir.path().join("partial.env");
+    std::fs::write(
+        &partial_env,
+        "GEMINI_API_KEY=fake_gem_1\nOPENROUTER_API_KEY=fake_or_1\n",
+    )
+    .unwrap();
+    let res = dispatch_keys_import(&store, &partial_env).unwrap();
+    assert_eq!(res["all_verified"], false);
+    assert_eq!(res["file_deleted"], false);
+    assert!(partial_env.exists(), "partial .env must not be deleted");
+    let rendered = res.to_string();
+    assert!(!rendered.contains("fake_gem_1"));
+    assert!(!rendered.contains("fake_or_1"));
+
+    // All 3 fake keys present: all verify and file is deleted.
+    let full_env = dir.path().join("full.env");
+    std::fs::write(
+        &full_env,
+        "GEMINI_API_KEY=\"fake_gem_2\"\nexport OPENROUTER_API_KEY='fake_or_2'\nNVIDIA_API_KEY=fake_nv_2\n",
+    )
+    .unwrap();
+    let res2 = dispatch_keys_import(&store, &full_env).unwrap();
+    assert_eq!(res2["all_verified"], true);
+    assert_eq!(res2["file_deleted"], true);
+    assert!(!full_env.exists(), "verified .env must be deleted");
+    let rendered2 = res2.to_string();
+    assert!(!rendered2.contains("fake_gem_2"));
+    assert!(!rendered2.contains("fake_or_2"));
+    assert!(!rendered2.contains("fake_nv_2"));
+
+    assert_eq!(store.lookup("GEMINI_API_KEY").unwrap().unwrap().expose(), "fake_gem_2");
+    assert_eq!(store.lookup("OPENROUTER_API_KEY").unwrap().unwrap().expose(), "fake_or_2");
+    assert_eq!(store.lookup("NVIDIA_API_KEY").unwrap().unwrap().expose(), "fake_nv_2");
+
+    // Clean up test credentials only.
+    for name in ["GEMINI_API_KEY", "OPENROUTER_API_KEY", "NVIDIA_API_KEY"] {
+        store.remove(name).unwrap();
+    }
 }

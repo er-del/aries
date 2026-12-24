@@ -547,7 +547,10 @@ pub async fn run(
         .join("env");
     let all_routes =
         all_routes || std::env::var("ARIES_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
-    let store = EnvFileStore::new(path);
+    let store = aries::config::LayeredCredentialsStore::new(
+        aries::config::CredManStore::default(),
+        EnvFileStore::new(path),
+    );
     if auth {
         let selected = selected_providers(config, all_routes)?;
         let mut report = Report::default();

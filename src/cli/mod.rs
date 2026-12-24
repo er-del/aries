@@ -101,6 +101,9 @@ pub enum Command {
     /// Manage the private credentials file.
     #[command(subcommand)]
     Credential(CredentialCommand),
+    /// Import provider API keys into Windows Credential Manager.
+    #[command(subcommand)]
+    Keys(KeysCommand),
     /// Open the terminal console.
     Ui,
     #[command(subcommand)]
@@ -279,6 +282,16 @@ pub enum ProviderCommand {
         name: String,
         #[arg(long, value_parser = ["speech", "brain", "decide", "motor", "verify"])]
         role: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum KeysCommand {
+    /// Import GEMINI_API_KEY, OPENROUTER_API_KEY, and NVIDIA_API_KEY from a .env file
+    /// into Windows Credential Manager, verify readback, and delete the file only if all verify.
+    Import {
+        /// Path to the .env file to import.
+        path: PathBuf,
     },
 }
 
@@ -644,6 +657,6 @@ pub async fn dispatch_self_check(
 mod management;
 pub use management::{
     DaemonProcess, ManagementError, StartupCode, StartupFailure, StartupStage, dispatch_config,
-    dispatch_credentials, dispatch_credentials_credman, dispatch_daemon, dispatch_management,
-    dispatch_provider, ipc_error_exit, ipc_output,
+    dispatch_credentials, dispatch_credentials_credman, dispatch_daemon, dispatch_keys_import,
+    dispatch_management, dispatch_provider, ipc_error_exit, ipc_output,
 };

@@ -6,31 +6,31 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 - Windows-only Rust crate ported from DeskDive; 31 integration suites ported; `cargo test --lib` 536 passed; release build clean.
 
 ## Phase 2: Instant commands, warm UIA worker, 4-tier UI memory — DONE (`2f45720`)
-- Freefall-derived `src/instant/` & `src/grammar/`, warm `--aries-uia-worker`, `src/memory/` 4-tier store/resolver, wired into `ControlHandle::command()`.
+- Freefall-derived `src/instant/` & `src/grammar/`, warm `--aries-uia-worker`, `src/memory/` 4-tier store/resolver.
 - Verified: 549 lib tests, 32/32 integration suites, live test window (`uia_selector` 48.9 ms repeat, `direct` 48 ms wall, 0 model calls).
 
-## Phase 3: Providers — DONE (`03055a9` + live Gemini verification)
+## Phase 3: Providers & pre-Phase-4 checks — DONE (`03055a9`, `406e4d5`, plus this commit)
 
 ### Done
-- Docs-verified registry in [config/models.toml](config/models.toml) + [src/models/registry.rs](src/models/registry.rs) (Gemini, OpenRouter, Groq, Cloudflare Workers AI, NVIDIA NIM, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek).
-- Windows Credential Manager store in [src/config/credman.rs](src/config/credman.rs) (`CredManStore`, `LayeredCredentialsStore`, `read_secret_hidden`) wired into `aries credential` (`src/cli/management.rs`), runtime `launch()` (`src/main.rs`), and `src/models/routing.rs`.
-- [src/models/resilience.rs](src/models/resilience.rs): `BackoffPolicy` (exponential + `Retry-After`), `FailoverPolicy` (refuses local→hosted without consent), and `ScreenshotConsent`.
-- [src/models/stream_exec.rs](src/models/stream_exec.rs): incremental SSE reader emitting each command as soon as its line completes, handling partial lines, malformed chunks, 429 retries, and opt-in failover.
-- Added [tests/phase3_providers_suite.rs](tests/phase3_providers_suite.rs) (local mock HTTP server).
+- [config/models.toml](config/models.toml) + [src/models/registry.rs](src/models/registry.rs): docs-verified registry (Gemini, OpenRouter, Groq, Cloudflare Workers AI, NVIDIA NIM, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek).
+- [src/config/credman.rs](src/config/credman.rs): Windows Credential Manager (`CredManStore`, `LayeredCredentialsStore`, `read_secret_hidden`) wired into `aries credential`, `aries doctor` ([src/doctor.rs](src/doctor.rs)), runtime `launch()` ([src/main.rs](src/main.rs)), and [src/models/routing.rs](src/models/routing.rs).
+- `aries keys import <path>` ([src/cli/management.rs](src/cli/management.rs)): imports `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY` into Credential Manager, verifies readback, deletes file only if all three verify, prints names/status only. Never opened user's `.env`.
+- [src/models/resilience.rs](src/models/resilience.rs) & [src/models/stream_exec.rs](src/models/stream_exec.rs): `BackoffPolicy` (exponential + `Retry-After` + `request_timeout`), HTTP `503`/timeout retry & failover, `FailoverPolicy` (refuses local→hosted without consent), `ScreenshotConsent`, immediate line emit.
+- Live text requests (keys from Credential Manager, never printed/logged):
+  - Gemini (`gemini-3.5-flash-lite`): `OK` (`5,731 ms`).
+  - OpenRouter (`openrouter/free` → `recursive/flint-v1.1:free`): HTTP `200` (`2,517 ms`).
+  - NVIDIA NIM (`nvidia/nemotron-3.5-super-vl-120b-a12b`): `OK` (`975 ms`); `qwen/qwen4-35b-a3b` timed out (30s) and hit HTTP 503 once.
+- Not live-tested (no keys added): Groq, Cloudflare Workers AI, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek.
 
-### Not done / untested
-- Providers not live-tested (no keys added): OpenRouter, Groq, Cloudflare Workers AI, NVIDIA NIM, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek.
-- Full `aries run` end-to-end live turn paused on physical input hooks during active desktop use; live find-save-repeat used a scratch harness reading `Aries/GEMINI_API_KEY` from Credential Manager and saving/replaying `ui_memory.json`.
-- `gemini-3.8-flash` timed out / returned transient HTTP 503 during the image test; `gemini-3.5-flash-lite` succeeded.
-- Phase 4+: Ask/Full permission modes & `Ctrl+Alt+S` stop hotkey, Slint UI & SVG logo, skill/voice/benchmarks/cleanup.
+### Real bugs found & open before Phase 4
+- **UI memory write-back missing on Brain tool calls:** Running `target\release\aries.exe run --text-only --headless --dev --config gemini_lite_live.toml` against `"Aries Live Test Window"` (empty UI memory) clicked `"Target Button"` via Gemini (`clicks=1`), **then made a 2nd model call on repeat** (`clicks=2`, `stream=2 generation=3`; no `ui_memory.json` or `resolution_log.jsonl` written).
+- `surface_loopback_suite`: `ipc::gate_02_evaluator_escalates` & `local::gate_02_evaluator_escalates` failed (`policy_unavailable`); `gate_30` failed during full run and passed on rerun.
 
 ### How each item was verified
-- `cargo test --lib -- credman registry resilience` → `15 passed` (`0.14s`).
-- `cargo test --test phase3_providers_suite` → `5 passed` (`0.03s`): immediate emit, partial/malformed lines, 429 retry, hosted→hosted failover, local→hosted consent block, `models.toml` + screenshot disclosure.
-- `cargo clippy --lib --bins --test phase3_providers_suite -- -D warnings` → exit `0`.
-- `cargo build --release` → exit `0` (`3m 44s` after `LayeredCredentialsStore` fix).
-- Live Gemini text request (`gemini-3.8-flash`, key from `Aries/GEMINI_API_KEY`, never printed) → `OK` (`12s`).
-- Live isolated `"Aries Live Test Window"` test (empty UI memory → `gemini-3.5-flash-lite` returned `click 493 538` norm1000 → `(207,140)`, `clicks=1`, `model_calls=1`, `7,286 ms`; repeat from saved `ui_memory.json` → `clicks=2`, `model_calls=0`, `379 ms`).
+- `cargo test --test phase3_providers_suite` → **7 passed** (`0.38s`): immediate emit, partial/malformed lines, 429 retry, hosted→hosted failover, local→hosted consent block, 503 + timeout failover, `keys import` with fake keys on isolated prefix.
+- `cargo build --release` → exit `0` (`4m 22s`).
+- `cargo test --lib` → **554 passed, 0 failed, 5 ignored** (`26.91s`).
+- Sequential integration suites (`tests/*.rs`) → **32/33 passed**; failed: `surface_loopback_suite` (2 `gate_02` failures on rerun; `gate_30` passed on rerun).
 
 ### Next step
-Start a new conversation with `Do prompts/phase-4.md` (Ask/Full permission modes, global stop hotkey `Ctrl+Alt+S`, and takeover).
+Do not start Phase 4 yet until user reviews the two open items (Brain click → `ui_memory.json` write-back, and `surface_loopback_suite` `gate_02`).

@@ -451,3 +451,92 @@ pub fn dispatch_credentials_credman(
         }
     }
 }
+
+pub const IMPORT_KEY_NAMES: [&str; 3] = [
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "NVIDIA_API_KEY",
+];
+
+fn parse_env_value(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let body = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+    let (key, raw_val) = body.split_once('=')?;
+    let key = key.trim();
+    let val = raw_val.trim();
+    let val = match val.chars().next() {
+        Some(q @ ('"' | '\'')) => val[1..].strip_suffix(q).unwrap_or(val),
+        _ => val,
+    };
+    Some((key, val))
+}
+
+/// Imports `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, and `NVIDIA_API_KEY` from `path`
+/// into Windows Credential Manager, reads each one back to verify, and deletes `path`
+/// only when all three keys are present and verified. Never prints or logs secret values.
+pub fn dispatch_keys_import(
+    store: &crate::config::CredManStore,
+    path: &Path,
+) -> Result<Value, ModelError> {
+    use std::collections::BTreeMap;
+    use zeroize::Zeroizing;
+
+    let content = Zeroizing::new(
+        std::fs::read_to_string(path)
+            .map_err(|e| ModelError::Unavailable(format!("Cannot read env file ({})", e.kind())))?,
+    );
+
+    let mut parsed: BTreeMap<&str, &str> = BTreeMap::new();
+    for line in content.lines() {
+        if let Some((key, val)) = parse_env_value(line)
+            && IMPORT_KEY_NAMES.contains(&key)
+            && !val.trim().is_empty()
+        {
+            parsed.insert(key, val);
+        }
+    }
+
+    let mut results = Vec::with_capacity(IMPORT_KEY_NAMES.len());
+    let mut all_verified = true;
+
+    for name in IMPORT_KEY_NAMES {
+        let status = match parsed.get(name) {
+            None => {
+                all_verified = false;
+                "missing"
+            }
+            Some(&raw) => {
+                let secret = SecretValue::new(raw);
+                match store.store(name, &secret) {
+                    Err(_) => {
+                        all_verified = false;
+                        "save_failed"
+                    }
+                    Ok(()) => match store.lookup(name) {
+                        Ok(Some(read_back)) if read_back.expose() == secret.expose() => "verified",
+                        _ => {
+                            all_verified = false;
+                            "verify_failed"
+                        }
+                    },
+                }
+            }
+        };
+        results.push(json!({ "name": name, "status": status }));
+    }
+
+    let file_deleted = if all_verified {
+        std::fs::remove_file(path).is_ok()
+    } else {
+        false
+    };
+
+    Ok(json!({
+        "keys": results,
+        "all_verified": all_verified,
+        "file_deleted": file_deleted,
+    }))
+}

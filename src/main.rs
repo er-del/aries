@@ -8,7 +8,8 @@ use aries::cli::{StartupCode, StartupFailure, StartupStage};
 use aries::{
     audio, bench,
     cli::{
-        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, bare_command, dispatch_config,
+        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, KeysCommand, bare_command,
+        dispatch_config,
         dispatch_management, dispatch_provider,
         dispatch_session, ipc_output, machine_error,
         print_result_localized,
@@ -992,6 +993,28 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                 cli.json,
                 output_locale(&cli),
             )?;
+            return Ok(());
+        }
+        Some(Command::Keys(KeysCommand::Import { path })) => {
+            let store = aries::config::CredManStore::default();
+            let result = aries::cli::dispatch_keys_import(&store, &path)?;
+            if cli.json {
+                print_result_localized(&result, true, output_locale(&cli))?;
+            } else {
+                if let Some(entries) = result["keys"].as_array() {
+                    for entry in entries {
+                        let name = entry["name"].as_str().unwrap_or("?");
+                        let status = entry["status"].as_str().unwrap_or("?");
+                        println!("{name}: {status}");
+                    }
+                }
+                let deleted = result["file_deleted"].as_bool().unwrap_or(false);
+                if deleted {
+                    println!("All keys verified. Deleted {}", path.display());
+                } else {
+                    println!("Not all keys verified. Kept {}", path.display());
+                }
+            }
             return Ok(());
         }
         Some(Command::Config(action)) => {
