@@ -1,0 +1,19 @@
+# Reference source projects (never commit)
+reference/
+
+# Rust build outputs
+target/
+**/target/
+
+# Local runtime data & secrets
+.env
+*.local.toml
+*.key
+*.pem
+
+# IDE / OS noise
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.log
