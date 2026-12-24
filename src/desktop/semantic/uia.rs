@@ -4,15 +4,15 @@
 #[cfg(windows)]
 use std::process::ExitCode;
 use std::{
-    io::{self, BufRead, Write},
-    path::PathBuf,
+    io::{self, BufRead, Read, Write},
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -23,14 +23,37 @@ use crate::{
         semantic::{SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits},
     },
     subprocess::{
-        HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
+        Helper, HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
     },
     surface::SurfaceBindingRef,
 };
 
 const HELPER_ARG: &str = "--aries-uia-helper";
+const WORKER_ARG: &str = "--aries-uia-worker";
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+const WORKER_CALL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Saved UI Automation selector used for Tier-2 target resolution.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiaSelector {
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_class: Option<String>,
+    pub control_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+}
+
+/// Result of resolving a [`UiaSelector`] against the live UI Automation tree.
+/// A protected (password) element always omits `rect`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectorMatch {
+    pub rect: Option<Rect>,
+    pub protected: bool,
+}
 
 // A host embedding the library might not dispatch the private helper switch.
 // Only advertise UIA when the executable installed the pre-CLI handler.
@@ -55,6 +78,11 @@ enum Query {
         #[serde(with = "Limits")]
         limits: SnapshotLimits,
     },
+    FindSelector {
+        selector: UiaSelector,
+        hwnd: Option<usize>,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +92,7 @@ enum Reply {
         protected: bool,
     },
     Snapshot(SemanticSnapshot),
+    Selector(Option<SelectorMatch>),
     Unavailable(EntryReason),
 }
 
@@ -97,12 +126,100 @@ impl Reply {
 struct Client {
     executable: &'static PathBuf,
     clock_origin: Instant,
+    worker: Arc<Mutex<Option<Box<dyn Helper>>>>,
+}
+
+/// Persistent Job-Object-supervised UIA worker client that keeps COM and
+/// `CUIAutomation` warm across queries, restarting once if the worker exits or hangs.
+pub struct WarmUiaClient {
+    executable: &'static PathBuf,
+    worker: Mutex<Option<Box<dyn Helper>>>,
+}
+
+impl WarmUiaClient {
+    pub fn try_new() -> Option<Self> {
+        Some(Self {
+            executable: HELPER_EXE.get()?,
+            worker: Mutex::new(None),
+        })
+    }
+
+    pub async fn find_selector(
+        &self,
+        selector: UiaSelector,
+        hwnd: Option<usize>,
+        timeout: Duration,
+    ) -> Result<Option<SelectorMatch>, DesktopError> {
+        let query = Query::FindSelector {
+            selector,
+            hwnd,
+            timeout_ms: timeout.as_millis().clamp(1, 5_000) as u64,
+        };
+        let (_, reply) = warm_query(self.executable, &self.worker, &query, timeout).await?;
+        match reply {
+            Reply::Selector(found) => Ok(found),
+            Reply::Unavailable(reason) => Err(DesktopError::Unavailable(format!(
+                "UIA selector: {reason:?}"
+            ))),
+            _ => Err(transport_error(HelperError::Io)),
+        }
+    }
+}
+
+async fn warm_query(
+    executable: &'static Path,
+    slot: &Mutex<Option<Box<dyn Helper>>>,
+    query: &Query,
+    timeout: Duration,
+) -> Result<(u64, Reply), DesktopError> {
+    let request = serde_json::to_vec(query).map_err(|_| transport_error(HelperError::Io))?;
+    let mut guard = slot.lock().await;
+    for attempt in 0..2 {
+        if guard.is_none() {
+            let mut config = HelperConfig::new(
+                HelperKind::SemanticWorker,
+                executable.to_path_buf(),
+                MAX_REQUEST,
+                MAX_REPLY,
+            );
+            config.args.push(WORKER_ARG.into());
+            config.timeout = timeout.max(WORKER_CALL_TIMEOUT);
+            let helper = OsSupervisor
+                .spawn(config, CancellationToken::new())
+                .await
+                .map_err(transport_error)?;
+            *guard = Some(helper);
+        }
+        let helper = guard.as_ref().unwrap();
+        let outcome = async {
+            helper.send(request.clone()).await?;
+            helper.receive().await
+        }
+        .await;
+        match outcome {
+            Ok(bytes) => {
+                let decoded: (u64, Reply) =
+                    serde_json::from_slice(&bytes).map_err(|_| transport_error(HelperError::Io))?;
+                return Ok(decoded);
+            }
+            Err(err) => {
+                if let Some(dead) = guard.take() {
+                    dead.cancel();
+                }
+                if attempt == 1 {
+                    return Err(transport_error(err));
+                }
+            }
+        }
+    }
+    Err(transport_error(HelperError::Io))
 }
 
 pub(super) fn provider(clock_origin: Instant) -> Option<Arc<dyn SemanticProvider>> {
     Some(Arc::new(Client {
         executable: HELPER_EXE.get()?,
         clock_origin,
+        worker: Arc::new(Mutex::new(None)),
     }))
 }
 
@@ -119,30 +236,18 @@ fn transport_error(error: HelperError) -> DesktopError {
 impl Client {
     async fn query(&self, mut query: Query) -> Result<(u64, Reply), DesktopError> {
         let started = Instant::now();
-        let (kind, timeout) = match &query {
-            Query::FocusedEntry => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
-            Query::Snapshot { limits, .. } => (HelperKind::SemanticSnapshot, limits.timeout),
+        let timeout = match &query {
+            Query::FocusedEntry => STATELESS_TIMEOUT,
+            Query::Snapshot { limits, .. } => limits.timeout,
+            Query::FindSelector { timeout_ms, .. } => Duration::from_millis(*timeout_ms),
         };
-        let mut config = HelperConfig::new(kind, self.executable.clone(), MAX_REQUEST, MAX_REPLY);
-        config.args.push(HELPER_ARG.into());
-        config.timeout = timeout;
-        let helper = OsSupervisor
-            .spawn(config, CancellationToken::new())
-            .await
-            .map_err(transport_error)?;
         if let Query::Snapshot { limits, .. } = &mut query {
             // Leave room for the bounded reply before the supervisor's hard stop.
             let remaining = timeout.saturating_sub(started.elapsed());
             limits.timeout = remaining - remaining / 10;
         }
-        let request = serde_json::to_vec(&query).map_err(|_| transport_error(HelperError::Io))?;
-        // A conservative local sampling epoch just before handoff. The child
-        // measures only its own elapsed time. Never compare process Instants.
         let base_us = self.clock_origin.elapsed().as_micros() as u64;
-        helper.send(request).await.map_err(transport_error)?;
-        let bytes = helper.receive().await.map_err(transport_error)?;
-        let (offset_us, reply): (u64, Reply) =
-            serde_json::from_slice(&bytes).map_err(|_| transport_error(HelperError::Io))?;
+        let (offset_us, reply) = warm_query(self.executable, &self.worker, &query, timeout).await?;
         Ok((base_us.saturating_add(offset_us), reply))
     }
 }
@@ -186,19 +291,64 @@ impl SemanticProvider for Client {
 }
 
 /// Call before CLI parsing, settings or runtime startup. Return the exit code
-/// immediately for a helper, otherwise register this executable for the session.
+/// immediately for a helper/worker, otherwise register this executable for the session.
 #[cfg(windows)]
 pub fn try_run_helper() -> Option<ExitCode> {
-    if !std::env::args_os().skip(1).eq([HELPER_ARG]) {
-        let _ = HELPER_EXE.set(std::env::current_exe().ok()?);
-        return None;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == HELPER_ARG {
+        return Some(
+            match serve(io::stdin().lock(), io::stdout().lock(), native::query) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            },
+        );
     }
-    Some(
-        match serve(io::stdin().lock(), io::stdout().lock(), native::query) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        },
-    )
+    if args.len() == 1 && args[0] == WORKER_ARG {
+        return Some(
+            match serve_worker(io::stdin().lock(), io::stdout().lock()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            },
+        );
+    }
+    let _ = HELPER_EXE.set(std::env::current_exe().ok()?);
+    None
+}
+
+#[cfg(windows)]
+fn serve_worker(input: impl Read, output: impl Write) -> io::Result<()> {
+    native::serve_warm(input, output)
+}
+
+#[allow(dead_code)]
+fn serve_framed(
+    mut input: impl Read,
+    mut output: impl Write,
+    mut run: impl FnMut(Query) -> (u64, Reply),
+) -> io::Result<()> {
+    let mut len_buf = [0u8; 4];
+    loop {
+        match input.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        let size = u32::from_be_bytes(len_buf) as usize;
+        if size == 0 || size > MAX_REQUEST {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut req = vec![0u8; size];
+        input.read_exact(&mut req)?;
+        let query: Query = serde_json::from_slice(&req)?;
+        let reply = run(query);
+        let bytes = serde_json::to_vec(&reply)?;
+        if bytes.len() > MAX_REPLY || bytes.len() > u32::MAX as usize {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        output.write_all(&(bytes.len() as u32).to_be_bytes())?;
+        output.write_all(&bytes)?;
+        output.flush()?;
+    }
 }
 
 fn serve(
@@ -282,8 +432,19 @@ mod native {
         }
     }
 
+    pub(super) fn serve_warm(input: impl Read, output: impl Write) -> io::Result<()> {
+        // Initialize COM and UIAutomation once for the lifetime of the warm worker.
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+            return Err(io::Error::other("CoInitializeEx failed"));
+        }
+        let _apartment = Apartment;
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| io::Error::other(e.to_string()))?;
+        serve_framed(input, output, |request| dispatch(&uia, request))
+    }
+
     pub(super) fn query(request: Query) -> (u64, Reply) {
-        let started = Instant::now();
         // All COM references die on this thread before CoUninitialize.
         if let Err(error) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
             return (0, Reply::Unavailable(reason(error)));
@@ -294,24 +455,149 @@ mod native {
                 Ok(uia) => uia,
                 Err(error) => return (0, Reply::Unavailable(reason(error))),
             };
+        dispatch(&uia, request)
+    }
+
+    fn dispatch(uia: &IUIAutomation, request: Query) -> (u64, Reply) {
+        let started = Instant::now();
         let sampled = started.elapsed().as_micros() as u64;
         let reply = match request {
-            Query::FocusedEntry => focused_entry(&uia),
+            Query::FocusedEntry => focused_entry(uia),
             Query::Snapshot {
                 binding,
                 topology_revision,
                 excluded_apps,
                 limits,
             } => snapshot(
-                &uia,
+                uia,
                 started,
                 binding,
                 topology_revision,
                 &excluded_apps,
                 limits,
             ),
+            Query::FindSelector {
+                selector,
+                hwnd,
+                timeout_ms,
+            } => find_selector(
+                uia,
+                started,
+                &selector,
+                hwnd,
+                Duration::from_millis(timeout_ms.clamp(1, 5_000)),
+            ),
         };
         (sampled, reply.unwrap_or_else(Reply::Unavailable))
+    }
+
+    fn find_selector(
+        uia: &IUIAutomation,
+        started: Instant,
+        selector: &UiaSelector,
+        hwnd: Option<usize>,
+        timeout: Duration,
+    ) -> Result<Reply, EntryReason> {
+        let target_hwnd = if let Some(raw) = hwnd {
+            raw as *mut core::ffi::c_void
+        } else {
+            win32::foreground_identity()
+                .map(|(h, _)| h)
+                .ok_or(EntryReason::NoValue)?
+        };
+        let root = unsafe { uia.ElementFromHandle(HWND(target_hwnd)) }.map_err(reason)?;
+        let walker = unsafe { uia.RawViewWalker() }.map_err(reason)?;
+        let want_type = selector.control_type.trim().to_ascii_lowercase();
+        let want_name = selector
+            .name
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let want_id = selector
+            .automation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let deadline = started + timeout;
+        let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
+        let mut visited = 0usize;
+        const MAX_VISITED: usize = 2048;
+        const MAX_DEPTH: usize = 16;
+
+        while let Some((el, depth)) = stack.pop() {
+            if Instant::now() >= deadline {
+                return Err(EntryReason::Timeout);
+            }
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            let password = boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline);
+            if password == Ok(true) {
+                // Never inspect name/bounds or descend into a password field.
+                continue;
+            }
+            let control_type = unsafe { el.CurrentLocalizedControlType() }
+                .map(|s| s.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let auto_id = unsafe { el.CurrentAutomationId() }
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let type_ok = want_type.is_empty() || control_type == want_type;
+            let id_ok = want_id.is_none_or(|id| auto_id == id);
+            if type_ok && id_ok {
+                let name_ok = match &want_name {
+                    None => true,
+                    Some(expected) => unsafe { el.CurrentName() }
+                        .ok()
+                        .is_some_and(|n| n.to_string().trim().to_ascii_lowercase() == *expected),
+                };
+                if name_ok && (want_id.is_some() || want_name.is_some()) {
+                    // Re-verify IsPassword before returning bounds.
+                    if boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline)
+                        == Ok(true)
+                    {
+                        return Ok(Reply::Selector(Some(SelectorMatch {
+                            rect: None,
+                            protected: true,
+                        })));
+                    }
+                    let rect = unsafe { el.CurrentBoundingRectangle() }
+                        .ok()
+                        .filter(|r| r.left < r.right && r.top < r.bottom)
+                        .map(|r| Rect {
+                            x: r.left,
+                            y: r.top,
+                            width: r.right.abs_diff(r.left),
+                            height: r.bottom.abs_diff(r.top),
+                        });
+                    return Ok(Reply::Selector(Some(SelectorMatch {
+                        rect,
+                        protected: false,
+                    })));
+                }
+            }
+            if depth < MAX_DEPTH
+                && let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) }
+            {
+                let mut children = Vec::new();
+                loop {
+                    if Instant::now() >= deadline {
+                        return Err(EntryReason::Timeout);
+                    }
+                    children.push(child.clone());
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+                for c in children.into_iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
+        }
+        Ok(Reply::Selector(None))
     }
 
     fn snapshot(
@@ -590,6 +876,61 @@ mod tests {
         ));
         // The unit test harness has no pre-CLI helper dispatcher.
         assert!(provider(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn warm_worker_serves_multiple_framed_requests_on_one_stream() {
+        let mut wire_in = Vec::new();
+        for q in [
+            Query::FocusedEntry,
+            Query::FindSelector {
+                selector: UiaSelector {
+                    app: "TestApp".into(),
+                    window_class: Some("TestClass".into()),
+                    control_type: "button".into(),
+                    name: Some("Save".into()),
+                    automation_id: Some("btnSave".into()),
+                },
+                hwnd: None,
+                timeout_ms: 100,
+            },
+        ] {
+            let bytes = serde_json::to_vec(&q).unwrap();
+            wire_in.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            wire_in.extend_from_slice(&bytes);
+        }
+        let mut wire_out = Vec::new();
+        let mut calls = 0u64;
+        serve_framed(wire_in.as_slice(), &mut wire_out, |q| {
+            calls += 1;
+            match q {
+                Query::FocusedEntry => (calls, Reply::Unavailable(EntryReason::Unsupported)),
+                Query::FindSelector { .. } => (
+                    calls,
+                    Reply::Selector(Some(SelectorMatch {
+                        rect: Some(Rect {
+                            x: 10,
+                            y: 20,
+                            width: 80,
+                            height: 30,
+                        }),
+                        protected: false,
+                    })),
+                ),
+                _ => panic!("unexpected query"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        let mut cursor = wire_out.as_slice();
+        for expected in 1u64..=2 {
+            let len = u32::from_be_bytes(cursor[..4].try_into().unwrap()) as usize;
+            let (offset, _reply): (u64, Reply) =
+                serde_json::from_slice(&cursor[4..4 + len]).unwrap();
+            assert_eq!(offset, expected);
+            cursor = &cursor[4 + len..];
+        }
+        assert!(cursor.is_empty());
     }
 
     #[test]

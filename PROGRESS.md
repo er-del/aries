@@ -33,5 +33,43 @@
   - `target\release\aries.exe self-check --json` → exit `0` (`1,799.7 ms`, `capture_excluded: true, captured: true, hud_visible: true, monitor_healthy: true`)
 - Brand check across non-`reference/` non-`target/` files: zero `deskdive`/`lymvista` hits in `src/`, `Cargo.toml`, or `build.rs` (only notices, planning/prompt files, and binary `tests/fixtures/tls/localhost.der`).
 
+## Phase 1 leftovers — DONE (`617697b`)
+
+### Done
+- Removed dead Linux branches, `#[cfg(feature = "wayland")]` gates, and `https://example.invalid/aries` placeholder from [src/doctor.rs](src/doctor.rs).
+- Fixed two real leftover `.config/aries` bugs uncovered by ported tests: [src/models/brain/history.rs](src/models/brain/history.rs) and [src/models/routing.rs](src/models/routing.rs) now use `default_config_dir()` (`%LOCALAPPDATA%\Aries`), plus doc/copy updates in `src/cli/mod.rs` and `src/ui_copy.rs`.
+- Added [aries.example.toml](aries.example.toml) (renamed from DeskDive's example config) and ported 31 Windows-relevant integration test suites + `tests/fixtures/{fault,stress,surface}/` from `reference/DeskDive/tests/`.
+- Updated hardcoded `.config/aries` paths + `LOCALAPPDATA` env in `host_suite`, `issue1_gemini_suite`, `models_brain_suite`, and `logging_suite`.
+- Verified `cargo clippy --all-targets -- -D warnings` passes cleanly.
+
+### Skipped from `reference/DeskDive/tests/` (and why)
+- Linux/macOS/installer: `native_linux_suite.rs`, `native_macos_suite.rs`, `cli_print_config_session.rs`, `platform_suite.rs`, `supervised_suite.rs`, `installer_*.rs` (5 files).
+- Dropped features (`recording`, `tui`, `acp`/`uplink`): `recording_suite.rs`, `tui_suite.rs`, `cli_suite.rs`, `contracts_suite.rs`, `daemon_suite.rs`, `fault_matrix_suite.rs`, `hud_overlay_suite.rs`, `q3_replay_suite.rs`, `sensory_fluidity_suite.rs`, `native_win32_suite.rs` (references `RecordingState` / `hud_snapshot::for_recording`).
+- Inside ported suites: 5 macOS `AXSecureTextField` tests in `safety_v04_suite.rs`, 1 recording test in `memory_suite.rs`, 1 TUI test in `telemetry_i18n_suite.rs`, 1 ACP test in `logging_suite.rs`.
+
+## Phase 2: Instant commands, warm UIA worker, and 4-tier UI memory — DONE (pending live test window approval)
+
+### Done
+- Ported Freefall-derived instant command grammar in [src/instant/](src/instant/) (`mod.rs`, `keys.rs`, `open_links.rs`): scroll (notches/pages/15 s `again` & `a little more`), tabs, zoom, browser-guarded shortcuts (`find`, `back`, `forward`, `reload`, `new tab`, `close tab`), `undo`, `press <chord>`, `click`/`double`/`right click`, `type`, `open <app|url>`, `minimize`, `close`, polite prefix stripping, and tasky guard.
+- Ported Freefall-derived streaming line parser (`LineParser`, `norm1000`↔pixel, element refs `#N`, smart-quote/bullet/fence stripping) and `StreamGuard` (dedup/reorder/divergence halt) in [src/grammar/](src/grammar/).
+- Added persistent warm UIA worker (`--aries-uia-worker`) in [src/desktop/semantic/uia.rs](src/desktop/semantic/uia.rs) using Job-Object-supervised `HelperKind::SemanticWorker` in [src/subprocess/mod.rs](src/subprocess/mod.rs) (u32be length-prefixed framing, COM + `CUIAutomation` initialized once, per-call timeout, auto-restart once on error/exit, `UiaSelector` lookup checking `UIA_IsPasswordPropertyId` before reading name/bounds).
+- Added Win32 direct/metadata helpers on `Win32Desktop` in [src/desktop/win32.rs](src/desktop/win32.rs) and [src/desktop/win32/focus.rs](src/desktop/win32/focus.rs): `minimize_window` (`SW_MINIMIZE`), `close_window` (`WM_CLOSE`), `window_class`, `window_dpi`, `app_version` (exe size+mtime fingerprint), and `system_uses_light_theme`.
+- Built versioned 4-tier UI memory in [src/memory/](src/memory/) (`store.rs`, `resolver.rs`, `mod.rs`):
+  - Persists to `%LOCALAPPDATA%\Aries\ui_memory.json` with `format_version = 1`, v0→v1 migration, atomic temp-sibling write, future-version rejection, delete/export APIs.
+  - Resolution order: `Direct` → `UiaSelector` → `SavedPosition` (nearest window corner + `app_version`/`dpi`/`theme` + 32×32 XXH3/8×8-luma patch check) → `Model` (via `BrainModelLookup` wrapping DeskDive's `Brain` + `StreamGuard` + `LineParser`).
+  - Password fields are unconditionally refused from saving and discarded if encountered.
+  - Stale entries are discarded without clicking the wrong spot and refound via the model.
+  - Every resolution emits a `tracing::info!` event and appends a JSONL record (`step`, `model_calls`, `discarded_stale`, `verified`, `elapsed_us`) to `%LOCALAPPDATA%\Aries\resolution_log.jsonl`.
+
+### Not done
+- Live run against a test window (not executed — awaiting user approval before moving mouse/typing on real desktop).
+- Phase 3+: `config/models.toml` & Credential Manager, Ask/Full permission modes & `Ctrl+Alt+S` stop hotkey, Slint UI & SVG logo, skill/voice/benchmarks/cleanup.
+
+### How each item was verified
+- Phase 1 leftovers (`617697b`): 31 ported integration suites ran (11 initial path/example failures fixed and re-verified passing; `models_brain_suite::paused_reload_replaces_retained_memory_before_the_first_http_and_realtime_request` passed after fixing `history.rs`).
+- Unit tests: `cargo test --lib` → `549 passed; 0 failed; 5 ignored` (`27.27s`), covering instant grammar, streaming parser, `StreamGuard`, warm worker framed multi-request loop, zero-model-call repeats, move/resize survival, stale discard without misclick, password refusal, and v0→v1 migration.
+- Clippy: `cargo clippy --all-targets -- -D warnings` → exit `0` (0 warnings).
+- Release build (thin LTO, 16 CGU): `cargo build --release` → exit `0` (`5m 10s`, `20,528,128 B` / `19.577 MiB`).
+
 ### Next step
-Start a new conversation with `Do prompts/phase-2.md` (instant commands, streaming parser + `StreamGuard`, and 4-tier UI memory).
+Approve the live test-window run to finish Phase 2 verification, or start a new conversation for Phase 3 (`prompts/phase-3.md`).

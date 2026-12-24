@@ -31,8 +31,15 @@ pub const TEARDOWN_GRACE: Duration = Duration::from_millis(100);
 pub enum HelperKind {
     SemanticEntry,
     SemanticSnapshot,
+    SemanticWorker,
     PolicyEvaluator,
     ExternalSurface,
+}
+
+impl HelperKind {
+    fn is_persistent(self) -> bool {
+        matches!(self, Self::ExternalSurface | Self::SemanticWorker)
+    }
 }
 
 #[derive(Clone)]
@@ -279,7 +286,7 @@ fn supervise(
         session: session.clone(),
         input: input.clone(),
         replies: Mutex::new(rx),
-        adapter: config.kind == HelperKind::ExternalSurface,
+        adapter: config.kind.is_persistent(),
         max_input: config.max_input_bytes,
         timeout: config.timeout,
     };
@@ -302,7 +309,7 @@ fn pump(
     mut stdout: PipeReader,
     replies: &mpsc::Sender<Vec<u8>>,
 ) -> Result<(), HelperError> {
-    let adapter = config.kind == HelperKind::ExternalSurface;
+    let adapter = config.kind.is_persistent();
     let mut startup = true;
     let mut complete = false;
     let mut record = Vec::new();

@@ -97,6 +97,36 @@ impl Win32Desktop {
     pub async fn launch_app(&self, target: &str) -> Result<(), DesktopError> {
         self.launcher.launch(target).await
     }
+
+    /// Minimize a window directly via Win32 `SW_MINIMIZE` without clicking its title bar button.
+    pub fn minimize_window(id: &str) -> Result<(), DesktopError> {
+        focus::minimize_window(id)
+    }
+
+    /// Request a graceful window close via Win32 `WM_CLOSE`.
+    pub fn close_window(id: &str) -> Result<(), DesktopError> {
+        focus::close_window(id)
+    }
+
+    /// Return the Win32 window class name for a window handle id.
+    pub fn window_class(id: &str) -> Option<String> {
+        focus::window_class_by_id(id)
+    }
+
+    /// Return the effective DPI for a window handle id (96 at 100%).
+    pub fn window_dpi(id: &str) -> Option<u32> {
+        focus::window_dpi_by_id(id)
+    }
+
+    /// Return a lightweight app version fingerprint (executable size + mtime).
+    pub fn app_version(id: &str) -> Option<String> {
+        focus::app_version_by_id(id)
+    }
+
+    /// Return whether the Windows window background color appears light.
+    pub fn system_uses_light_theme() -> bool {
+        focus::system_uses_light_theme()
+    }
 }
 
 static APP_LAUNCHER: OnceLock<launcher::Launcher> = OnceLock::new();

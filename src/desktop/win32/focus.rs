@@ -10,14 +10,21 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
-    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{COLOR_WINDOW, GetSysColor},
+    },
     System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
-    UI::WindowsAndMessaging::{
-        EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
+    UI::{
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::{
+            EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW,
+            GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE,
+            SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
+        },
     },
 };
 
@@ -58,7 +65,7 @@ fn process_id(hwnd: HWND) -> Option<u32> {
     (thread != 0 && pid != 0).then_some(pid)
 }
 
-fn process_name(pid: u32) -> Option<String> {
+fn process_image_path(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
@@ -72,8 +79,77 @@ fn process_name(pid: u32) -> Option<String> {
     if ok == 0 || len == 0 {
         return None;
     }
-    let full_path = String::from_utf16(&buffer[..len as usize]).ok()?;
-    executable_basename(&full_path)
+    String::from_utf16(&buffer[..len as usize]).ok()
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    executable_basename(&process_image_path(pid)?)
+}
+
+/// Minimize a window directly via Win32 without clicking its title bar button.
+pub(crate) fn minimize_window(id: &str) -> Result<(), DesktopError> {
+    let raw = parse_hwnd_id(id)
+        .ok_or_else(|| DesktopError::InvalidInput(format!("invalid window id {id:?}")))?;
+    let hwnd = raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return Err(DesktopError::Backend(format!("window {id} is no longer open")));
+        }
+        if ShowWindowAsync(hwnd, SW_MINIMIZE) == 0 {
+            return Err(DesktopError::Backend(format!("ShowWindowAsync(SW_MINIMIZE) failed for {id}")));
+        }
+    }
+    Ok(())
+}
+
+/// Request a graceful window close via `WM_CLOSE` without clicking the close button.
+pub(crate) fn close_window(id: &str) -> Result<(), DesktopError> {
+    let raw = parse_hwnd_id(id)
+        .ok_or_else(|| DesktopError::InvalidInput(format!("invalid window id {id:?}")))?;
+    let hwnd = raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return Err(DesktopError::Backend(format!("window {id} is no longer open")));
+        }
+        if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
+            return Err(DesktopError::Backend(format!("PostMessageW(WM_CLOSE) failed for {id}")));
+        }
+    }
+    Ok(())
+}
+
+/// Win32 window class name for a window id.
+pub(crate) fn window_class_by_id(id: &str) -> Option<String> {
+    window_class(parse_hwnd_id(id)? as HWND)
+}
+
+/// Effective DPI for a window id (96 at 100% scaling).
+pub(crate) fn window_dpi_by_id(id: &str) -> Option<u32> {
+    let dpi = unsafe { GetDpiForWindow(parse_hwnd_id(id)? as HWND) };
+    (dpi > 0).then_some(dpi)
+}
+
+/// Lightweight version fingerprint (executable size and mtime) for invalidating saved coordinates on app updates.
+pub(crate) fn app_version_by_id(id: &str) -> Option<String> {
+    let pid = process_id(parse_hwnd_id(id)? as HWND)?;
+    let path = process_image_path(pid)?;
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_s = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(format!("{}:{mtime_s}", meta.len()))
+}
+
+/// Approximate system light/dark polarity via `GetSysColor(COLOR_WINDOW)` luminance (zero-spawn, no registry).
+pub(crate) fn system_uses_light_theme() -> bool {
+    let color = unsafe { GetSysColor(COLOR_WINDOW) };
+    let r = color & 0xFF;
+    let g = (color >> 8) & 0xFF;
+    let b = (color >> 16) & 0xFF;
+    (r * 299 + g * 587 + b * 114) / 1000 >= 128
 }
 
 fn process_start(pid: u32) -> Option<String> {
