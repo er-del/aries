@@ -133,9 +133,17 @@ Alternative option considered: splitting `aries-core` / `aries-win32` / `aries-u
 
 ---
 
-## 5. Questions for You (before Phase 1 / Phase 3 / Phase 5)
+## 5. Decided Requirements (approved before Phase 1)
 
-1. **Phase 1 scope:** Keep `recording/` (Media Foundation H.264) and `uplink`/`acp`, or drop both in Phase 1 to shrink compile time and binary size? *(Recommendation: drop both; Aries spec doesn't ask for screen recording or ACP uplinks.)*
-2. **Global hotkeys:** Any preferred defaults for (a) opening the Command Bar (e.g., `Alt+Space` or `Ctrl+Shift+Space`) and (b) global Stop hotkey (e.g., `Double-Esc` plus `Ctrl+Shift+Escape` or `Ctrl+Alt+S`)?
-3. **Slint accent & first-run provider:** Any preferred accent color, and which free provider do you want featured first in first-run onboarding (e.g., Google Gemini or Groq/OpenRouter)?
-4. **Elevated windows / UIA:** Confirming Aries runs non-admin (standard user) and reports UAC/elevated blocks plainly, as specified.
+1. **Scope:** Drop `recording/` (Media Foundation H.264) and `uplink`/`acp` (plus `tui/`, Linux, macOS).
+2. **Global hotkeys (both configurable):**
+   - Open Command Bar: `Ctrl+Alt+Space`
+   - Global Stop: double `Esc` **and** `Ctrl+Alt+S`
+3. **Theme & first run:** Use the **Windows accent color**. Show **Google Gemini** first in onboarding, with a clear data-use notice.
+4. **Privilege model:** Run non-admin (standard user) and report elevated/UAC blocks plainly.
+5. **Full mode & hard block (Phase 4):** Full mode never prompts. The **only** hard block is piping a download straight into a shell (do **not** block PowerShell as a whole).
+6. **Build & test profiles:**
+   - `profile.release`: `lto = "thin"`, `codegen-units = 16`, `opt-level = "s"` (fast release builds while developing).
+   - `profile.dist`: inherits `release`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` (for benchmarks and final releases).
+   - Run tests in the **debug** profile (`cargo test`).
+7. **Known DeskDive failure to fix:** Root-cause and fix `overlay::win32::tests::scroll_registration_returns_only_with_the_acknowledged_review` without weakening or ignoring it.
