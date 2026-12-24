@@ -96,6 +96,39 @@ impl CredentialsStore for CredManStore {
     }
 }
 
+/// Resolves credentials from env vars first, then Windows Credential Manager,
+/// then an optional legacy `EnvFileStore` fallback. Writes/deletes go to Credential Manager.
+pub struct LayeredCredentialsStore {
+    credman: CredManStore,
+    fallback: super::EnvFileStore,
+}
+
+impl LayeredCredentialsStore {
+    pub fn new(credman: CredManStore, fallback: super::EnvFileStore) -> Self {
+        Self { credman, fallback }
+    }
+}
+
+impl CredentialsStore for LayeredCredentialsStore {
+    fn resolve(
+        &self,
+        provider: &ProviderConfig,
+    ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
+        match self.credman.resolve(provider) {
+            Err(ModelError::MissingEnv { .. }) => self.fallback.resolve(provider),
+            other => other,
+        }
+    }
+
+    fn store(&self, name: &str, value: &SecretValue) -> Result<(), ModelError> {
+        self.credman.store(name, value)
+    }
+
+    fn remove(&self, name: &str) -> Result<(), ModelError> {
+        self.credman.remove(name)
+    }
+}
+
 /// Reads a secret from an interactive Windows console with echo disabled.
 /// Returns a `Zeroizing<String>` so the buffer is wiped when dropped.
 pub fn read_secret_hidden(prompt: &str) -> io::Result<Zeroizing<String>> {

@@ -160,7 +160,7 @@ fn desktop_claim(app: &AppConfig) -> Result<Option<DesktopClaim>, Error> {
 /// supervise local work while an optional cloud route is unconfigured.
 fn configure_host_roles(
     app: &mut AppConfig,
-    store: &EnvFileStore,
+    store: &dyn CredentialsStore,
     mcp: bool,
 ) -> Result<(), ModelError> {
     if mcp {
@@ -206,7 +206,7 @@ fn configure_host_roles(
 
 fn bind_runtime(
     app: &AppConfig,
-    store: &EnvFileStore,
+    store: &dyn CredentialsStore,
     ledger: Arc<JsonlLedger>,
 ) -> Result<(ModelBundle, ControlRuntime, DecisionPlan), ModelError> {
     let plan = RoutePlan::resolve(app, &Catalog::builtin())?;
@@ -262,7 +262,10 @@ async fn launch(
     let local = !attached && !matches!(command, Command::Bench { gui: false, .. });
     let claim = if local { desktop_claim(&app)? } else { None };
     let root = default_config_dir().ok_or("Home directory unavailable")?;
-    let store = EnvFileStore::new(root.join("env"));
+    let store = aries::config::LayeredCredentialsStore::new(
+        aries::config::CredManStore::default(),
+        EnvFileStore::new(root.join("env")),
+    );
     let mcp = matches!(command, Command::Mcp { .. });
     if resident || mcp {
         configure_host_roles(&mut app, &store, mcp)?;
