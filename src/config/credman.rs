@@ -17,6 +17,14 @@ use crate::models::ModelError;
 
 pub const DEFAULT_TARGET_PREFIX: &str = "Aries/";
 
+/// Returns true when tests have opted out of reading the user's real Credential Manager entries.
+/// Real `aries.exe` (without `ARIES_DISABLE_CREDMAN=1`) is unaffected.
+pub fn credman_disabled() -> bool {
+    cfg!(test)
+        || std::env::var_os("ARIES_DISABLE_CREDMAN")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Stores secrets in Windows Credential Manager (`CRED_TYPE_GENERIC`).
 pub struct CredManStore {
     prefix: String,
@@ -40,12 +48,22 @@ impl CredManStore {
         Ok(format!("{}{name}", self.prefix))
     }
 
+    fn is_blocked_default(&self) -> bool {
+        self.prefix == DEFAULT_TARGET_PREFIX && credman_disabled()
+    }
+
     pub fn lookup(&self, name: &str) -> Result<Option<SecretValue>, ModelError> {
+        if self.is_blocked_default() {
+            return Ok(None);
+        }
         let target = self.target(name)?;
         cred_read(&target)
     }
 
     pub fn names(&self) -> Result<Vec<String>, ModelError> {
+        if self.is_blocked_default() {
+            return Ok(Vec::new());
+        }
         cred_enumerate(&self.prefix)
     }
 }

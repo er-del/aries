@@ -557,3 +557,61 @@ fn keys_import_uses_isolated_prefix_and_deletes_only_when_all_verify() {
         store.remove(name).unwrap();
     }
 }
+
+#[test]
+fn isolation_guard_blocks_default_credman_and_redirects_memory_including_spawned_exe() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mem_dir = tmp.path().join("mem");
+    std::fs::create_dir_all(&mem_dir).unwrap();
+
+    // Child process check so env vars never race with parallel tests in this binary.
+    if std::env::var_os("ARIES_ISO_CHILD").is_some() {
+        let default_store = aries::config::CredManStore::default();
+        assert!(default_store.names().unwrap().is_empty());
+        assert!(default_store.lookup("GEMINI_API_KEY").unwrap().is_none());
+        assert!(!aries::models::routing::credential_present("GEMINI_API_KEY"));
+
+        // Isolated test prefix STILL works when ARIES_DISABLE_CREDMAN=1.
+        use aries::config::CredentialsStore;
+        let test_store =
+            aries::config::CredManStore::new(format!("AriesTest-{}/", uuid::Uuid::new_v4()));
+        test_store
+            .store("TEST_ONLY", &aries::config::SecretValue::new("dummy"))
+            .unwrap();
+        assert!(test_store.lookup("TEST_ONLY").unwrap().is_some());
+        test_store.remove("TEST_ONLY").unwrap();
+
+        // UI memory resolves strictly to ARIES_UI_MEMORY_DIR.
+        let resolved = aries::memory::UiMemoryStore::default_dir().unwrap();
+        assert_eq!(resolved, std::path::PathBuf::from(std::env::var_os("ARIES_UI_MEMORY_DIR").unwrap()));
+        return;
+    }
+
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "isolation_guard_blocks_default_credman_and_redirects_memory_including_spawned_exe",
+            "--test-threads=1",
+        ])
+        .env("ARIES_ISO_CHILD", "1")
+        .env("ARIES_DISABLE_CREDMAN", "1")
+        .env("ARIES_UI_MEMORY_DIR", &mem_dir)
+        .env_remove("GEMINI_API_KEY")
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolation child check failed");
+
+    // Also verify a spawned aries.exe binary respects ARIES_DISABLE_CREDMAN=1.
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_aries"));
+    let out = Command::new(exe)
+        .args(["credential", "list", "--json"])
+        .env("ARIES_DISABLE_CREDMAN", "1")
+        .env("ARIES_UI_MEMORY_DIR", &mem_dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "aries credential list failed");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["credentials"], serde_json::json!([]));
+}
