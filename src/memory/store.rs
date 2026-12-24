@@ -369,6 +369,9 @@ impl UiMemoryStore {
         if let Some(dir) = std::env::var_os("ARIES_UI_MEMORY_DIR").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(dir));
         }
+        if cfg!(test) {
+            return None;
+        }
         crate::config::default_config_dir()
     }
 

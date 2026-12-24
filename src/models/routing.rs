@@ -286,7 +286,7 @@ fn secret(variable: &str) -> Option<SecretValue> {
         .map(SecretValue::new)
         .filter(|s| !s.expose().trim().is_empty())
         .or_else(|| {
-            if std::env::var_os("ARIES_DISABLE_CREDMAN").is_some() {
+            if cfg!(test) || std::env::var_os("ARIES_DISABLE_CREDMAN").is_some() {
                 return None;
             }
             crate::config::CredManStore::default()

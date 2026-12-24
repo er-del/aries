@@ -107,6 +107,7 @@ async fn real_command_path_routes_instant_and_saved_memory_with_zero_model_calls
 
     let cfg = ControlConfig {
         execution_mode: ExecutionMode::Standard,
+        ui_memory_enabled: true,
         ..ControlConfig::default()
     };
     // Brain is disabled — proving neither command makes a model call.
@@ -298,6 +299,7 @@ async fn verified_model_click_saves_to_memory_and_repeat_uses_zero_model_calls()
 
     let cfg = ControlConfig {
         execution_mode: ExecutionMode::Standard,
+        ui_memory_enabled: true,
         ..ControlConfig::default()
     };
     let control = start_control(
@@ -489,6 +491,7 @@ async fn two_click_command_saves_nothing() {
     let control = start_control(
         ControlConfig {
             execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
             ..ControlConfig::default()
         },
         desktop,
@@ -620,6 +623,7 @@ async fn unconfirmed_or_failed_click_saves_nothing() {
     let control = start_control(
         ControlConfig {
             execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
             ..ControlConfig::default()
         },
         desktop,
@@ -751,6 +755,7 @@ async fn password_field_click_is_never_saved() {
     let control = start_control(
         ControlConfig {
             execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
             ..ControlConfig::default()
         },
         desktop,
@@ -882,6 +887,7 @@ async fn describe_the_draft_saves_nothing_even_if_it_clicks() {
     let control = start_control(
         ControlConfig {
             execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
             ..ControlConfig::default()
         },
         desktop,
@@ -904,5 +910,168 @@ async fn describe_the_draft_saves_nothing_even_if_it_clicks() {
         store.load().unwrap().entries.is_empty(),
         "descriptive phrase 'describe the draft' must NOT be saved even if it clicks"
     );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_click_command_preserves_earlier_saved_entry() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use aries::{
+        control::{Action, CommandOrigin, Envelope, Update},
+        desktop::{MouseButton, NormPoint},
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Output, Target, Verdict,
+            Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("multi_click_command_preserves_earlier_saved_entry") else {
+        return;
+    };
+
+    struct ScriptedBrain {
+        phase: Arc<AtomicU8>,
+    }
+    impl Brain for ScriptedBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            let phase = Arc::clone(&self.phase);
+            Box::pin(stream::unfold(
+                (input, ctx, phase, 0u8, None::<u64>),
+                |(mut input, ctx, phase, sent, mut oid)| async move {
+                    let current = phase.load(Ordering::SeqCst);
+                    let max_clicks = if current == 0 { 1 } else { 2 };
+                    if sent >= max_clicks {
+                        return None;
+                    }
+                    if sent == 0 {
+                        let mut saw_text = false;
+                        while let Some(ev) = input.next().await {
+                            match ev {
+                                BrainInput::Text(_) => saw_text = true,
+                                BrainInput::Observation { observation, .. } => {
+                                    oid = Some(observation.observation_id);
+                                }
+                                _ => {}
+                            }
+                            if saw_text && oid.is_some() {
+                                break;
+                            }
+                        }
+                    } else {
+                        while let Some(ev) = input.next().await {
+                            if matches!(ev, BrainInput::ToolResult { .. }) {
+                                break;
+                            }
+                        }
+                    }
+                    let obs_id = oid?;
+                    let idx = sent + 1;
+                    let pt = if idx == 1 {
+                        (450.0 / 1280.0, 340.0 / 720.0)
+                    } else {
+                        (475.0 / 1280.0, 355.0 / 720.0)
+                    };
+                    Some((
+                        Ok(BrainEvent::Update {
+                            envelope: Envelope {
+                                session_id: ctx.session_id.clone(),
+                                generation_id: ctx.generation_id,
+                                seq: u64::from(current) * 10 + u64::from(idx),
+                                command_id: format!("p{current}-c{idx}"),
+                                observation_id: Some(obs_id),
+                                scene_revision: 1,
+                            },
+                            update: Update::Ready(Action::Click {
+                                target: Target::Point(NormPoint { x: pt.0, y: pt.1 }),
+                                button: MouseButton::Left,
+                                count: 1,
+                            }),
+                        }),
+                        (input, ctx, phase, idx, oid),
+                    ))
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+        }
+    }
+
+    let phase = Arc::new(AtomicU8::new(0));
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(ScriptedBrain {
+        phase: Arc::clone(&phase),
+    });
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    // 1. Single confirmed click saves an entry.
+    let outcome1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("step 1 timed out")
+    .unwrap();
+    assert_eq!(outcome1, aries::control::CommandOutcome::Completed);
+    let saved_before = store.load().unwrap().entries;
+    assert_eq!(saved_before.len(), 1);
+    let earlier_id = saved_before[0].id.clone();
+
+    // 2. Subsequent multi-click command must NOT save itself AND must NOT delete the earlier entry.
+    phase.store(1, Ordering::SeqCst);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "open menu and pick".into()),
+    )
+    .await
+    .expect("step 2 timed out")
+    .unwrap();
+
+    let saved_after = store.load().unwrap().entries;
+    assert_eq!(saved_after.len(), 1, "earlier entry must still exist");
+    assert_eq!(saved_after[0].id, earlier_id);
+    assert_eq!(saved_after[0].phrase, "click save button");
     control.stop().await.unwrap();
 }

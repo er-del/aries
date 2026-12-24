@@ -878,7 +878,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
             },
-            ui_memory_enabled: true,
+            ui_memory_enabled: false,
         }
     }
 }

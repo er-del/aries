@@ -9,26 +9,27 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 - Freefall-derived `src/instant/` & `src/grammar/`, warm `--aries-uia-worker`, `src/memory/` 4-tier store/resolver.
 - Verified: 549 lib tests, 32/32 integration suites, live test window (`uia_selector` 48.9 ms repeat, `direct` 48 ms wall, 0 model calls).
 
-## Phase 3: Providers & pre-Phase-4 fixes — DONE (`03055a9`, `406e4d5`, `f10ffc2`, plus this commit)
+## Phase 3: Providers & pre-Phase-4 fixes — DONE (`03055a9`, `406e4d5`, `f10ffc2`, `f34de8e`, `6c5d61b`, plus this commit)
 
 ### Done
-- [config/models.toml](config/models.toml) + [src/models/registry.rs](src/models/registry.rs): docs-verified registry (Gemini, OpenRouter, Groq, Cloudflare Workers AI, NVIDIA NIM, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek).
-- [src/config/credman.rs](src/config/credman.rs): Windows Credential Manager (`CredManStore`, `LayeredCredentialsStore`, `read_secret_hidden`) wired into `aries credential`, `aries doctor`, runtime `launch()`, and `routing.rs` (with `ARIES_DISABLE_CREDMAN` guard for tests).
-- `aries keys import <path>` ([src/cli/management.rs](src/cli/management.rs)): verified with fake keys on isolated prefix; never opened user's `.env`.
+- [config/models.toml](config/models.toml) + [src/models/registry.rs](src/models/registry.rs): docs-verified registry (Gemini, OpenRouter, Groq, Cloudflare, NVIDIA NIM, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek).
+- [src/config/credman.rs](src/config/credman.rs): Windows Credential Manager (`CredManStore`, `LayeredCredentialsStore`, `read_secret_hidden`) + `aries keys import <path>` (never opened user's `.env`).
 - [src/models/resilience.rs](src/models/resilience.rs) & [src/models/stream_exec.rs](src/models/stream_exec.rs): `BackoffPolicy`, HTTP `503`/timeout retry & failover, `FailoverPolicy`, `ScreenshotConsent`, immediate line emit.
-- **UI memory write-back fixed** ([src/control/owner.rs](src/control/owner.rs), [src/control/owner/dialogue/turn.rs](src/control/owner/dialogue/turn.rs)):
-  - Set `last_command_phrase` in `admit_command()` and reset per-turn tracking.
-  - Saves ONLY a single `ResultMsg::Verified(Confirmed)` non-password click per command; rolls back/deletes if a second action fires in the same turn. Never saves unconfirmed/failed/password clicks.
-  - Added `ControlConfig::ui_memory_enabled` (default `true`; `false` in `surface_loopback_suite` `Rig::start` so tests never pollute real `%LOCALAPPDATA%\Aries\ui_memory.json`). Removed the polluted `"describe the draft"` test entry from real `ui_memory.json`.
-  - No `DIAG_*` prints remain; session check and `STATELESS_TIMEOUT` (250 ms) untouched.
+- UI memory write-back ([turn.rs](src/control/owner/dialogue/turn.rs), [store.rs](src/memory/store.rs)): saves only a single confirmed non-password click for clear `click`/`press`/`tap`/`hit`/`open <target>` phrases; multi-click turns never save or delete earlier entries.
+- **Automatic test isolation (no manual env vars):**
+  - `ControlConfig::default()` / `From<&AppConfig>` default `ui_memory_enabled: false`; real `aries.exe` ([src/main.rs](src/main.rs)) sets `true`; `phase2_command_path` sets `true` inside `isolated_home`.
+  - `UiMemoryStore::default_dir()` returns `None` under `cfg!(test)` unless `ARIES_UI_MEMORY_DIR` is set.
+  - `routing::secret()` skips `CredManStore::default()` under `cfg!(test)`; zero integration tests touch real Credential Manager.
 - Live text requests (Credential Manager, keys never printed): Gemini `gemini-3.5-flash-lite` `OK` (`5,731 ms`), OpenRouter `openrouter/free` HTTP `200` (`2,517 ms`), NVIDIA NIM `nvidia/nemotron-3.5-super-vl-120b-a12b` `OK` (`975 ms`).
-- Untested providers (no keys): Groq, Cloudflare Workers AI, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek.
+- Untested providers (no keys): Groq, Cloudflare, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek.
 
-### How each item was verified
-- `cargo test --test phase2_command_path` → **5/5 tests passed** (`10 passed` parent+child, `4.59s`): verified save + 0-model-call repeat clicking exact `(450/1280, 340/720)`, two-click saves nothing, unconfirmed saves nothing, password field never saved.
-- `cargo test --test surface_loopback_suite -- --test-threads=1` → **103/103 passed, 1 ignored** (`105 passed`, `41.49s`), including `gate_02` and `gate_30`.
-- `cargo clippy --lib --bins --test phase2_command_path --test surface_loopback_suite -- -D warnings` → **0 issues**.
-- `cargo test --lib` → **554 passed, 0 failed, 5 ignored** (`26.15s`).
+### How each item was verified (zero manual env vars)
+- `cargo clippy --all-targets -- -D warnings` → **0 issues** (`1m 06s`).
+- `cargo test --lib` → **554 passed, 0 failed, 5 ignored** (`18.04s`).
+- Sequential integration suites (`tests/*.rs`) → **32/33 passed**:
+  - `phase2_command_path`: **7/7 passed** (includes `describe_the_draft_saves_nothing_even_if_it_clicks` and `multi_click_command_preserves_earlier_saved_entry`).
+  - `phase3_providers_suite`: **7/7 passed**.
+  - `surface_loopback_suite` (default threading): **100 passed, 3 failed, 1 ignored** (`ipc::gate_02_evaluator_escalates`, `local::gate_02_evaluator_escalates` → `policy_unavailable`; `ipc::gate_30_hung_evaluator_does_not_delay_stop` → `Elapsed(())`). Root cause: `cmd.exe` + test binary cold-start contention exceeds `STATELESS_TIMEOUT` (`250 ms`) under parallel load (passes 103/103 with `--test-threads=1`). Production timeout untouched.
 
 ### Next step
-Ready for live `target\release\aries.exe` find-save-repeat test (ask user first), free vision-model benchmark in `config/models.toml`, and then Phase 4 (`Do prompts/phase-4.md`).
+Rebuild `target\release\aries.exe`, ask user before live find-save-repeat test in isolated test window, then benchmark free vision models for `config/models.toml`. Do not start Phase 4.

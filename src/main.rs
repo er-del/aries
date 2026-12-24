@@ -369,8 +369,10 @@ async fn launch(
             overlay.clone(),
         )
     });
+    let mut control_config = control::ControlConfig::from(&app);
+    control_config.ui_memory_enabled = true;
     let control = ControlHandle::start_with_runtime(
-        control::ControlConfig::from(&app),
+        control_config,
         desktop.clone(),
         overlay.clone(),
         audio.clone(),
