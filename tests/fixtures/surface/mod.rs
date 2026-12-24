@@ -115,7 +115,8 @@ impl Rig {
         models: ModelBundle,
         provider: Option<Arc<dyn SemanticProvider>>,
     ) -> Self {
-        let config = ControlConfig::from(&app);
+        let mut config = ControlConfig::from(&app);
+        config.ui_memory_enabled = false;
         let owner = timeout(
             WAIT,
             start_control(

@@ -817,6 +817,7 @@ pub struct ControlConfig {
     pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
+    pub ui_memory_enabled: bool,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -877,6 +878,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
             },
+            ui_memory_enabled: true,
         }
     }
 }

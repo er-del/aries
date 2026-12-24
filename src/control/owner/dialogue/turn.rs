@@ -164,6 +164,10 @@ impl Owner {
             return;
         }
         self.begin_turn();
+        self.last_command_phrase = Some(text.clone());
+        self.pending_memory_click = None;
+        self.turn_memory_actions = 0;
+        self.turn_saved_memory_id = None;
         self.context.set_objective(self.turn_id, text.clone());
         self.command_origin = Some(origin);
         self.command_acted = false;
@@ -373,6 +377,10 @@ impl Owner {
             return;
         }
         self.begin_turn();
+        self.last_command_phrase = Some(text.clone());
+        self.pending_memory_click = None;
+        self.turn_memory_actions = 0;
+        self.turn_saved_memory_id = None;
         // A local dictation contributes its typed action outcome only. The
         // objective is shared with live exchanges and later conversation.
         if !matches!(instant, Some(Update::Ready(Action::Text(_)))) {
@@ -697,9 +705,69 @@ impl Owner {
                     | ResultMsg::Block(BlockOutcome::Completed {
                         completed_steps: 1..,
                     }),
-                ) => self.command_acted = true,
-                Err(error) => self.record_failure(FailureDetail::from_control(error)),
-                _ => self.record_outcome(CommandOutcome::Failed),
+                ) => {
+                    self.command_acted = true;
+                    // Save only a single confirmed non-password model click for this command.
+                    // Multi-click commands never save any individual click as the answer.
+                    let is_confirmed = matches!(
+                        &result,
+                        Ok(ResultMsg::Verified(Evidence {
+                            verdict: Verdict::Confirmed { .. },
+                            ..
+                        }))
+                    );
+                    if is_confirmed
+                        && self.turn_memory_actions == 1
+                        && let Some(click) = self.pending_memory_click.take()
+                        && !click.is_password
+                        && let Some(store) = &self.ui_memory
+                    {
+                        let (corner, dx, dy) = crate::memory::AnchorCorner::nearest(
+                            click.window_bounds,
+                            click.screen_point.0,
+                            click.screen_point.1,
+                        );
+                        let pos = crate::memory::RelativePosition {
+                            corner,
+                            dx,
+                            dy,
+                            app_version: click.app_version,
+                            dpi: click.dpi,
+                            theme: click.theme,
+                            patch: click.patch,
+                        };
+                        if let Ok(saved) = store.upsert(
+                            &click.phrase,
+                            &click.app,
+                            click.action,
+                            None,
+                            Some(pos),
+                            false,
+                        ) {
+                            self.turn_saved_memory_id = Some(saved.id);
+                            let _ = store.append_resolution(&crate::memory::ResolutionRecord {
+                                timestamp_ms: crate::memory::store::now_unix_ms(),
+                                phrase: click.phrase,
+                                app: click.app,
+                                step: crate::memory::ResolutionStep::Model,
+                                model_calls: 1,
+                                discarded_stale: false,
+                                verified: true,
+                                elapsed_us: 0,
+                            });
+                        }
+                    } else {
+                        self.pending_memory_click = None;
+                    }
+                }
+                Err(error) => {
+                    self.pending_memory_click = None;
+                    self.record_failure(FailureDetail::from_control(error));
+                }
+                _ => {
+                    self.pending_memory_click = None;
+                    self.record_outcome(CommandOutcome::Failed);
+                }
             }
         }
         if let Ok(ResultMsg::Executed { timings, .. }) = &mut result {
@@ -958,6 +1026,86 @@ impl Owner {
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
                 .then(|| envelope.command_id.clone());
+                if tool.is_some() && matches!(&update, Update::Ready(_) | Update::SemanticAction { .. }) {
+                    self.turn_memory_actions = self.turn_memory_actions.saturating_add(1);
+                    if self.turn_memory_actions > 1 {
+                        self.pending_memory_click = None;
+                        if let (Some(saved_id), Some(store)) =
+                            (self.turn_saved_memory_id.take(), &self.ui_memory)
+                        {
+                            let _ = store.delete(&saved_id);
+                        }
+                    }
+                }
+                if tool.is_some()
+                    && self.turn_memory_actions == 1
+                    && let Update::Ready(Action::Click {
+                        target: Target::Point(norm),
+                        button,
+                        count,
+                    }) = &update
+                    && let Some(phrase) = self.last_command_phrase.as_deref()
+                    && let Some(frame) = self.last.as_ref()
+                    && let Some(active) = frame.active_window.as_ref()
+                    && let Some(app_name) = active.app.as_deref()
+                    && let Some(win_bounds) = active.bounds
+                    && frame.bounds.width > 0
+                    && frame.bounds.height > 0
+                {
+                    let px = frame
+                        .bounds
+                        .x
+                        .saturating_add((norm.x * f64::from(frame.bounds.width)).round() as i32);
+                    let py = frame
+                        .bounds
+                        .y
+                        .saturating_add((norm.y * f64::from(frame.bounds.height)).round() as i32);
+                    let fx = px - frame.bounds.x;
+                    let fy = py - frame.bounds.y;
+                    let is_password = phrase.to_ascii_lowercase().contains("password")
+                        || active.title.to_ascii_lowercase().contains("password");
+                    if let Some(patch) = crate::memory::PatchSignature::capture(
+                        &frame.frame,
+                        fx,
+                        fy,
+                        crate::memory::PATCH_SIZE,
+                    ) {
+                        #[cfg(windows)]
+                        let (app_version, dpi, theme) = (
+                            crate::desktop::Win32Desktop::app_version(&active.id)
+                                .unwrap_or_else(|| "unknown".into()),
+                            crate::desktop::Win32Desktop::window_dpi(&active.id).unwrap_or(96),
+                            if crate::desktop::Win32Desktop::system_uses_light_theme() {
+                                crate::memory::UiTheme::Light
+                            } else {
+                                crate::memory::UiTheme::Dark
+                            },
+                        );
+                        #[cfg(not(windows))]
+                        let (app_version, dpi, theme) =
+                            ("unknown".into(), 96, crate::memory::UiTheme::Light);
+
+                        self.pending_memory_click = Some(PendingMemoryClick {
+                            phrase: crate::memory::normalize_phrase(phrase),
+                            app: crate::memory::normalize_app(app_name),
+                            window_bounds: win_bounds,
+                            screen_point: (px, py),
+                            action: crate::memory::SavedActionKind::Click {
+                                button: match button {
+                                    MouseButton::Right => "right".into(),
+                                    MouseButton::Middle => "middle".into(),
+                                    MouseButton::Left => "left".into(),
+                                },
+                                count: *count,
+                            },
+                            patch,
+                            app_version,
+                            dpi,
+                            theme,
+                            is_password,
+                        });
+                    }
+                }
                 self.submit(
                     envelope,
                     update,

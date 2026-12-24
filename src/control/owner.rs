@@ -107,6 +107,19 @@ impl ControlHandle {
     }
 }
 
+pub(super) struct PendingMemoryClick {
+    pub(super) phrase: String,
+    pub(super) app: String,
+    pub(super) window_bounds: Rect,
+    pub(super) screen_point: (i32, i32),
+    pub(super) action: crate::memory::SavedActionKind,
+    pub(super) patch: crate::memory::PatchSignature,
+    pub(super) app_version: String,
+    pub(super) dpi: u32,
+    pub(super) theme: crate::memory::UiTheme,
+    pub(super) is_password: bool,
+}
+
 pub(super) struct Owner {
     pub(super) outcomes: broadcast::Sender<ReviewOutcome>,
     budget: Option<BudgetGuard>,
@@ -122,6 +135,10 @@ pub(super) struct Owner {
     last_scroll: Option<crate::instant::LastScroll>,
     warm_uia: Option<Arc<crate::desktop::semantic::uia::WarmUiaClient>>,
     ui_memory: Option<crate::memory::UiMemoryStore>,
+    last_command_phrase: Option<String>,
+    pending_memory_click: Option<PendingMemoryClick>,
+    turn_memory_actions: u32,
+    turn_saved_memory_id: Option<String>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
     capture_request: CaptureRequest,
@@ -318,7 +335,15 @@ impl Owner {
             browser_check: None,
             last_scroll: None,
             warm_uia: crate::desktop::semantic::uia::WarmUiaClient::try_new().map(Arc::new),
-            ui_memory: crate::memory::UiMemoryStore::open_default().ok(),
+            ui_memory: if config.ui_memory_enabled {
+                crate::memory::UiMemoryStore::open_default().ok()
+            } else {
+                None
+            },
+            last_command_phrase: None,
+            pending_memory_click: None,
+            turn_memory_actions: 0,
+            turn_saved_memory_id: None,
             last: None,
             client_observation: None,
             capture_request: config.capture.clone(),

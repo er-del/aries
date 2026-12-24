@@ -171,7 +171,606 @@ async fn real_command_path_routes_instant_and_saved_memory_with_zero_model_calls
         log.iter().any(|r| r.discarded_stale),
         "expected stale entry discard in log, got {log:?}"
     );
-    assert!(store.find("click submit button", "TestApp.exe").unwrap().is_none());
+    assert!(
+        store
+            .find("click submit button", "TestApp.exe")
+            .unwrap()
+            .is_none()
+    );
 
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn verified_model_click_saves_to_memory_and_repeat_uses_zero_model_calls() {
+    use aries::{
+        control::{Action, Envelope, Update},
+        desktop::{MouseButton, NormPoint},
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Output, Target, Verdict,
+            Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(home) =
+        isolated_home("verified_model_click_saves_to_memory_and_repeat_uses_zero_model_calls")
+    else {
+        return;
+    };
+
+    struct MockClickBrain {
+        calls: Arc<AtomicUsize>,
+    }
+    impl Brain for MockClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(stream::unfold(
+                (input, calls, ctx, false),
+                |(mut input, calls, ctx, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut obs_id: Option<u64> = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                obs_id = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(oid) = obs_id {
+                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: n as u64,
+                                        command_id: format!("mock-{n}"),
+                                        observation_id: Some(oid),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::Ready(Action::Click {
+                                        target: Target::Point(NormPoint {
+                                            x: 450.0 / 1280.0,
+                                            y: 340.0 / 720.0,
+                                        }),
+                                        button: MouseButton::Left,
+                                        count: 1,
+                                    }),
+                                }),
+                                (input, calls, ctx, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "clicked".into(),
+                })
+            })
+        }
+    }
+
+    let model_calls = Arc::new(AtomicUsize::new(0));
+    let store = UiMemoryStore::new(home.join("Aries"));
+    assert!(!home.join("Aries").join("ui_memory.json").exists());
+
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    let frame = make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]);
+    desktop.set_frame(frame).unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(MockClickBrain {
+        calls: Arc::clone(&model_calls),
+    });
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let cfg = ControlConfig {
+        execution_mode: ExecutionMode::Standard,
+        ..ControlConfig::default()
+    };
+    let control = start_control(
+        cfg,
+        desktop.clone(),
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    // 1. First command (empty memory) -> waits for real terminal CommandOutcome.
+    let outcome1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(
+            aries::control::CommandOrigin::LocalText,
+            "click save button".into(),
+        ),
+    )
+    .await
+    .expect("step 1 timed out")
+    .unwrap();
+    assert_eq!(outcome1, aries::control::CommandOutcome::Completed);
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        1,
+        "first call must hit model"
+    );
+    let mem = store.load().unwrap();
+    assert_eq!(
+        mem.entries.len(),
+        1,
+        "verified click must be saved to ui_memory.json"
+    );
+    assert_eq!(mem.entries[0].phrase, "click save button");
+
+    // 2. Repeat command -> resolves from ui_memory.json with 0 additional model calls and clicks the right spot!
+    let outcome2 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(
+            aries::control::CommandOrigin::LocalText,
+            "click save button".into(),
+        ),
+    )
+    .await
+    .expect("step 2 timed out")
+    .unwrap();
+    assert_eq!(outcome2, aries::control::CommandOutcome::Completed);
+    assert_eq!(
+        model_calls.load(Ordering::SeqCst),
+        1,
+        "repeat must use 0 model calls"
+    );
+    let recorded = desktop.recorded();
+    let click_points: Vec<NormPoint> = recorded
+        .iter()
+        .filter_map(|p| match p {
+            aries::desktop::Primitive::Click { point, .. } => Some(*point),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(click_points.len(), 2, "expected 2 clicks total");
+    let repeat_pt = click_points[1];
+    assert!(
+        (repeat_pt.x - 450.0 / 1280.0).abs() < 0.01 && (repeat_pt.y - 340.0 / 720.0).abs() < 0.01,
+        "repeat clicked wrong spot: {repeat_pt:?}"
+    );
+
+    let log = store.read_resolutions().unwrap();
+    assert!(
+        log.iter()
+            .any(|r| r.step == ResolutionStep::SavedPosition && r.model_calls == 0),
+        "expected SavedPosition 0-model-call log entry, got {log:?}"
+    );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_click_command_saves_nothing() {
+    use aries::{
+        control::{Action, CommandOrigin, Envelope, Update},
+        desktop::{MouseButton, NormPoint},
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Output, Target, Verdict,
+            Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("two_click_command_saves_nothing") else {
+        return;
+    };
+
+    struct TwoClickBrain;
+    impl Brain for TwoClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, 0u8, None::<u64>),
+                |(mut input, ctx, sent, mut oid)| async move {
+                    if sent >= 2 {
+                        return None;
+                    }
+                    if sent == 0 {
+                        let mut saw_text = false;
+                        while let Some(ev) = input.next().await {
+                            match ev {
+                                BrainInput::Text(_) => saw_text = true,
+                                BrainInput::Observation { observation, .. } => {
+                                    oid = Some(observation.observation_id);
+                                }
+                                _ => {}
+                            }
+                            if saw_text && oid.is_some() {
+                                break;
+                            }
+                        }
+                    } else {
+                        while let Some(ev) = input.next().await {
+                            if matches!(ev, BrainInput::ToolResult { .. }) {
+                                break;
+                            }
+                        }
+                    }
+                    let obs_id = oid?;
+                    let idx = sent + 1;
+                    let pt = if idx == 1 {
+                        (450.0 / 1280.0, 340.0 / 720.0)
+                    } else {
+                        (480.0 / 1280.0, 350.0 / 720.0)
+                    };
+                    Some((
+                        Ok(BrainEvent::Update {
+                            envelope: Envelope {
+                                session_id: ctx.session_id.clone(),
+                                generation_id: ctx.generation_id,
+                                seq: u64::from(idx),
+                                command_id: format!("two-{idx}"),
+                                observation_id: Some(obs_id),
+                                scene_revision: 1,
+                            },
+                            update: Update::Ready(Action::Click {
+                                target: Target::Point(NormPoint { x: pt.0, y: pt.1 }),
+                                button: MouseButton::Left,
+                                count: 1,
+                            }),
+                        }),
+                        (input, ctx, idx, oid),
+                    ))
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+        }
+    }
+
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(TwoClickBrain);
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "open menu and select".into()),
+    )
+    .await
+    .expect("two-click command timed out")
+    .unwrap();
+
+    assert!(
+        store.load().unwrap().entries.is_empty(),
+        "multi-click command must NOT save any single click to ui_memory.json"
+    );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_or_failed_click_saves_nothing() {
+    use aries::{
+        control::{Action, CommandOrigin, Envelope, Update},
+        desktop::{MouseButton, NormPoint},
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Output, Target, Verdict,
+            Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("unconfirmed_or_failed_click_saves_nothing") else {
+        return;
+    };
+
+    struct OneClickBrain;
+    impl Brain for OneClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, false),
+                |(mut input, ctx, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut oid = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                oid = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(obs_id) = oid {
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: 1,
+                                        command_id: "unc-1".into(),
+                                        observation_id: Some(obs_id),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::Ready(Action::Click {
+                                        target: Target::Point(NormPoint {
+                                            x: 450.0 / 1280.0,
+                                            y: 340.0 / 720.0,
+                                        }),
+                                        button: MouseButton::Left,
+                                        count: 1,
+                                    }),
+                                }),
+                                (input, ctx, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    struct UncertainVerify;
+    impl Verify for UncertainVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Uncertain {
+                    reason: "no visible change".into(),
+                })
+            })
+        }
+    }
+
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(OneClickBrain);
+    models.verify = Arc::new(UncertainVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("unconfirmed click timed out")
+    .unwrap();
+
+    assert!(
+        store.load().unwrap().entries.is_empty(),
+        "unconfirmed click must NOT be saved to ui_memory.json"
+    );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn password_field_click_is_never_saved() {
+    use aries::{
+        control::{Action, CommandOrigin, Envelope, Update},
+        desktop::{MouseButton, NormPoint},
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Output, Target, Verdict,
+            Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("password_field_click_is_never_saved") else {
+        return;
+    };
+
+    struct OneClickBrain;
+    impl Brain for OneClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, false),
+                |(mut input, ctx, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut oid = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                oid = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(obs_id) = oid {
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: 1,
+                                        command_id: "pw-1".into(),
+                                        observation_id: Some(obs_id),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::Ready(Action::Click {
+                                        target: Target::Point(NormPoint {
+                                            x: 450.0 / 1280.0,
+                                            y: 340.0 / 720.0,
+                                        }),
+                                        button: MouseButton::Left,
+                                        count: 1,
+                                    }),
+                                }),
+                                (input, ctx, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "clicked".into(),
+                })
+            })
+        }
+    }
+
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Sign In - Password".into(),
+        app: Some("Auth.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(OneClickBrain);
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click password input".into()),
+    )
+    .await
+    .expect("password click timed out")
+    .unwrap();
+
+    assert!(
+        store.load().unwrap().entries.is_empty(),
+        "password field click must NEVER be saved to ui_memory.json"
+    );
     control.stop().await.unwrap();
 }
