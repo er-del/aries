@@ -1,0 +1,169 @@
+# Aries provider and model registry.
+# Model IDs, limits, image support, and data-use notes live here (not in code).
+# Verify against each provider's official docs before editing defaults.
+
+schema_version = 1
+
+# --- Free-tier-first hosted providers ---
+
+[providers.gemini]
+display_name = "Google Gemini"
+adapter = "gemini-http"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+credential_name = "GEMINI_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "gemini-3.8-flash"
+data_use_note = "Free tier inputs and screenshots may be reviewed/used to improve Google products. Paid tiers exclude training use."
+docs_url = "https://ai.google.dev/gemini-api/docs/models"
+docs_verified = "2026-12-24"
+models = [
+  { id = "gemini-3.8-flash", vision = true, context_tokens = 1048576, rpm_free = 10, rpd_free = 1000, free = true },
+  { id = "gemini-3.5-flash", vision = true, context_tokens = 1048576, rpm_free = 10, rpd_free = 1000, free = true },
+  { id = "gemini-3.5-flash-lite", vision = true, context_tokens = 1048576, rpm_free = 15, rpd_free = 1500, free = true },
+]
+
+[providers.openrouter]
+display_name = "OpenRouter (:free)"
+adapter = "openai-compat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+credential_name = "OPENROUTER_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "openrouter/free"
+data_use_note = "Prompts and screenshots are routed to the selected upstream provider. Check each :free model's data policy in OpenRouter."
+docs_url = "https://openrouter.ai/docs/api-reference/limits"
+docs_verified = "2026-12-24"
+models = [
+  { id = "openrouter/free", vision = true, context_tokens = 128000, rpm_free = 20, rpd_free = 50, free = true, note = "Auto-router; 1000 RPD after $10 credits" },
+]
+
+[providers.groq]
+display_name = "Groq"
+adapter = "openai-compat"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+credential_name = "GROQ_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "qwen/qwen3.8-27b"
+data_use_note = "Hosted on Groq LPUs. Review Groq's data retention terms before sending sensitive screen content."
+docs_url = "https://console.groq.com/docs/rate-limits"
+docs_verified = "2026-12-24"
+models = [
+  { id = "qwen/qwen3.8-27b", vision = true, context_tokens = 131072, rpm_free = 30, tpm_free = 8000, free = true, note = "Max 3 images/req, ~2048 tok/image" },
+  { id = "llama-3.3-70b-versatile", vision = false, context_tokens = 128000, rpm_free = 30, tpm_free = 8000, free = true },
+  { id = "llama-3.1-8b-instant", vision = false, context_tokens = 128000, rpm_free = 30, tpm_free = 8000, free = true },
+]
+
+[providers.cloudflare]
+display_name = "Cloudflare Workers AI"
+adapter = "openai-compat"
+base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+api_key_env = "CLOUDFLARE_API_TOKEN"
+credential_name = "CLOUDFLARE_API_TOKEN"
+hosting = "hosted"
+free_tier = true
+default_model = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+data_use_note = "Free tier includes 10,000 Neurons/day. Replace {account_id} with your Cloudflare Account ID."
+docs_url = "https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/"
+docs_verified = "2026-12-24"
+models = [
+  { id = "@cf/meta/llama-3.3-70b-instruct-fp8-fast", vision = false, context_tokens = 128000, free = true, note = "10,000 Neurons/day shared quota" },
+  { id = "@cf/openai/gpt-oss-120b", vision = false, context_tokens = 128000, free = true, note = "Responses API supported" },
+]
+
+[providers.nvidia_nim]
+display_name = "NVIDIA NIM"
+adapter = "openai-compat"
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_env = "NVIDIA_API_KEY"
+credential_name = "NVIDIA_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "qwen/qwen4-35b-a3b"
+data_use_note = "Free hosted endpoints are for prototyping and personal evaluation (~40 RPM). Commercial use requires self-hosted NIM."
+docs_url = "https://build.nvidia.com/models"
+docs_verified = "2026-12-24"
+models = [
+  { id = "qwen/qwen4-35b-a3b", vision = true, context_tokens = 128000, rpm_free = 40, free = true },
+  { id = "nvidia/nemotron-3.5-super-vl-120b-a12b", vision = true, context_tokens = 128000, rpm_free = 40, free = true },
+]
+
+# --- Local providers (never fail over to hosted without explicit consent) ---
+
+[providers.ollama]
+display_name = "Ollama (local)"
+adapter = "ollama"
+base_url = "http://127.0.0.1:11434"
+hosting = "local"
+free_tier = true
+data_use_note = "Runs locally on this PC. Prompts and screenshots never leave your machine."
+docs_url = "https://github.com/ollama/ollama/blob/main/docs/api.md"
+docs_verified = "2026-12-24"
+models = []
+
+[providers.lm_studio]
+display_name = "LM Studio (local)"
+adapter = "openai-compat"
+base_url = "http://localhost:1234/v1"
+hosting = "local"
+free_tier = true
+data_use_note = "Runs locally via LM Studio server. Prompts and screenshots never leave your machine."
+docs_url = "https://lmstudio.ai/docs/api/openai-compatibility"
+docs_verified = "2026-12-24"
+models = []
+
+# --- Additional hosted providers ---
+
+[providers.openai]
+display_name = "OpenAI"
+adapter = "openai-compat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+credential_name = "OPENAI_API_KEY"
+hosting = "hosted"
+free_tier = false
+default_model = "gpt-4.1"
+data_use_note = "API inputs are not used to train models by default under OpenAI API terms."
+docs_url = "https://platform.openai.com/docs/models"
+docs_verified = "2026-12-24"
+models = [
+  { id = "gpt-4.1", vision = true, context_tokens = 1048576, free = false },
+  { id = "gpt-4o", vision = true, context_tokens = 128000, free = false },
+]
+
+[providers.anthropic]
+display_name = "Anthropic Claude"
+adapter = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+credential_name = "ANTHROPIC_API_KEY"
+hosting = "hosted"
+free_tier = false
+default_model = "claude-sonnet-5-6"
+data_use_note = "API inputs are not used to train models by default under Anthropic commercial terms."
+docs_url = "https://docs.anthropic.com/en/docs/about-claude/models"
+docs_verified = "2026-12-24"
+models = [
+  { id = "claude-sonnet-5-6", vision = true, context_tokens = 200000, free = false },
+]
+
+[providers.deepseek]
+display_name = "DeepSeek"
+adapter = "openai-compat"
+base_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+credential_name = "DEEPSEEK_API_KEY"
+hosting = "hosted"
+free_tier = false
+default_model = "deepseek-flash"
+data_use_note = "Legacy deepseek-chat/deepseek-reasoner are retired. deepseek-flash supports vision; deepseek-v4-pro is text-only."
+docs_url = "https://api-docs.deepseek.com"
+docs_verified = "2026-12-24"
+models = [
+  { id = "deepseek-flash", vision = true, context_tokens = 128000, free = false },
+  { id = "deepseek-v4-pro", vision = false, context_tokens = 128000, free = false },
+]

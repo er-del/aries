@@ -419,3 +419,35 @@ pub fn dispatch_credentials(
         }
     }
 }
+
+/// Dispatches `aries credential` backed by Windows Credential Manager.
+/// When running interactively without `--stdin`, reads the secret with console echo disabled.
+pub fn dispatch_credentials_credman(
+    store: &crate::config::CredManStore,
+    action: CredentialCommand,
+) -> Result<Value, ModelError> {
+    match action {
+        CredentialCommand::List => Ok(json!({"credentials": store.names()?})),
+        CredentialCommand::Set { name, stdin } => {
+            use std::io::IsTerminal;
+            let raw = if !stdin && io::stdin().is_terminal() {
+                crate::config::read_secret_hidden(&format!("Enter API key for {name} (hidden): "))
+                    .map_err(|e| ModelError::Unavailable(e.to_string()))?
+            } else {
+                let mut input = zeroize::Zeroizing::new(String::new());
+                io::stdin()
+                    .read_line(&mut input)
+                    .map_err(|e| ModelError::Unavailable(e.to_string()))?;
+                let len = input.trim_end_matches(['\r', '\n']).len();
+                input.truncate(len);
+                input
+            };
+            store.store(&name, &SecretValue::new(raw.as_str()))?;
+            Ok(json!({"name": name, "stored": true}))
+        }
+        CredentialCommand::Remove { name } => {
+            store.remove(&name)?;
+            Ok(json!({"name": name, "removed": true}))
+        }
+    }
+}

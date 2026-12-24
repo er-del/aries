@@ -286,6 +286,12 @@ fn secret(variable: &str) -> Option<SecretValue> {
         .map(SecretValue::new)
         .filter(|s| !s.expose().trim().is_empty())
         .or_else(|| {
+            crate::config::CredManStore::default()
+                .lookup(variable)
+                .ok()
+                .flatten()
+        })
+        .or_else(|| {
             let dir = crate::config::default_config_dir()?;
             crate::config::EnvFileStore::new(dir.join("env"))
                 .lookup(variable)

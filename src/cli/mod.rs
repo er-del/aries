@@ -644,6 +644,6 @@ pub async fn dispatch_self_check(
 mod management;
 pub use management::{
     DaemonProcess, ManagementError, StartupCode, StartupFailure, StartupStage, dispatch_config,
-    dispatch_credentials, dispatch_daemon, dispatch_management, dispatch_provider, ipc_error_exit,
-    ipc_output,
+    dispatch_credentials, dispatch_credentials_credman, dispatch_daemon, dispatch_management,
+    dispatch_provider, ipc_error_exit, ipc_output,
 };

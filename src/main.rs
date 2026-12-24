@@ -9,7 +9,7 @@ use aries::{
     audio, bench,
     cli::{
         Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, bare_command, dispatch_config,
-        dispatch_credentials, dispatch_management, dispatch_provider,
+        dispatch_management, dispatch_provider,
         dispatch_session, ipc_output, machine_error,
         print_result_localized,
     },
@@ -983,13 +983,9 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     // These commands must work before onboarding and never start a desktop.
     match cli.command.take() {
         Some(Command::Credential(action)) => {
-            let store = EnvFileStore::new(
-                default_config_dir()
-                    .ok_or("Home directory unavailable")?
-                    .join("env"),
-            );
+            let store = aries::config::CredManStore::default();
             print_result_localized(
-                &dispatch_credentials(&store, action)?,
+                &aries::cli::dispatch_credentials_credman(&store, action)?,
                 cli.json,
                 output_locale(&cli),
             )?;

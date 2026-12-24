@@ -14,6 +14,7 @@ use std::{
 };
 
 pub mod credentials;
+pub mod credman;
 mod extensions;
 pub mod legacy;
 pub mod memory;
@@ -22,6 +23,7 @@ pub mod persist;
 pub mod policy;
 
 pub use credentials::{CredentialsStore, EnvFileStore, SecretSource, SecretValue};
+pub use credman::{CredManStore, read_secret_hidden};
 pub use extensions::*;
 pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
