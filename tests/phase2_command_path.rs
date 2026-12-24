@@ -39,6 +39,7 @@ fn isolated_home(test_name: &str) -> Option<std::path::PathBuf> {
         .args(["--exact", test_name, "--test-threads=1", "-q"])
         .env(CHILD, dir.path())
         .env("LOCALAPPDATA", dir.path())
+        .env("ARIES_UI_MEMORY_DIR", dir.path().join("Aries"))
         .status()
         .unwrap();
     assert!(status.success(), "child test {test_name} failed");
@@ -771,6 +772,137 @@ async fn password_field_click_is_never_saved() {
     assert!(
         store.load().unwrap().entries.is_empty(),
         "password field click must NEVER be saved to ui_memory.json"
+    );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn describe_the_draft_saves_nothing_even_if_it_clicks() {
+    use aries::{
+        control::{Action, CommandOrigin, Envelope, Update},
+        desktop::{MouseButton, NormPoint},
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Output, Target, Verdict,
+            Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("describe_the_draft_saves_nothing_even_if_it_clicks") else {
+        return;
+    };
+
+    struct OneClickBrain;
+    impl Brain for OneClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, false),
+                |(mut input, ctx, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut oid = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                oid = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(obs_id) = oid {
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: 1,
+                                        command_id: "desc-1".into(),
+                                        observation_id: Some(obs_id),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::Ready(Action::Click {
+                                        target: Target::Point(NormPoint {
+                                            x: 450.0 / 1280.0,
+                                            y: 340.0 / 720.0,
+                                        }),
+                                        button: MouseButton::Left,
+                                        count: 1,
+                                    }),
+                                }),
+                                (input, ctx, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "clicked".into(),
+                })
+            })
+        }
+    }
+
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(OneClickBrain);
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "describe the draft".into()),
+    )
+    .await
+    .expect("describe command timed out")
+    .unwrap();
+
+    assert!(
+        store.load().unwrap().entries.is_empty(),
+        "descriptive phrase 'describe the draft' must NOT be saved even if it clicks"
     );
     control.stop().await.unwrap();
 }

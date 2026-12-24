@@ -16,8 +16,8 @@ pub use resolver::{
 pub use store::{
     AnchorCorner, FORMAT_VERSION, MEMORY_FILENAME, MemoryEntry, MemoryError, PATCH_MAD_THRESHOLD,
     PATCH_SIZE, PatchSignature, RESOLUTION_LOG_FILENAME, RelativePosition, ResolutionRecord,
-    ResolutionStep, SavedActionKind, UiMemoryFile, UiMemoryStore, UiTheme, normalize_app,
-    normalize_phrase,
+    ResolutionStep, SavedActionKind, UiMemoryFile, UiMemoryStore, UiTheme,
+    is_cacheable_action_phrase, normalize_app, normalize_phrase,
 };
 
 #[cfg(test)]

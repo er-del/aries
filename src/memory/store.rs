@@ -317,8 +317,58 @@ pub struct UiMemoryStore {
     log_path: PathBuf,
 }
 
+pub fn is_cacheable_action_phrase(phrase: &str) -> bool {
+    let norm = normalize_phrase(phrase);
+    let mut s = norm.trim_end_matches(['.', '!', '?', '。', '！']);
+    for prefix in [
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "go ahead and ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    let target = [
+        "double click ",
+        "right click ",
+        "left click ",
+        "click on ",
+        "click ",
+        "press ",
+        "tap ",
+        "hit ",
+        "open ",
+    ]
+    .iter()
+    .find_map(|verb| s.strip_prefix(verb))
+    .map(str::trim);
+
+    let Some(target) = target else {
+        return false;
+    };
+    let target = target
+        .strip_prefix("the ")
+        .or_else(|| target.strip_prefix("a "))
+        .or_else(|| target.strip_prefix("an "))
+        .unwrap_or(target)
+        .trim();
+    if target.is_empty() || target.len() > 80 {
+        return false;
+    }
+    !matches!(
+        target,
+        "it" | "that" | "this" | "there" | "here" | "button" | "thing" | "link" | "item"
+    )
+}
+
 impl UiMemoryStore {
     pub fn default_dir() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("ARIES_UI_MEMORY_DIR").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
         crate::config::default_config_dir()
     }
 

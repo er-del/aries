@@ -1045,6 +1045,7 @@ impl Owner {
                         count,
                     }) = &update
                     && let Some(phrase) = self.last_command_phrase.as_deref()
+                    && crate::memory::is_cacheable_action_phrase(phrase)
                     && let Some(frame) = self.last.as_ref()
                     && let Some(active) = frame.active_window.as_ref()
                     && let Some(app_name) = active.app.as_deref()
