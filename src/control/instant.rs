@@ -2,7 +2,145 @@
 use url::Url;
 
 use super::{Action, NormPoint, Target, Update};
-use crate::desktop::WindowInfo;
+use crate::desktop::{MouseButton, Rect, WindowInfo};
+
+/// Return true for chords produced by `parse_browser` that must recheck browser
+/// focus immediately before sending input.
+pub(super) fn is_browser_recheck_chord(chord: &[String]) -> bool {
+    let lower: Vec<String> = chord.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let refs: Vec<&str> = lower.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["ctrl", "tab"]
+            | ["ctrl", "shift", "tab"]
+            | ["ctrl", "a"]
+            | ["ctrl", "r"]
+            | ["ctrl", "f"]
+            | ["ctrl", "t"]
+            | ["ctrl", "w"]
+            | ["alt", "left"]
+            | ["alt", "right"]
+            | ["cmd", "a"]
+            | ["cmd", "r"]
+            | ["cmd", "f"]
+            | ["cmd", "t"]
+            | ["cmd", "w"]
+            | ["cmd", "["]
+            | ["cmd", "]"]
+    )
+}
+
+/// Parse Aries's full Freefall-derived instant command grammar (scroll, tabs,
+/// zoom, shortcuts, key chords, click, type, open app/url, minimize, close,
+/// and 15 s repeat window). Returns the resulting `Update` plus an updated
+/// `LastScroll` when the command scrolled.
+pub(super) fn parse_aries(
+    text: &str,
+    last_scroll: Option<crate::instant::LastScroll>,
+    app: Option<&str>,
+    pointer: Option<(i32, i32)>,
+    bounds: Option<Rect>,
+) -> Option<(Update, Option<crate::instant::LastScroll>)> {
+    use crate::instant::{Intent, LastScroll, MouseClickButton, PAGE_FRACTION, keys, match_intent};
+    let now = std::time::Instant::now();
+    let intent = match_intent(text, last_scroll, now, app)?;
+    let target_norm = || {
+        if let (Some((px, py)), Some(b)) = (pointer, bounds)
+            && b.width > 0
+            && b.height > 0
+        {
+            NormPoint {
+                x: (f64::from(px - b.x) / f64::from(b.width)).clamp(0.0, 1.0),
+                y: (f64::from(py - b.y) / f64::from(b.height)).clamp(0.0, 1.0),
+            }
+        } else {
+            NormPoint { x: 0.5, y: 0.5 }
+        }
+    };
+    let mut next_scroll = last_scroll;
+    let update = match intent {
+        Intent::Open { target } => {
+            if target.starts_with("http://") || target.starts_with("https://") {
+                Update::SemanticAction {
+                    intent: "open_url".into(),
+                    target,
+                    expected_effect: "Open URL".into(),
+                }
+            } else {
+                Update::SemanticAction {
+                    intent: "launch_app".into(),
+                    target,
+                    expected_effect: "Open application".into(),
+                }
+            }
+        }
+        Intent::Scroll { dx, dy, pages } => {
+            let px_dy = if pages != 0.0 {
+                let h = bounds.map(|b| b.height).unwrap_or(720);
+                (pages * f64::from(h) * PAGE_FRACTION).round() as i32
+            } else {
+                dy
+            };
+            // DeskDive backends use positive = up, negative = down.
+            let notches = ((px_dy.abs() as f64) / f64::from(crate::instant::NOTCH_PX))
+                .round()
+                .clamp(1.0, 20.0) as i32;
+            let delta = if px_dy >= 0 { -notches } else { notches };
+            next_scroll = Some(LastScroll {
+                at: now,
+                dx,
+                dy: px_dy,
+            });
+            Update::Ready(Action::Scroll {
+                target: Target::Point(target_norm()),
+                delta,
+            })
+        }
+        Intent::RepeatScroll { dx, dy, scale } => {
+            let px_dy = ((dy as f64) * scale).round() as i32;
+            let notches = ((px_dy.abs() as f64) / f64::from(crate::instant::NOTCH_PX))
+                .round()
+                .clamp(1.0, 20.0) as i32;
+            let delta = if px_dy >= 0 { -notches } else { notches };
+            next_scroll = Some(LastScroll {
+                at: now,
+                dx,
+                dy: px_dy,
+            });
+            Update::Ready(Action::Scroll {
+                target: Target::Point(target_norm()),
+                delta,
+            })
+        }
+        Intent::Press { keys: k } => Update::Ready(Action::Key {
+            chord: keys::to_desktop_chord(&k),
+        }),
+        Intent::Click { button, count } => Update::Ready(Action::Click {
+            target: Target::Point(target_norm()),
+            button: match button {
+                MouseClickButton::Left => MouseButton::Left,
+                MouseClickButton::Right => MouseButton::Right,
+                MouseClickButton::Middle => MouseButton::Middle,
+            },
+            count,
+        }),
+        Intent::Type { text } => Update::Ready(Action::Text(text)),
+        Intent::Minimize => Update::SemanticAction {
+            intent: "minimize_window".into(),
+            target: "active".into(),
+            expected_effect: "Minimize window".into(),
+        },
+        Intent::Close => Update::SemanticAction {
+            intent: "close_window".into(),
+            target: "active".into(),
+            expected_effect: "Close window".into(),
+        },
+        Intent::CloseTab => Update::Ready(Action::Key {
+            chord: vec!["Ctrl".into(), "w".into()],
+        }),
+    };
+    Some((update, next_scroll))
+}
 
 pub(super) fn parse(text: &str) -> Option<Update> {
     let text = text.trim();

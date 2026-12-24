@@ -47,10 +47,10 @@
 - Dropped features (`recording`, `tui`, `acp`/`uplink`): `recording_suite.rs`, `tui_suite.rs`, `cli_suite.rs`, `contracts_suite.rs`, `daemon_suite.rs`, `fault_matrix_suite.rs`, `hud_overlay_suite.rs`, `q3_replay_suite.rs`, `sensory_fluidity_suite.rs`, `native_win32_suite.rs` (references `RecordingState` / `hud_snapshot::for_recording`).
 - Inside ported suites: 5 macOS `AXSecureTextField` tests in `safety_v04_suite.rs`, 1 recording test in `memory_suite.rs`, 1 TUI test in `telemetry_i18n_suite.rs`, 1 ACP test in `logging_suite.rs`.
 
-## Phase 2: Instant commands, warm UIA worker, and 4-tier UI memory — DONE (pending live test window approval)
+## Phase 2: Instant commands, warm UIA worker, and 4-tier UI memory — DONE
 
 ### Done
-- Ported Freefall-derived instant command grammar in [src/instant/](src/instant/) (`mod.rs`, `keys.rs`, `open_links.rs`): scroll (notches/pages/15 s `again` & `a little more`), tabs, zoom, browser-guarded shortcuts (`find`, `back`, `forward`, `reload`, `new tab`, `close tab`), `undo`, `press <chord>`, `click`/`double`/`right click`, `type`, `open <app|url>`, `minimize`, `close`, polite prefix stripping, and tasky guard.
+- Ported Freefall-derived instant command grammar in [src/instant/](src/instant/) (`mod.rs`, `keys.rs`, `open_links.rs`): scroll (notches/pages/15 s `again` & `a little more`), tabs, zoom, browser-guarded shortcuts (`find`, `back`, `forward`, `reload`, `new tab`, `close tab`), `undo`, `press <chord>`, `click`/`double`/`right click`, `type`, `open <app|url>`, `minimize`, `close`, polite prefix stripping, tasky guard, and generic on-screen noun stop-words (`file`, `folder`, `menu`, `document`, etc., so `"open the file"` goes to the model).
 - Ported Freefall-derived streaming line parser (`LineParser`, `norm1000`↔pixel, element refs `#N`, smart-quote/bullet/fence stripping) and `StreamGuard` (dedup/reorder/divergence halt) in [src/grammar/](src/grammar/).
 - Added persistent warm UIA worker (`--aries-uia-worker`) in [src/desktop/semantic/uia.rs](src/desktop/semantic/uia.rs) using Job-Object-supervised `HelperKind::SemanticWorker` in [src/subprocess/mod.rs](src/subprocess/mod.rs) (u32be length-prefixed framing, COM + `CUIAutomation` initialized once, per-call timeout, auto-restart once on error/exit, `UiaSelector` lookup checking `UIA_IsPasswordPropertyId` before reading name/bounds).
 - Added Win32 direct/metadata helpers on `Win32Desktop` in [src/desktop/win32.rs](src/desktop/win32.rs) and [src/desktop/win32/focus.rs](src/desktop/win32/focus.rs): `minimize_window` (`SW_MINIMIZE`), `close_window` (`WM_CLOSE`), `window_class`, `window_dpi`, `app_version` (exe size+mtime fingerprint), and `system_uses_light_theme`.
@@ -60,16 +60,28 @@
   - Password fields are unconditionally refused from saving and discarded if encountered.
   - Stale entries are discarded without clicking the wrong spot and refound via the model.
   - Every resolution emits a `tracing::info!` event and appends a JSONL record (`step`, `model_calls`, `discarded_stale`, `verified`, `elapsed_us`) to `%LOCALAPPDATA%\Aries\resolution_log.jsonl`.
+- Wired `src/instant`, `src/grammar`, and `src/memory` into the real `aries.exe` command path:
+  - [turn.rs](src/control/owner/dialogue/turn.rs), [owner.rs](src/control/owner.rs), [session.rs](src/control/owner/session.rs), [dialogue.rs](src/control/owner/dialogue.rs), [control/instant.rs](src/control/instant.rs), [control/native.rs](src/control/native.rs), [control/work.rs](src/control/work.rs), [control/gate.rs](src/control/gate.rs).
+  - `work.rs` browser-only `Action::Key` recheck narrowed to `parse_browser` chords (`is_browser_recheck_chord`) so global instant chords (e.g. `zoom in`) work in any app while keeping browser-only safety rechecks intact.
+- Set `debug = "line-tables-only"` under `[profile.dev]` in [Cargo.toml](Cargo.toml) (kept disk at `19–25 GB` free across all 32 integration suites).
+- Added [tests/phase2_command_path.rs](tests/phase2_command_path.rs) exercising the real `ControlHandle::command()` path.
+- Fixed test isolation in `authority_suite.rs` and `routing_suite.rs` (`LOCALAPPDATA` + `AppData/Local/Aries`).
 
 ### Not done
-- Live run against a test window (not executed — awaiting user approval before moving mouse/typing on real desktop).
+- Tier 4 live model-discovery step was not exercised live (no API key configured; the live run used a pre-seeded UIA selector pointing to our test window).
+- `resolution_log.jsonl` for `Direct` instant commands currently logs `elapsed_us: 0` (before Win32 dispatch finishes) and empty `app` when no prior observation exists.
 - Phase 3+: `config/models.toml` & Credential Manager, Ask/Full permission modes & `Ctrl+Alt+S` stop hotkey, Slint UI & SVG logo, skill/voice/benchmarks/cleanup.
 
 ### How each item was verified
 - Phase 1 leftovers (`617697b`): 31 ported integration suites ran (11 initial path/example failures fixed and re-verified passing; `models_brain_suite::paused_reload_replaces_retained_memory_before_the_first_http_and_realtime_request` passed after fixing `history.rs`).
-- Unit tests: `cargo test --lib` → `549 passed; 0 failed; 5 ignored` (`27.27s`), covering instant grammar, streaming parser, `StreamGuard`, warm worker framed multi-request loop, zero-model-call repeats, move/resize survival, stale discard without misclick, password refusal, and v0→v1 migration.
+- Unit tests: `cargo test --lib` → `549 passed; 0 failed; 5 ignored` (`16.43s`).
+- Integration suites: all **32/32** passed (including `phase2_command_path`: 1, `control_suite`: 203, `authority_suite`: 37, `routing_suite`: 55, `surface_loopback_suite`: 103).
 - Clippy: `cargo clippy --all-targets -- -D warnings` → exit `0` (0 warnings).
-- Release build (thin LTO, 16 CGU): `cargo build --release` → exit `0` (`5m 10s`, `20,528,128 B` / `19.577 MiB`).
+- Release build (thin LTO, 16 CGU): `cargo build --release` → exit `0` (`4m 23s`, `19.05 GB` free).
+- Live run via `target\release\aries.exe run --text-only` against isolated `"Aries Live Test Window"` (temp `LOCALAPPDATA`, no model configured, foreground title asserted before every step):
+  1. Saved UIA selector (cold worker spawn) `"click target button"` → `uia_selector`, `model_calls: 0`, resolver `257.5 ms` (`257,503 µs`), end-to-end wall `1,775 ms` (`clicks=1`).
+  2. Repeat after move/resize (`(160,140) 360×200` → `(340,220) 440×260`) `"click target button"` → `uia_selector`, `model_calls: 0`, resolver `48.9 ms` (`48,927 µs`), end-to-end wall `344 ms` (`clicks=2`).
+  3. Instant command `"minimize this"` → `direct`, `model_calls: 0`, resolver logged `0 µs`, end-to-end wall `48 ms` (`minimized=True`).
 
 ### Next step
-Approve the live test-window run to finish Phase 2 verification, or start a new conversation for Phase 3 (`prompts/phase-3.md`).
+Start a new conversation with `Do prompts/phase-3.md` (providers, `config/models.toml`, and Windows Credential Manager).

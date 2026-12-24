@@ -555,7 +555,7 @@ async fn file_loading_redaction_and_process_precedence() {
     const CHILD: &str = "ARIES_ROUTING_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().unwrap();
-        let directory = home.path().join(".config/aries");
+        let directory = home.path().join("AppData/Local/Aries");
         std::fs::create_dir_all(&directory).unwrap();
         let env_file = directory.join("env");
         let store = aries::config::EnvFileStore::new(&env_file);
@@ -579,6 +579,7 @@ async fn file_loading_redaction_and_process_precedence() {
             .args(["--exact", "file_loading_redaction_and_process_precedence"])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
+            .env("LOCALAPPDATA", home.path().join("AppData/Local"))
             .env(CHILD, home.path())
             .env_remove("FILE_KEY")
             .env_remove("QUOTED_KEY")
@@ -2304,6 +2305,7 @@ async fn doctor_auth_attempts_each_realtime_route_once_and_never_prints_credenti
             .env_clear()
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
+            .env("LOCALAPPDATA", home.path().join("AppData/Local"))
             .env("TEST_AUTH", "private-fixture")
             .args(["doctor", "--auth", "--json", "--config"])
             .arg(path);

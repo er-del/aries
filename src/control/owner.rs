@@ -43,7 +43,7 @@ type BrowserCheck = BoxFuture<
         CommandOrigin,
         String,
         Option<CommandReply>,
-        Result<Update, ControlError>,
+        Result<Option<Update>, ControlError>,
     ),
 >;
 type MemoryReloadTask = (
@@ -119,6 +119,9 @@ pub(super) struct Owner {
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
     browser_check: Option<BrowserCheck>,
+    last_scroll: Option<crate::instant::LastScroll>,
+    warm_uia: Option<Arc<crate::desktop::semantic::uia::WarmUiaClient>>,
+    ui_memory: Option<crate::memory::UiMemoryStore>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
     capture_request: CaptureRequest,
@@ -313,6 +316,9 @@ impl Owner {
             token: CancellationToken::new(),
             job: None,
             browser_check: None,
+            last_scroll: None,
+            warm_uia: crate::desktop::semantic::uia::WarmUiaClient::try_new().map(Arc::new),
+            ui_memory: crate::memory::UiMemoryStore::open_default().ok(),
             last: None,
             client_observation: None,
             capture_request: config.capture.clone(),
@@ -532,7 +538,8 @@ impl Owner {
                 (origin, text, reply, shortcut) = async { self.browser_check.as_mut().unwrap().await }, if self.browser_check.is_some() => {
                     self.browser_check = None;
                     match shortcut {
-                        Ok(update) => self.admit_command(origin, text, reply, Some(update)).await,
+                        Ok(Some(update)) => self.admit_command(origin, text, reply, Some(update)).await,
+                        Ok(None) => self.admit_command_after_memory(origin, text, reply).await,
                         Err(error) => self.reject_command(reply, error),
                     }
                 }

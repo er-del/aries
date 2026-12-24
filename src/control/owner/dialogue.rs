@@ -666,7 +666,15 @@ impl ControlHandle {
             || (origin.can_remember() && RememberIntent::parse(text).is_some())
             || (origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
             || instant::parse(text).is_some()
+            || crate::instant::match_intent(text, None, std::time::Instant::now(), None).is_some()
             || browser_candidate(text)
+            || crate::memory::UiMemoryStore::open_default()
+                .ok()
+                .and_then(|s| s.load().ok())
+                .is_some_and(|file| {
+                    let norm = crate::memory::normalize_phrase(text);
+                    file.entries.iter().any(|e| e.phrase == norm)
+                })
     }
 }
 

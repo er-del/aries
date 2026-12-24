@@ -536,7 +536,9 @@ impl Work {
                         ResolvedStep::LaunchApp(id)
                     }
                     "launch_app" => ResolvedStep::LaunchApp(target.clone()),
-                    "focus_window" => ResolvedStep::FocusWindow(target.clone()),
+                    "focus_window" | "minimize_window" | "close_window" => {
+                        ResolvedStep::FocusWindow(target.clone())
+                    }
                     "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
                         chord: self.desktop.paste_chord(),
                     },
@@ -867,7 +869,10 @@ impl Work {
                 }
             }
         }
-        let mut before = if instant && matches!(update, Update::Ready(Action::Key { .. })) {
+        let mut before = if instant
+            && let Update::Ready(Action::Key { ref chord }) = update
+            && instant::is_browser_recheck_chord(chord)
+        {
             let fresh = if pin.is_some() {
                 self.before().await?
             } else {
@@ -1004,7 +1009,7 @@ impl Work {
                         };
                         (receipt, None)
                     }
-                    name @ ("open_url" | "launch_app") => {
+                    name @ ("open_url" | "launch_app" | "minimize_window" | "close_window") => {
                         let resolved_target = match name {
                             #[cfg(target_os = "linux")]
                             "launch_app" if native::validate_target(name, &target).is_ok() => {

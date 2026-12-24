@@ -134,6 +134,25 @@ pub(super) async fn dispatch(
             )
             .await;
     }
+    #[cfg(windows)]
+    if matches!(intent, "minimize_window" | "close_window") {
+        let hwnd_id = if target == "active" {
+            crate::desktop::win32::foreground_identity()
+                .map(|(_, w)| w.id)
+                .ok_or_else(|| {
+                    ControlError::from(DesktopError::Unavailable("No active window".into()))
+                })?
+        } else {
+            target.to_owned()
+        };
+        let result = if intent == "minimize_window" {
+            crate::desktop::Win32Desktop::minimize_window(&hwnd_id)
+        } else {
+            crate::desktop::Win32Desktop::close_window(&hwnd_id)
+        };
+        result.map_err(ControlError::from)?;
+        return Ok(DispatchDisposition::Dispatched);
+    }
     work.wait(launch(intent, target)).await?;
     Ok(DispatchDisposition::Dispatched)
 }
@@ -169,6 +188,9 @@ pub(super) fn validate_target(intent: &str, target: &str) -> Result<(), ControlE
         || target.contains(char::is_control)
     {
         return Err(ControlError::InvalidRequest("Invalid native target".into()));
+    }
+    if matches!(intent, "minimize_window" | "close_window") {
+        return Ok(());
     }
     if intent == "open_url"
         && !Url::parse(target)

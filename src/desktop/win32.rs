@@ -28,7 +28,8 @@ use windows_sys::{
 };
 
 use super::*;
-pub(super) use focus::{excluded_class, foreground_identity};
+pub(super) use focus::excluded_class;
+pub(crate) use focus::foreground_identity;
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
 

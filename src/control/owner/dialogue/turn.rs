@@ -57,18 +57,147 @@ impl Owner {
         text: String,
         reply: Option<CommandReply>,
     ) {
+        let caps = self.desktop.capabilities();
         let instant = if origin == CommandOrigin::CommittedSpeech
             && let Some(literal) = dictation(&text)
         {
             Some(Update::Ready(Action::Text(literal.into())))
+        } else if caps.capture {
+            if let Some(legacy) = instant::parse(&text) {
+                if let Some(store) = &self.ui_memory {
+                    let _ = store.append_resolution(&crate::memory::ResolutionRecord {
+                        timestamp_ms: crate::memory::store::now_unix_ms(),
+                        phrase: crate::memory::normalize_phrase(&text),
+                        app: self
+                            .last
+                            .as_ref()
+                            .and_then(|o| o.active_window.as_ref())
+                            .and_then(|w| w.app.as_deref())
+                            .map(crate::memory::normalize_app)
+                            .unwrap_or_default(),
+                        step: crate::memory::ResolutionStep::Direct,
+                        model_calls: 0,
+                        discarded_stale: false,
+                        verified: true,
+                        elapsed_us: 0,
+                    });
+                }
+                Some(legacy)
+            } else if !browser_candidate(&text) {
+                let last_obs = self.last.as_ref();
+                let active_app = last_obs
+                    .and_then(|o| o.active_window.as_ref())
+                    .and_then(|w| w.app.as_deref());
+                let bounds = last_obs.map(|o| o.bounds);
+                let pointer = last_obs
+                    .and_then(|o| o.pointer.as_ref())
+                    .and_then(|p| {
+                        bounds.map(|b| {
+                            (
+                                b.x + (p.point.x * f64::from(b.width)) as i32,
+                                b.y + (p.point.y * f64::from(b.height)) as i32,
+                            )
+                        })
+                    });
+                if let Some((update, next_scroll)) =
+                    instant::parse_aries(&text, self.last_scroll, active_app, pointer, bounds)
+                {
+                    self.last_scroll = next_scroll;
+                    if let Some(store) = &self.ui_memory {
+                        let _ = store.append_resolution(&crate::memory::ResolutionRecord {
+                            timestamp_ms: crate::memory::store::now_unix_ms(),
+                            phrase: crate::memory::normalize_phrase(&text),
+                            app: active_app.map(crate::memory::normalize_app).unwrap_or_default(),
+                            step: crate::memory::ResolutionStep::Direct,
+                            model_calls: 0,
+                            discarded_stale: false,
+                            verified: true,
+                            elapsed_us: 0,
+                        });
+                    }
+                    tracing::info!(
+                        target: "aries::memory",
+                        step = ?crate::memory::ResolutionStep::Direct,
+                        model_calls = 0u32,
+                        "action_resolved"
+                    );
+                    Some(update)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
-            self.desktop
-                .capabilities()
-                .capture
-                .then(|| instant::parse(&text))
-                .flatten()
+            None
         };
         self.admit_command(origin, text, reply, instant).await;
+    }
+
+    pub(in crate::control::owner) async fn admit_command_after_memory(
+        &mut self,
+        origin: CommandOrigin,
+        text: String,
+        reply: Option<CommandReply>,
+    ) {
+        if brain::is_disabled(&self.models.brain) {
+            self.reject_command(reply, brain::no_brain_selected().into());
+            return;
+        }
+        let mut mic = self.speech.take();
+        if let Some(microphone) = &mut mic {
+            microphone.onset = SpeechOnset::default();
+            microphone.check = None;
+        }
+        if matches!(self.status.state, Ready | Listening)
+            && self.job.is_none()
+            && self.dialogue.as_ref().is_some_and(|brain| brain.dormant)
+        {
+            self.partial(String::new());
+            self.repeats.reset();
+            self.progress = gate::ProgressGuard::default();
+            self.status.state = Running;
+        } else if let Err(error) = self.interrupt(Running).await {
+            if let Some(reply) = reply {
+                reply.reject(error);
+            }
+            return;
+        }
+        self.begin_turn();
+        self.context.set_objective(self.turn_id, text.clone());
+        self.command_origin = Some(origin);
+        self.command_acted = false;
+        let reply = match reply {
+            Some(CommandReply::Accepted(tx)) => Some(tx),
+            Some(CommandReply::Terminal(tx)) => {
+                self.terminal = Some(tx);
+                None
+            }
+            None => None,
+        };
+        self.speech = mic;
+        if self.speech.is_none() {
+            self.listen();
+        }
+        if let Some(store) = &self.ui_memory {
+            let _ = store.append_resolution(&crate::memory::ResolutionRecord {
+                timestamp_ms: crate::memory::store::now_unix_ms(),
+                phrase: crate::memory::normalize_phrase(&text),
+                app: self
+                    .last
+                    .as_ref()
+                    .and_then(|o| o.active_window.as_ref())
+                    .and_then(|w| w.app.as_deref())
+                    .map(crate::memory::normalize_app)
+                    .unwrap_or_default(),
+                step: crate::memory::ResolutionStep::Model,
+                model_calls: 1,
+                discarded_stale: false,
+                verified: false,
+                elapsed_us: 0,
+            });
+        }
+        self.prepare_brain(BrainInput::Text(text), reply);
     }
 
     pub(in crate::control::owner) fn reject_command(
@@ -160,31 +289,60 @@ impl Owner {
             }
             return;
         }
-        if instant.is_none() && brain::is_disabled(&self.models.brain) {
+        let has_saved_memory = self.ui_memory.as_ref().is_some_and(|store| {
+            let norm = crate::memory::normalize_phrase(&text);
+            store
+                .load()
+                .ok()
+                .is_some_and(|file| file.entries.iter().any(|e| e.phrase == norm))
+        });
+        if instant.is_none() && (brain::is_disabled(&self.models.brain) || has_saved_memory) {
             let caps = self.desktop.capabilities();
             if caps.capture
                 && caps.input_injection
                 && self.browser_check.is_none()
-                && browser_candidate(&text)
+                && (has_saved_memory || browser_candidate(&text))
             {
-                // A shortcut needs live focus. Keep the check cancellable and
-                // leave the client's observation and current Turn untouched.
                 let work = self.work();
                 let request = self.config.capture.clone();
+                let ui_memory = self.ui_memory.clone();
+                let warm_uia = self.warm_uia.clone();
+                let disabled = brain::is_disabled(&self.models.brain);
                 self.browser_check = Some(Box::pin(async move {
-                    let shortcut = work
-                        .wait(work.desktop.observe_passive(request))
-                        .await
-                        .and_then(|frame| {
-                            instant::parse_browser(&text, frame.active_window.as_ref())
-                                .ok_or_else(|| brain::no_brain_selected().into())
-                        });
-                    (origin, text, reply, shortcut)
+                    let started = Instant::now();
+                    let outcome = match work.wait(work.desktop.observe_passive(request)).await {
+                        Ok(frame) => {
+                            if let Some(update) =
+                                instant::parse_browser(&text, frame.active_window.as_ref())
+                            {
+                                Ok(Some(update))
+                            } else if let Some(resolved) =
+                                resolve_saved_memory(
+                                    &text,
+                                    &frame,
+                                    ui_memory.as_ref(),
+                                    warm_uia.as_deref(),
+                                    started,
+                                )
+                                .await
+                            {
+                                Ok(Some(resolved))
+                            } else if disabled {
+                                Err(brain::no_brain_selected().into())
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    };
+                    (origin, text, reply, outcome)
                 }));
-            } else {
-                self.reject_command(reply, brain::no_brain_selected().into());
+                return;
             }
-            return;
+            if brain::is_disabled(&self.models.brain) {
+                self.reject_command(reply, brain::no_brain_selected().into());
+                return;
+            }
         }
         let mut mic = self.speech.take();
         if let Some(microphone) = &mut mic {
@@ -916,11 +1074,30 @@ impl Owner {
             }
             BrainEvent::TextDelta(text) => {
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.origin == origin) {
-                    turn.answer.extend(text.chars().take(
+                    let clean = turn.stream_guard.feed_plain(&text);
+                    if turn.stream_guard.diverged.is_some() {
+                        tracing::warn!(
+                            target: "aries::grammar",
+                            reason = turn.stream_guard.diverged,
+                            "stream_guard_diverged"
+                        );
+                        return;
+                    }
+                    let parsed = turn.line_parser.feed(&clean, None);
+                    if !parsed.is_empty() {
+                        tracing::debug!(
+                            target: "aries::grammar",
+                            commands = parsed.len(),
+                            "streamed_commands_parsed"
+                        );
+                    }
+                    turn.answer.extend(clean.chars().take(
                         SessionMemory::MAX_CHARS.saturating_sub(turn.answer.chars().count()),
                     ));
+                    let _ = self.events.send(SessionEvent::Text(clean));
+                } else {
+                    let _ = self.events.send(SessionEvent::Text(text));
                 }
-                let _ = self.events.send(SessionEvent::Text(text));
             }
         }
     }
@@ -1382,4 +1559,205 @@ impl Owner {
         self.status.state = Running;
         self.prepare_brain(prompt, None);
     }
+}
+
+/// Resolve a saved UI memory entry against the live observation before calling a model.
+/// Tier 2 uses the warm persistent UIA worker; Tier 3 checks corner-relative position + pixel patch.
+async fn resolve_saved_memory(
+    text: &str,
+    frame: &Observation,
+    ui_memory: Option<&crate::memory::UiMemoryStore>,
+    warm_uia: Option<&crate::desktop::semantic::uia::WarmUiaClient>,
+    started: Instant,
+) -> Option<Update> {
+    use crate::memory::{
+        PATCH_MAD_THRESHOLD, PATCH_SIZE, PatchSignature, ResolutionRecord, ResolutionStep,
+        SavedActionKind, UiTheme, normalize_app, normalize_phrase, store::now_unix_ms,
+    };
+
+    let store = ui_memory?;
+    let active = frame.active_window.as_ref()?;
+    let app = normalize_app(active.app.as_deref()?);
+    let phrase = normalize_phrase(text);
+    let entry = store.find(&phrase, &app).ok()??;
+    let mut discarded = false;
+
+    let action_at = |point: (i32, i32), action: &SavedActionKind| -> Option<Update> {
+        let b = frame.bounds;
+        if b.width == 0 || b.height == 0 {
+            return None;
+        }
+        let target = Target::Point(NormPoint {
+            x: (f64::from(point.0 - b.x) / f64::from(b.width)).clamp(0.0, 1.0),
+            y: (f64::from(point.1 - b.y) / f64::from(b.height)).clamp(0.0, 1.0),
+        });
+        Some(match action {
+            SavedActionKind::Click { button, count } => Update::Ready(Action::Click {
+                target,
+                button: match button.as_str() {
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                },
+                count: (*count).clamp(1, 3),
+            }),
+            SavedActionKind::Type { text } => Update::Ready(Action::Text(text.clone())),
+            SavedActionKind::Key { keys } => Update::Ready(Action::Key {
+                chord: keys.clone(),
+            }),
+            SavedActionKind::Minimize => Update::SemanticAction {
+                intent: "minimize_window".into(),
+                target: active.id.clone(),
+                expected_effect: "Minimize window".into(),
+            },
+            SavedActionKind::Close => Update::SemanticAction {
+                intent: "close_window".into(),
+                target: active.id.clone(),
+                expected_effect: "Close window".into(),
+            },
+            SavedActionKind::Open { target } => Update::SemanticAction {
+                intent: if target.starts_with("http://") || target.starts_with("https://") {
+                    "open_url"
+                } else {
+                    "launch_app"
+                }
+                .into(),
+                target: target.clone(),
+                expected_effect: "Open target".into(),
+            },
+        })
+    };
+
+    // Tier 2: Saved UI Automation selector via the warm persistent UIA worker.
+    if let Some(ref selector) = entry.selector
+        && let Some(client) = warm_uia
+    {
+        let hwnd = active
+            .id
+            .trim()
+            .strip_prefix("0x")
+            .or_else(|| active.id.trim().strip_prefix("0X"))
+            .and_then(|h| usize::from_str_radix(h, 16).ok())
+            .or_else(|| active.id.trim().parse::<usize>().ok());
+        match client
+            .find_selector(selector.clone(), hwnd, Duration::from_millis(250))
+            .await
+        {
+            Ok(Some(found)) if found.protected => {
+                let _ = store.delete(&entry.id);
+                discarded = true;
+            }
+            Ok(Some(found)) => {
+                if let Some(rect) = found.rect {
+                    let center = (
+                        rect.x.saturating_add((rect.width / 2) as i32),
+                        rect.y.saturating_add((rect.height / 2) as i32),
+                    );
+                    if let Some(update) = action_at(center, &entry.action) {
+                        let _ = store.record_hit(&entry.id);
+                        let record = ResolutionRecord {
+                            timestamp_ms: now_unix_ms(),
+                            phrase,
+                            app,
+                            step: ResolutionStep::UiaSelector,
+                            model_calls: 0,
+                            discarded_stale: false,
+                            verified: true,
+                            elapsed_us: started.elapsed().as_micros() as u64,
+                        };
+                        tracing::info!(
+                            target: "aries::memory",
+                            step = ?record.step,
+                            model_calls = 0u32,
+                            elapsed_us = record.elapsed_us,
+                            "action_resolved"
+                        );
+                        let _ = store.append_resolution(&record);
+                        return Some(update);
+                    }
+                }
+                let _ = store.delete(&entry.id);
+                discarded = true;
+            }
+            _ => {
+                let _ = store.delete(&entry.id);
+                discarded = true;
+            }
+        }
+    }
+
+    // Tier 3: Saved window-relative position + app_version/DPI/theme + patch check.
+    if !discarded
+        && let Some(ref pos) = entry.position
+        && let Some(win_bounds) = active.bounds
+    {
+        #[cfg(windows)]
+        let (app_version, dpi, theme) = (
+            crate::desktop::Win32Desktop::app_version(&active.id)
+                .unwrap_or_else(|| pos.app_version.clone()),
+            crate::desktop::Win32Desktop::window_dpi(&active.id).unwrap_or(pos.dpi),
+            if crate::desktop::Win32Desktop::system_uses_light_theme() {
+                UiTheme::Light
+            } else {
+                UiTheme::Dark
+            },
+        );
+        #[cfg(not(windows))]
+        let (app_version, dpi, theme) = (pos.app_version.clone(), pos.dpi, pos.theme);
+
+        if pos.environment_matches(&app_version, dpi, theme) {
+            let (px, py) = pos.corner.resolve(win_bounds, pos.dx, pos.dy);
+            let fx = px - frame.bounds.x;
+            let fy = py - frame.bounds.y;
+            if let Some(live_patch) = PatchSignature::capture(&frame.frame, fx, fy, PATCH_SIZE)
+                && pos.patch.matches(&live_patch, PATCH_MAD_THRESHOLD)
+                && let Some(update) = action_at((px, py), &entry.action)
+            {
+                let _ = store.record_hit(&entry.id);
+                let record = ResolutionRecord {
+                    timestamp_ms: now_unix_ms(),
+                    phrase,
+                    app,
+                    step: ResolutionStep::SavedPosition,
+                    model_calls: 0,
+                    discarded_stale: false,
+                    verified: true,
+                    elapsed_us: started.elapsed().as_micros() as u64,
+                };
+                tracing::info!(
+                    target: "aries::memory",
+                    step = ?record.step,
+                    model_calls = 0u32,
+                    elapsed_us = record.elapsed_us,
+                    "action_resolved"
+                );
+                let _ = store.append_resolution(&record);
+                return Some(update);
+            }
+        }
+        // Environment or pixel patch changed: discard stale entry without clicking.
+        let _ = store.delete(&entry.id);
+        let _ = store.append_resolution(&ResolutionRecord {
+            timestamp_ms: now_unix_ms(),
+            phrase,
+            app,
+            step: ResolutionStep::Unresolved,
+            model_calls: 0,
+            discarded_stale: true,
+            verified: false,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
+    } else if discarded {
+        let _ = store.append_resolution(&ResolutionRecord {
+            timestamp_ms: now_unix_ms(),
+            phrase,
+            app,
+            step: ResolutionStep::Unresolved,
+            model_calls: 0,
+            discarded_stale: true,
+            verified: false,
+            elapsed_us: started.elapsed().as_micros() as u64,
+        });
+    }
+    None
 }

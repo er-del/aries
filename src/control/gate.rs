@@ -586,7 +586,9 @@ pub(super) fn details(
                 "clipboard_paste" | "paste" => ReviewAction::Paste { characters: None },
                 "launch_app" | "launch" => ReviewAction::LaunchApp,
                 "open_url" => ReviewAction::OpenUrl,
-                "focus_window" | "focus" => ReviewAction::FocusWindow,
+                "focus_window" | "focus" | "minimize_window" | "close_window" => {
+                    ReviewAction::FocusWindow
+                }
                 _ => ReviewAction::Click {
                     button: crate::desktop::MouseButton::Left,
                     count: 1,

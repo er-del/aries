@@ -639,6 +639,7 @@ fn isolated_memory(test: &str) -> Option<(ControlConfig, MemoryStore)> {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .env("HOME", root.path())
                 .env("USERPROFILE", root.path())
+                .env("LOCALAPPDATA", root.path().join("AppData/Local"))
                 .env(CHILD, root.path())
                 .args(["--exact", test, "--test-threads=1", "-q"])
                 .status()

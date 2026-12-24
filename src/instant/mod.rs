@@ -372,7 +372,29 @@ pub fn match_intent(
             || is_tasky(name)
             || matches!(
                 nl.as_str(),
-                "tab" | "window" | "it" | "this" | "that" | "up" | "a new tab" | "new tab"
+                "tab"
+                    | "window"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "up"
+                    | "a new tab"
+                    | "new tab"
+                    | "file"
+                    | "folder"
+                    | "document"
+                    | "page"
+                    | "link"
+                    | "email"
+                    | "message"
+                    | "menu"
+                    | "dialog"
+                    | "button"
+                    | "panel"
+                    | "drawer"
+                    | "sidebar"
+                    | "app"
+                    | "application"
             )
         {
             return None;
