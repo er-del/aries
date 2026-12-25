@@ -1,4 +1,9 @@
 fn main() {
+    println!("cargo:rerun-if-changed=ui/theme.slint");
+    println!("cargo:rerun-if-changed=ui/command_bar.slint");
+    println!("cargo:rerun-if-changed=assets/aries.svg");
+    slint_build::compile("ui/command_bar.slint").expect("failed to compile ui/command_bar.slint");
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
@@ -13,6 +18,7 @@ fn embed_windows_version_info() {
         use std::process::Command;
 
         println!("cargo:rerun-if-changed=build.rs");
+        println!("cargo:rerun-if-changed=assets/aries.ico");
 
         let parse_part = |name: &str| -> u16 {
             std::env::var(name)
@@ -30,8 +36,21 @@ fn embed_windows_version_info() {
         let rc_path = out_dir.join("aries.rc");
         let res_path = out_dir.join("aries.res");
 
+        let ico_path = std::env::current_dir()
+            .expect("missing cwd")
+            .join("assets")
+            .join("aries.ico");
+        let ico_line = if ico_path.exists() {
+            format!(
+                "1 ICON \"{}\"\n",
+                ico_path.display().to_string().replace('\\', "\\\\")
+            )
+        } else {
+            String::new()
+        };
+
         let rc_source = format!(
-            "1 VERSIONINFO\n\
+            "{ico_line}1 VERSIONINFO\n\
 FILEVERSION {num_ver}\n\
 PRODUCTVERSION {num_ver}\n\
 FILEFLAGSMASK 0x3fL\n\

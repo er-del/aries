@@ -692,6 +692,70 @@ async fn ctrl_alt_s_and_double_esc_stop_in_both_ask_and_full_modes_and_release_i
 }
 
 #[tokio::test]
+async fn ctrl_alt_s_terminates_after_ctrl_pause_in_both_modes() {
+    for full in [false, true] {
+        let (handle, inner, desktop, _overlay, sink) = start_with_mode(full).await;
+        desktop.set_apply_delay(Duration::from_millis(800));
+        let _obs = handle.observe(Default::default()).await.unwrap();
+        let handle_bg = handle.clone();
+        let task = tokio::spawn(async move {
+            let _ = handle_bg
+                .submit(
+                    env_for(&handle_bg).await,
+                    Update::Ready(Action::Text("long typing".into())),
+                )
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // 1. Pressing Ctrl first triggers keyboard takeover and pauses Aries.
+        inner.inject_physical(InputKind::Key {
+            key: "Key".into(),
+            pressed: true,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            handle.status().await.unwrap().state,
+            SessionState::Paused,
+            "Ctrl down before Alt+S must pause Aries in full={full}"
+        );
+        // 2. Pressing Alt while paused keeps Aries paused.
+        inner.inject_physical(InputKind::Key {
+            key: "Key".into(),
+            pressed: true,
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            handle.status().await.unwrap().state,
+            SessionState::Paused,
+            "Alt down while paused must remain Paused in full={full}"
+        );
+        // 3. Completing Ctrl+Alt+S must still end the task (Paused -> Terminated).
+        let before_releases = desktop.release_count();
+        inner.inject_physical(InputKind::Key {
+            key: "Ctrl+Alt+S".into(),
+            pressed: true,
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            handle.status().await.unwrap().state,
+            SessionState::Terminated,
+            "Ctrl+Alt+S must terminate even when Aries is already Paused (full={full})"
+        );
+        assert!(
+            desktop.release_count() > before_releases,
+            "Ctrl+Alt+S from Paused must still call release_all_inputs()"
+        );
+        assert!(
+            sink.actions()
+                .iter()
+                .any(|r| r.outcome == ActionOutcome::Stopped),
+            "Ctrl+Alt+S from Paused must log ActionOutcome::Stopped"
+        );
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
 async fn physical_mouse_and_keyboard_takeover_pause_in_both_modes() {
     for full in [false, true] {
         // 1. Physical left click mid-actuation pauses Aries and releases held inputs.

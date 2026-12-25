@@ -147,3 +147,29 @@ Alternative option considered: splitting `aries-core` / `aries-win32` / `aries-u
    - `profile.dist`: inherits `release`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"` (for benchmarks and final releases).
    - Run tests in the **debug** profile (`cargo test`).
 7. **Known DeskDive failure to fix:** Root-cause and fix `overlay::win32::tests::scroll_registration_returns_only_with_the_acknowledged_review` without weakening or ignoring it.
+
+---
+
+## 6. Phase 5 UI Design Note (Slint)
+
+### Process Ownership & IPC
+- The resident **Aries daemon** owns the control core (`ControlRuntime`), native click-through overlay (`Aries.Layer`), tray icon, and global hotkeys (`Ctrl+Alt+Space` command bar, `Ctrl+Alt+S` and double-`Esc` stop).
+- The **Slint UI thread** lives inside the same resident desktop process (no separate webview, Electron, or second UI toolkit) and communicates with the `ControlRuntime` asynchronously over bounded `tokio::sync::mpsc` / `watch` channels.
+- CLI invocations (`aries bar`, `aries ui`) send a single-shot request over the existing owner-only SDDL named pipe IPC to show/focus the already-created window.
+- **No blocking on the UI thread:** disk I/O, network calls, Credential Manager access, and UIA queries all run on background Tokio tasks and post view-model snapshots back via `slint::invoke_from_event_loop`.
+
+### Sub-100 ms Command Bar Show
+- Cold-spawning `aries.exe` takes ~84 ms on this PC, so spawning on hotkey would exceed the 100 ms target.
+- Instead, the Slint command bar window is **created hidden at startup** (with `borderless` / `always-on-top` window attributes) and warmed on first launch.
+- When `Ctrl+Alt+Space` fires, the resident process moves it to the center of the active monitor, sets the snapshot (active model, local/hosted badge, mode, state), calls `show()`, focuses the input box, and returns focus to the previous window before executing any action.
+
+### Performance Budget Impact
+- **Idle CPU:** 0% (event-driven Slint + winit loop; no busy polling or background animations while hidden).
+- **Idle memory (< 80 MB):** Using Slint's **software renderer** (`renderer-software`, no persistent GPU/OpenGL/D3D swap-chain driver allocation) keeps resident memory lean while still rendering crisp anti-aliased Segoe UI Variable text and rounded surfaces. Measured numbers will be recorded in `BENCHMARKS.md`.
+- **Cold start (< 500 ms):** The command bar is created hidden after tray startup; `window.hide()` keeps it unmapped until hotkey. No font-scanning bloat or heavy image assets at startup.
+
+### Slint Version & License
+- **Crate:** `slint` `1.19.1` (`slint-build` `1.19.1`), checked via `cargo search slint` / `cargo info slint` and official Slint docs (`https://slint.dev/docs`).
+- **License chosen:** `LicenseRef-Slint-Royalty-free-2.0` (triple-licensed under `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0`).
+- **Why:** Free for desktop applications, allows keeping Aries itself under `MIT OR Apache-2.0`, and does not trigger GPL copyleft. (Embedded systems are excluded from Royalty-free 2.0, which does not apply to Windows 11 desktop Aries.)
+- **Attribution required:** Visible attribution stating Aries is built with Slint (shown in the Settings / About section via `AboutSlint` or a "Built with Slint" notice) and recorded in `THIRD_PARTY_NOTICES.md`.

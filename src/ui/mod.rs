@@ -1,0 +1,198 @@
+//! Aries Phase 5 Slint UI layer (command bar, theme, view models, and safety guards).
+//!
+//! Safety invariants enforced here:
+//! - No network, disk, Credential Manager, or UIA work runs on the UI thread.
+//! - Command bar accepts submissions only from real human keyboard input.
+//! - Aries cannot synthesize its own command bar or stop hotkeys.
+//! - Switching to Full mode is never exposed in the command bar or tray.
+
+use crate::control::SessionState;
+
+slint::include_modules!();
+
+pub mod render;
+
+/// Default configurable global hotkeys.
+pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Ctrl+Alt+Space";
+pub const DEFAULT_STOP_HOTKEY: &str = "Ctrl+Alt+S";
+
+/// Who attempted to fill or submit the command bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionOrigin {
+    HumanKeyboard,
+    ModelOutput,
+    Mcp,
+    ScreenText,
+    Memory,
+}
+
+/// Only real human keyboard input may submit a command through the command bar.
+pub fn command_bar_accepts_submission(origin: SubmissionOrigin) -> bool {
+    matches!(origin, SubmissionOrigin::HumanKeyboard)
+}
+
+/// Returns true if `chord` matches Aries's own command bar hotkey or stop hotkey.
+/// Used to prevent model, memory, instant command, or MCP actions from synthesizing them.
+pub fn is_own_hotkey_chord(chord: &str, command_bar_hotkey: &str, stop_hotkey: &str) -> bool {
+    let norm = normalize_chord(chord);
+    if norm.is_empty() {
+        return false;
+    }
+    norm == normalize_chord(command_bar_hotkey)
+        || norm == normalize_chord(stop_hotkey)
+        || norm == "ctrl+alt+s"
+        || norm == "ctrl+alt+space"
+}
+
+fn normalize_chord(chord: &str) -> String {
+    let mut parts: Vec<String> = chord
+        .split('+')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "control" | "ctrl" | "lctrl" | "rctrl" => "ctrl".to_string(),
+            "option" | "alt" | "lalt" | "ralt" => "alt".to_string(),
+            "spacebar" | "space" => "space".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    parts.sort();
+    parts.join("+")
+}
+
+/// Plain-language message when registering the command bar hotkey fails.
+pub fn explain_hotkey_conflict(hotkey: &str) -> String {
+    format!(
+        "Could not register {hotkey} because another app is already using it. Open Settings to pick a different shortcut."
+    )
+}
+
+/// Pure-Rust view model for the Slint command bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandBarViewModel {
+    pub prompt_text: String,
+    pub phase: BarPhase,
+    pub status_detail: String,
+    pub active_model: String,
+    pub model_is_local: bool,
+    pub full_mode_active: bool,
+    pub stop_hotkey: String,
+    pub dark_mode: bool,
+    pub high_contrast: bool,
+    pub reduce_motion: bool,
+}
+
+impl Default for CommandBarViewModel {
+    fn default() -> Self {
+        Self {
+            prompt_text: String::new(),
+            phase: BarPhase::Idle,
+            status_detail: "Type a task and press Enter. Press Esc to close.".into(),
+            active_model: "Gemini 2.5 Flash".into(),
+            model_is_local: false,
+            full_mode_active: false,
+            stop_hotkey: DEFAULT_STOP_HOTKEY.into(),
+            dark_mode: false,
+            high_contrast: false,
+            reduce_motion: false,
+        }
+    }
+}
+
+impl CommandBarViewModel {
+    /// Map the core `SessionState` into a command bar phase.
+    pub fn phase_from_session(state: SessionState) -> BarPhase {
+        match state {
+            SessionState::Ready | SessionState::Listening | SessionState::Editing => BarPhase::Idle,
+            SessionState::Running => BarPhase::Acting,
+            SessionState::Reviewing => BarPhase::WaitingConfirmation,
+            SessionState::Paused => BarPhase::Paused,
+            SessionState::Terminated => BarPhase::Stopped,
+        }
+    }
+
+    /// Push this view model onto a live Slint `CommandBarWindow`.
+    pub fn apply_to(&self, window: &CommandBarWindow) {
+        window.set_dark_mode(self.dark_mode);
+        window.set_high_contrast(self.high_contrast);
+        window.set_reduce_motion(self.reduce_motion);
+        window.set_prompt_text(self.prompt_text.as_str().into());
+        window.set_phase(self.phase);
+        window.set_status_detail(self.status_detail.as_str().into());
+        window.set_active_model(self.active_model.as_str().into());
+        window.set_model_is_local(self.model_is_local);
+        window.set_full_mode_active(self.full_mode_active);
+        window.set_stop_hotkey(self.stop_hotkey.as_str().into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_bar_only_accepts_human_keyboard_submissions() {
+        assert!(command_bar_accepts_submission(
+            SubmissionOrigin::HumanKeyboard
+        ));
+        assert!(!command_bar_accepts_submission(SubmissionOrigin::ModelOutput));
+        assert!(!command_bar_accepts_submission(SubmissionOrigin::Mcp));
+        assert!(!command_bar_accepts_submission(SubmissionOrigin::ScreenText));
+        assert!(!command_bar_accepts_submission(SubmissionOrigin::Memory));
+    }
+
+    #[test]
+    fn own_hotkey_detection_blocks_variants_and_reordering() {
+        assert!(is_own_hotkey_chord(
+            "Alt+Ctrl+Space",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
+            "control+alt+s",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
+            "Ctrl+Shift+K",
+            "Ctrl+Shift+K",
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(!is_own_hotkey_chord(
+            "Ctrl+C",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+    }
+
+    #[test]
+    fn hotkey_conflict_message_is_plain_english() {
+        let msg = explain_hotkey_conflict("Ctrl+Alt+Space");
+        assert!(msg.contains("Ctrl+Alt+Space"));
+        assert!(msg.contains("Settings"));
+    }
+
+    #[test]
+    fn session_state_maps_to_expected_bar_phase() {
+        assert_eq!(
+            CommandBarViewModel::phase_from_session(SessionState::Ready),
+            BarPhase::Idle
+        );
+        assert_eq!(
+            CommandBarViewModel::phase_from_session(SessionState::Running),
+            BarPhase::Acting
+        );
+        assert_eq!(
+            CommandBarViewModel::phase_from_session(SessionState::Reviewing),
+            BarPhase::WaitingConfirmation
+        );
+        assert_eq!(
+            CommandBarViewModel::phase_from_session(SessionState::Paused),
+            BarPhase::Paused
+        );
+        assert_eq!(
+            CommandBarViewModel::phase_from_session(SessionState::Terminated),
+            BarPhase::Stopped
+        );
+    }
+}

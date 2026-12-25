@@ -26,6 +26,7 @@ pub mod subprocess;
 pub mod surface;
 pub mod telemetry;
 pub mod tray;
+pub mod ui;
 #[rustfmt::skip]
 pub mod ui_copy;
 mod utc;

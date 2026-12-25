@@ -1,0 +1,336 @@
+import { Theme } from "theme.slint";
+
+export enum BarPhase {
+    idle,
+    planning,
+    acting,
+    waiting-confirmation,
+    done,
+    failed,
+    stopped,
+    paused,
+}
+
+component Badge inherits Rectangle {
+    in property <string> label;
+    in property <color> bg;
+    in property <color> fg;
+    in property <color> outline: transparent;
+
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    background: bg;
+    border-width: outline == transparent ? 0px : 1px;
+    border-color: outline;
+    min-width: label-text.preferred-width + 16px;
+
+    label-text := Text {
+        text: root.label;
+        color: root.fg;
+        font-family: Theme.font-family;
+        font-size: Theme.font-xs;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: root.label;
+
+    height: 28px;
+    min-width: btn-text.preferred-width + 20px;
+    border-radius: Theme.radius-sm;
+    background: primary
+        ? (touch.has-hover ? Theme.accent.darker(0.1) : Theme.accent)
+        : (touch.has-hover ? Theme.surface-subtle : Theme.surface-bg);
+    border-width: primary ? 0px : (focus-scope.has-focus ? 2px : 1px);
+    border-color: focus-scope.has-focus ? Theme.focus-ring : Theme.border-strong;
+
+    animate background { duration: Theme.anim-fast; }
+
+    btn-text := Text {
+        text: root.label;
+        color: root.primary ? Theme.text-on-accent : Theme.text-primary;
+        font-family: Theme.font-family;
+        font-size: Theme.font-sm;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    focus-scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component CommandBarWindow inherits Window {
+    title: "Aries Command Bar";
+    no-frame: true;
+    always-on-top: true;
+    width: 640px;
+    min-height: 112px;
+    background: transparent;
+
+    in-out property <bool> dark-mode <=> Theme.dark;
+    in-out property <bool> high-contrast <=> Theme.high-contrast;
+    in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+
+    in-out property <string> prompt-text: "";
+    in-out property <BarPhase> phase: BarPhase.idle;
+    in-out property <string> status-title: "Ready";
+    in-out property <string> status-detail: "Type a task and press Enter. Press Esc to close.";
+    in-out property <string> active-model: "Gemini 2.5 Flash";
+    in-out property <bool> model-is-local: false;
+    in-out property <bool> full-mode-active: false;
+    in-out property <string> stop-hotkey: "Ctrl+Alt+S";
+
+    callback submit(string);
+    callback dismiss();
+    callback resume-requested();
+    callback stop-requested();
+    callback focus-input-requested();
+
+    public function focus-prompt() {
+        prompt-input.focus();
+    }
+
+    // Outer card surface
+    card := Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface-bg;
+        border-width: root.full-mode-active ? 2px : 1px;
+        border-color: root.full-mode-active ? Theme.danger-fg : Theme.border;
+
+        animate border-color { duration: Theme.anim-normal; }
+
+        VerticalLayout {
+            padding: Theme.space-3;
+            spacing: Theme.space-2;
+
+            // Top row: Logo + command input + mode/model badges
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                alignment: stretch;
+
+                // Original Aries SVG logo (stays crisp at 16–28 px)
+                Image {
+                    source: @image-url("../assets/aries.svg");
+                    width: 28px;
+                    height: 28px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+
+                input-box := Rectangle {
+                    horizontal-stretch: 1;
+                    height: 38px;
+                    border-radius: Theme.radius-md;
+                    background: Theme.surface-subtle;
+                    border-width: prompt-input.has-focus ? 2px : 1px;
+                    border-color: prompt-input.has-focus ? Theme.focus-ring : Theme.border;
+
+                    animate border-color { duration: Theme.anim-fast; }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-3;
+                        padding-right: Theme.space-3;
+
+                        prompt-input := TextInput {
+                            text <=> root.prompt-text;
+                            color: Theme.text-primary;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-md;
+                            vertical-alignment: center;
+                            single-line: true;
+                            accessible-role: text-input;
+                            accessible-label: "Command input";
+
+                            accepted => {
+                                if (root.prompt-text != "") {
+                                    root.submit(root.prompt-text);
+                                }
+                            }
+
+                            key-pressed(event) => {
+                                if (event.text == Key.Escape) {
+                                    root.dismiss();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+                    }
+
+                    if (root.prompt-text == ""): Text {
+                        x: Theme.space-3;
+                        y: 0;
+                        height: parent.height;
+                        text: "Ask Aries to do something…";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-md;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+
+                // Active model & locality indicator
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        alignment: end;
+
+                        if (root.full-mode-active): Badge {
+                            label: "▲ FULL";
+                            bg: Theme.danger-bg;
+                            fg: Theme.danger-fg;
+                            outline: Theme.danger-fg;
+                            accessible-role: text;
+                            accessible-label: "Full permission mode active";
+                        }
+
+                        Badge {
+                            label: root.model-is-local ? "● Local" : "○ Hosted";
+                            bg: root.model-is-local ? Theme.badge-local-bg : Theme.badge-hosted-bg;
+                            fg: root.model-is-local ? Theme.badge-local-fg : Theme.badge-hosted-fg;
+                            outline: Theme.border;
+                            accessible-role: text;
+                            accessible-label: root.model-is-local ? "Local model" : "Hosted model";
+                        }
+                    }
+
+                    Text {
+                        text: root.active-model;
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-xs;
+                        horizontal-alignment: right;
+                        overflow: elide;
+                        max-width: 148px;
+                    }
+                }
+            }
+
+            // Divider
+            Rectangle {
+                height: 1px;
+                background: Theme.border;
+            }
+
+            // Bottom status strip (changes cleanly for all 8 states)
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                min-height: 28px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    horizontal-stretch: 1;
+
+                    // Shape + text + color pill so state is legible without color
+                    VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            label: root.phase == BarPhase.idle ? "◇ Ready"
+                                : root.phase == BarPhase.planning ? "• Planning"
+                                : root.phase == BarPhase.acting ? "▶ Acting"
+                                : root.phase == BarPhase.waiting-confirmation ? "? Confirm"
+                                : root.phase == BarPhase.done ? "✓ Done"
+                                : root.phase == BarPhase.failed ? "! Failed"
+                                : root.phase == BarPhase.stopped ? "■ Stopped"
+                                : "|| Paused";
+                            bg: root.phase == BarPhase.done ? Theme.ok-bg
+                                : root.phase == BarPhase.failed ? Theme.danger-bg
+                                : root.phase == BarPhase.stopped ? Theme.danger-bg
+                                : root.phase == BarPhase.waiting-confirmation ? Theme.warn-bg
+                                : root.phase == BarPhase.paused ? Theme.warn-bg
+                                : (root.phase == BarPhase.planning || root.phase == BarPhase.acting) ? Theme.info-bg
+                                : Theme.surface-subtle;
+                            fg: root.phase == BarPhase.done ? Theme.ok-fg
+                                : root.phase == BarPhase.failed ? Theme.danger-fg
+                                : root.phase == BarPhase.stopped ? Theme.danger-fg
+                                : root.phase == BarPhase.waiting-confirmation ? Theme.warn-fg
+                                : root.phase == BarPhase.paused ? Theme.warn-fg
+                                : (root.phase == BarPhase.planning || root.phase == BarPhase.acting) ? Theme.info-fg
+                                : Theme.text-secondary;
+                            outline: Theme.border;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-detail;
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-sm;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
+                    }
+                }
+
+                // Contextual action buttons / hotkey hint
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: Theme.space-1;
+                        alignment: end;
+
+                        if (root.phase == BarPhase.paused): ActionButton {
+                            label: "Resume";
+                            primary: true;
+                            clicked => { root.resume-requested(); }
+                        }
+
+                        if (root.phase == BarPhase.planning
+                            || root.phase == BarPhase.acting
+                            || root.phase == BarPhase.waiting-confirmation
+                            || root.phase == BarPhase.paused): ActionButton {
+                            label: "Stop";
+                            clicked => { root.stop-requested(); }
+                        }
+
+                        if (root.phase == BarPhase.idle
+                            || root.phase == BarPhase.done
+                            || root.phase == BarPhase.failed
+                            || root.phase == BarPhase.stopped): Text {
+                            text: "Stop: " + root.stop-hotkey + "  ·  Esc closes";
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    forward-focus: prompt-input;
+}

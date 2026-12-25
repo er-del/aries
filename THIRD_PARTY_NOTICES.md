@@ -101,6 +101,7 @@ SOFTWARE.
 
 ## Key Bundled / Transitive Rust Dependencies (via DeskDive)
 
+- **slint 1.19.1 / slint-build 1.19.1** — Copyright (c) SixtyFPS GmbH (https://slint.dev, https://github.com/slint-ui/slint) — Chosen license: `LicenseRef-Slint-Royalty-free-2.0` (also available under `GPL-3.0-only` or `LicenseRef-Slint-Software-3.0`). Used for Aries's native desktop UI (command bar, main window, confirmation prompt, first-run wizard). Attribution: Aries displays a visible "Built with Slint" / `AboutSlint` notice in the Settings / About view.
 - **tiny-skia 0.12.0** — Copyright (c) 2011 Google Inc.; Copyright (c) 2020 Yevhenii Reizner (https://github.com/linebender/tiny-skia) — BSD-3-Clause.
 - **hyper-util 0.1.22** — Copyright (c) 2023-2025 Sean McArthur (https://github.com/hyperium/hyper-util) — MIT.
 - **self_cell 1.3.0** — (https://github.com/Voultapher/self_cell) — Apache-2.0 (via cosmic-text).
