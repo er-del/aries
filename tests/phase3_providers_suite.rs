@@ -558,6 +558,9 @@ fn keys_import_uses_isolated_prefix_and_deletes_only_when_all_verify() {
     }
 }
 
+#[path = "aries_test_bin.rs"]
+mod aries_test_bin;
+
 #[test]
 fn isolation_guard_blocks_default_credman_and_redirects_memory_including_spawned_exe() {
     use std::process::Command;
@@ -603,12 +606,9 @@ fn isolation_guard_blocks_default_credman_and_redirects_memory_including_spawned
         .unwrap();
     assert!(status.success(), "isolation child check failed");
 
-    // Also verify a spawned aries.exe binary respects ARIES_DISABLE_CREDMAN=1.
-    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_aries"));
-    let out = Command::new(exe)
+    // Also verify a spawned aries.exe binary respects ARIES_DISABLE_CREDMAN=1 via shared helper.
+    let out = aries_test_bin::command(&mem_dir)
         .args(["credential", "list", "--json"])
-        .env("ARIES_DISABLE_CREDMAN", "1")
-        .env("ARIES_UI_MEMORY_DIR", &mem_dir)
         .output()
         .unwrap();
     assert!(out.status.success(), "aries credential list failed");

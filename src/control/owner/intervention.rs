@@ -107,6 +107,18 @@ impl Owner {
         } else {
             self.held.known_count()
         };
+        let source_label = match source {
+            InputSource::Physical => "physical",
+            InputSource::ExternalInjected => "external_injected",
+            InputSource::Synthetic => "synthetic",
+        };
+        tracing::debug!(
+            target: "aries::control",
+            source = source_label,
+            input_class,
+            active_control,
+            "automation_paused_by_input"
+        );
         self.takeover = Some(Takeover {
             started: Instant::now(),
             epoch: self.authority.epoch(),

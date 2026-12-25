@@ -40,8 +40,13 @@ fn isolated(exe: impl AsRef<std::ffi::OsStr>, home: &Path) -> Command {
     cmd
 }
 
+#[path = "aries_test_bin.rs"]
+mod aries_test_bin;
+
 fn binary(home: &Path) -> Command {
-    isolated(BIN, home)
+    let mut cmd = isolated(BIN, home);
+    aries_test_bin::apply_std_isolation(&mut cmd, &home.join("aries_mem"));
+    cmd
 }
 
 fn checked(out: Output) -> Output {

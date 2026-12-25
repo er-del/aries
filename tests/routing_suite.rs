@@ -2306,6 +2306,8 @@ async fn doctor_auth_attempts_each_realtime_route_once_and_never_prints_credenti
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .env("LOCALAPPDATA", home.path().join("AppData/Local"))
+            .env("ARIES_DISABLE_CREDMAN", "1")
+            .env("ARIES_UI_MEMORY_DIR", home.path().join("aries_mem"))
             .env("TEST_AUTH", "private-fixture")
             .args(["doctor", "--auth", "--json", "--config"])
             .arg(path);

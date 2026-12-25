@@ -166,6 +166,9 @@ impl Owner {
         self.begin_turn();
         self.last_command_phrase = Some(text.clone());
         self.pending_memory_click = None;
+        self.pending_semantic_save_eligible = false;
+        self.pending_semantic_password = false;
+        *self.last_executed_click.lock().unwrap() = None;
         self.turn_memory_actions = 0;
         self.turn_saved_memory_id = None;
         self.context.set_objective(self.turn_id, text.clone());
@@ -379,6 +382,9 @@ impl Owner {
         self.begin_turn();
         self.last_command_phrase = Some(text.clone());
         self.pending_memory_click = None;
+        self.pending_semantic_save_eligible = false;
+        self.pending_semantic_password = false;
+        *self.last_executed_click.lock().unwrap() = None;
         self.turn_memory_actions = 0;
         self.turn_saved_memory_id = None;
         // A local dictation contributes its typed action outcome only. The
@@ -707,7 +713,7 @@ impl Owner {
                     }),
                 ) => {
                     self.command_acted = true;
-                    // Save only a single confirmed non-password model click for this command.
+                    // Save only a single confirmed non-password click for this command.
                     // Multi-click commands never save any individual click as the answer.
                     let is_confirmed = matches!(
                         &result,
@@ -716,56 +722,121 @@ impl Owner {
                             ..
                         }))
                     );
+                    let executed_click = self.last_executed_click.lock().unwrap().take();
                     if is_confirmed
                         && self.turn_memory_actions == 1
-                        && let Some(click) = self.pending_memory_click.take()
-                        && !click.is_password
                         && let Some(store) = &self.ui_memory
                     {
-                        let (corner, dx, dy) = crate::memory::AnchorCorner::nearest(
-                            click.window_bounds,
-                            click.screen_point.0,
-                            click.screen_point.1,
-                        );
-                        let pos = crate::memory::RelativePosition {
-                            corner,
-                            dx,
-                            dy,
-                            app_version: click.app_version,
-                            dpi: click.dpi,
-                            theme: click.theme,
-                            patch: click.patch,
+                        let candidate = if let Some(exec) = executed_click
+                            && self.pending_semantic_save_eligible
+                            && !self.pending_semantic_password
+                            && let Some(phrase) = self.last_command_phrase.as_deref()
+                            && crate::memory::is_cacheable_action_phrase(phrase)
+                        {
+                            let is_pw = phrase.to_ascii_lowercase().contains("password")
+                                || exec.window_title.to_ascii_lowercase().contains("password");
+                            if is_pw {
+                                None
+                            } else {
+                                #[cfg(windows)]
+                                let (app_version, dpi, theme) = (
+                                    crate::desktop::Win32Desktop::app_version(&exec.window_id)
+                                        .unwrap_or_else(|| "unknown".into()),
+                                    crate::desktop::Win32Desktop::window_dpi(&exec.window_id)
+                                        .unwrap_or(96),
+                                    if crate::desktop::Win32Desktop::system_uses_light_theme() {
+                                        crate::memory::UiTheme::Light
+                                    } else {
+                                        crate::memory::UiTheme::Dark
+                                    },
+                                );
+                                #[cfg(not(windows))]
+                                let (app_version, dpi, theme) =
+                                    ("unknown".into(), 96, crate::memory::UiTheme::Light);
+
+                                Some(PendingMemoryClick {
+                                    phrase: crate::memory::normalize_phrase(phrase),
+                                    app: exec.app,
+                                    window_bounds: exec.window_bounds,
+                                    screen_point: exec.screen_point,
+                                    action: crate::memory::SavedActionKind::Click {
+                                        button: match exec.button {
+                                            MouseButton::Right => "right".into(),
+                                            MouseButton::Middle => "middle".into(),
+                                            MouseButton::Left => "left".into(),
+                                        },
+                                        count: exec.count,
+                                    },
+                                    patch: exec.patch,
+                                    app_version,
+                                    dpi,
+                                    theme,
+                                    is_password: false,
+                                })
+                            }
+                        } else {
+                            self.pending_memory_click.take()
                         };
-                        if let Ok(saved) = store.upsert(
-                            &click.phrase,
-                            &click.app,
-                            click.action,
-                            None,
-                            Some(pos),
-                            false,
-                        ) {
-                            self.turn_saved_memory_id = Some(saved.id);
-                            let _ = store.append_resolution(&crate::memory::ResolutionRecord {
-                                timestamp_ms: crate::memory::store::now_unix_ms(),
-                                phrase: click.phrase,
-                                app: click.app,
-                                step: crate::memory::ResolutionStep::Model,
-                                model_calls: 1,
-                                discarded_stale: false,
-                                verified: true,
-                                elapsed_us: 0,
-                            });
+                        self.pending_memory_click = None;
+                        self.pending_semantic_save_eligible = false;
+                        self.pending_semantic_password = false;
+
+                        if let Some(click) = candidate
+                            && !click.is_password
+                        {
+                            let (corner, dx, dy) = crate::memory::AnchorCorner::nearest(
+                                click.window_bounds,
+                                click.screen_point.0,
+                                click.screen_point.1,
+                            );
+                            let pos = crate::memory::RelativePosition {
+                                corner,
+                                dx,
+                                dy,
+                                app_version: click.app_version,
+                                dpi: click.dpi,
+                                theme: click.theme,
+                                patch: click.patch,
+                            };
+                            if let Ok(saved) = store.upsert(
+                                &click.phrase,
+                                &click.app,
+                                click.action,
+                                None,
+                                Some(pos),
+                                false,
+                            ) {
+                                self.turn_saved_memory_id = Some(saved.id);
+                                let _ = store.append_resolution(&crate::memory::ResolutionRecord {
+                                    timestamp_ms: crate::memory::store::now_unix_ms(),
+                                    phrase: click.phrase,
+                                    app: click.app,
+                                    step: crate::memory::ResolutionStep::Model,
+                                    model_calls: 1,
+                                    discarded_stale: false,
+                                    verified: true,
+                                    elapsed_us: 0,
+                                });
+                            }
                         }
                     } else {
                         self.pending_memory_click = None;
+                        self.pending_semantic_save_eligible = false;
+                        self.pending_semantic_password = false;
                     }
                 }
                 Err(error) => {
                     self.pending_memory_click = None;
+                    self.pending_semantic_save_eligible = false;
+                    self.pending_semantic_password = false;
+                    *self.last_executed_click.lock().unwrap() = None;
                     self.record_failure(FailureDetail::from_control(error));
                 }
                 _ => {
                     self.pending_memory_click = None;
+                    self.pending_semantic_save_eligible = false;
+                    self.pending_semantic_password = false;
+                    *self.last_executed_click.lock().unwrap() = None;
                     self.record_outcome(CommandOutcome::Failed);
                 }
             }
@@ -1028,6 +1099,9 @@ impl Owner {
                 .then(|| envelope.command_id.clone());
                 if tool.is_some() && matches!(&update, Update::Ready(_) | Update::SemanticAction { .. }) {
                     self.turn_memory_actions = self.turn_memory_actions.saturating_add(1);
+                    *self.last_executed_click.lock().unwrap() = None;
+                    self.pending_semantic_save_eligible = false;
+                    self.pending_semantic_password = false;
                     if self.turn_memory_actions > 1 {
                         self.pending_memory_click = None;
                         if let (Some(saved_id), Some(store)) =
@@ -1035,6 +1109,44 @@ impl Owner {
                         {
                             let _ = store.delete(&saved_id);
                         }
+                    }
+                }
+                if tool.is_some()
+                    && self.turn_memory_actions == 1
+                    && let Some(phrase) = self.last_command_phrase.as_deref()
+                    && crate::memory::is_cacheable_action_phrase(phrase)
+                {
+                    match &update {
+                        Update::SemanticAction { intent, target, .. } => {
+                            let lower = intent.to_ascii_lowercase();
+                            if lower == "click" && !gate::destructive(&lower) {
+                                self.pending_semantic_save_eligible = true;
+                                self.pending_semantic_password = phrase
+                                    .to_ascii_lowercase()
+                                    .contains("password")
+                                    || target.to_ascii_lowercase().contains("password");
+                            }
+                        }
+                        Update::Ready(Action::Click {
+                            target: Target::Query(query),
+                            ..
+                        }) => {
+                            self.pending_semantic_save_eligible = true;
+                            self.pending_semantic_password = phrase
+                                .to_ascii_lowercase()
+                                .contains("password")
+                                || query.to_ascii_lowercase().contains("password");
+                        }
+                        Update::Ready(Action::Click {
+                            target: Target::Point(_),
+                            ..
+                        }) => {
+                            // Exact pre-click frame, patch, and clicked point are recorded in Work::apply.
+                            self.pending_semantic_save_eligible = true;
+                            self.pending_semantic_password =
+                                phrase.to_ascii_lowercase().contains("password");
+                        }
+                        _ => {}
                     }
                 }
                 if tool.is_some()

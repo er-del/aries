@@ -1075,3 +1075,517 @@ async fn multi_click_command_preserves_earlier_saved_entry() {
     assert_eq!(saved_after[0].phrase, "click save button");
     control.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use aries::{
+        control::{CommandOrigin, Envelope, Update},
+        desktop::NormPoint,
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorGoal,
+            MotorEvent, Output, Verdict, Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) =
+        isolated_home("semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_calls")
+    else {
+        return;
+    };
+
+    struct SemanticClickBrain {
+        calls: Arc<AtomicUsize>,
+    }
+    impl Brain for SemanticClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            let calls = Arc::clone(&self.calls);
+            Box::pin(stream::unfold(
+                (input, ctx, calls, false),
+                |(mut input, ctx, calls, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut oid = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                oid = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(obs_id) = oid {
+                            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: n as u64,
+                                        command_id: format!("sem-{n}"),
+                                        observation_id: Some(obs_id),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::SemanticAction {
+                                        intent: "click".into(),
+                                        target: "Save button".into(),
+                                        expected_effect: "Save button clicked".into(),
+                                    },
+                                }),
+                                (input, ctx, calls, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    struct FixedPointMotor;
+    impl Motor for FixedPointMotor {
+        fn run(
+            &self,
+            _ctx: Ctx,
+            _goal: MotorGoal,
+            observations: Input<aries::desktop::Observation>,
+        ) -> Output<MotorEvent> {
+            Box::pin(stream::unfold(
+                (observations, false),
+                |(mut observations, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let obs = observations.next().await?;
+                    Some((
+                        Ok(MotorEvent::Target {
+                            observation_id: obs.observation_id,
+                            point: NormPoint {
+                                x: 450.0 / 1280.0,
+                                y: 340.0 / 720.0,
+                            },
+                            bounds: None,
+                        }),
+                        (observations, true),
+                    ))
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "button clicked".into(),
+                })
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    let win_bounds = Rect {
+        x: 100,
+        y: 80,
+        width: 400,
+        height: 300,
+    };
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(win_bounds),
+    }));
+    let pre_frame = make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]);
+    desktop.set_frame(pre_frame.clone()).unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(SemanticClickBrain {
+        calls: Arc::clone(&calls),
+    });
+    models.motor = Arc::new(FixedPointMotor);
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
+            ..ControlConfig::default()
+        },
+        desktop.clone(),
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let expected_patch = PatchSignature::capture(&pre_frame, 450, 340, PATCH_SIZE).unwrap();
+
+    // 1. First call: semantic_action click -> resolved via motor -> saved with exact pre-click patch.
+    let outcome1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("step 1 timed out")
+    .unwrap();
+    assert_eq!(outcome1, aries::control::CommandOutcome::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let entries = store.load().unwrap().entries;
+    assert_eq!(entries.len(), 1);
+    let saved_pos = entries[0].position.as_ref().expect("saved relative position");
+    assert_eq!(saved_pos.patch, expected_patch, "patch must come from pre-click frame");
+    assert_eq!(saved_pos.corner.resolve(win_bounds, saved_pos.dx, saved_pos.dy), (450, 340));
+
+    // 2. Repeat: 0 model calls, exact same spot clicked.
+    let outcome2 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("step 2 timed out")
+    .unwrap();
+    assert_eq!(outcome2, aries::control::CommandOutcome::Completed);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "repeat must make 0 model calls");
+    let clicks: Vec<NormPoint> = desktop
+        .recorded()
+        .iter()
+        .filter_map(|p| match p {
+            aries::desktop::Primitive::Click { point, .. } => Some(*point),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clicks.len(), 2);
+    assert!(
+        (clicks[1].x - 450.0 / 1280.0).abs() < 0.01 && (clicks[1].y - 340.0 / 720.0).abs() < 0.01
+    );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn semantic_action_two_click_saves_nothing() {
+    use aries::{
+        control::{CommandOrigin, Envelope, Update},
+        desktop::NormPoint,
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorGoal,
+            MotorEvent, Output, Verdict, Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("semantic_action_two_click_saves_nothing") else {
+        return;
+    };
+
+    struct TwoSemanticBrain;
+    impl Brain for TwoSemanticBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, 0u8, None::<u64>),
+                |(mut input, ctx, sent, mut oid)| async move {
+                    if sent >= 2 {
+                        return None;
+                    }
+                    if sent == 0 {
+                        let mut saw_text = false;
+                        while let Some(ev) = input.next().await {
+                            match ev {
+                                BrainInput::Text(_) => saw_text = true,
+                                BrainInput::Observation { observation, .. } => {
+                                    oid = Some(observation.observation_id)
+                                }
+                                _ => {}
+                            }
+                            if saw_text && oid.is_some() {
+                                break;
+                            }
+                        }
+                    } else {
+                        while let Some(ev) = input.next().await {
+                            if matches!(ev, BrainInput::ToolResult { .. }) {
+                                break;
+                            }
+                        }
+                    }
+                    let obs_id = oid?;
+                    let idx = sent + 1;
+                    Some((
+                        Ok(BrainEvent::Update {
+                            envelope: Envelope {
+                                session_id: ctx.session_id.clone(),
+                                generation_id: ctx.generation_id,
+                                seq: u64::from(idx),
+                                command_id: format!("sem2-{idx}"),
+                                observation_id: Some(obs_id),
+                                scene_revision: 1,
+                            },
+                            update: Update::SemanticAction {
+                                intent: "click".into(),
+                                target: format!("Button {idx}"),
+                                expected_effect: "clicked".into(),
+                            },
+                        }),
+                        (input, ctx, idx, oid),
+                    ))
+                },
+            ))
+        }
+    }
+
+    struct FixedPointMotor;
+    impl Motor for FixedPointMotor {
+        fn run(
+            &self,
+            _ctx: Ctx,
+            _goal: MotorGoal,
+            observations: Input<aries::desktop::Observation>,
+        ) -> Output<MotorEvent> {
+            Box::pin(stream::unfold(
+                (observations, false),
+                |(mut observations, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let obs = observations.next().await?;
+                    Some((
+                        Ok(MotorEvent::Target {
+                            observation_id: obs.observation_id,
+                            point: NormPoint {
+                                x: 450.0 / 1280.0,
+                                y: 340.0 / 720.0,
+                            },
+                            bounds: None,
+                        }),
+                        (observations, true),
+                    ))
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+        }
+    }
+
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(Rect {
+            x: 100,
+            y: 80,
+            width: 400,
+            height: 300,
+        }),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(TwoSemanticBrain);
+    models.motor = Arc::new(FixedPointMotor);
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "open file menu".into()),
+    )
+    .await
+    .expect("two semantic clicks timed out")
+    .unwrap();
+
+    assert!(store.load().unwrap().entries.is_empty());
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn semantic_action_password_field_is_never_saved() {
+    use aries::{
+        control::{CommandOrigin, Envelope, Update},
+        desktop::NormPoint,
+        models::{
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorGoal,
+            MotorEvent, Output, Verdict, Verify,
+        },
+    };
+    use futures::{StreamExt, future::BoxFuture, stream};
+
+    let Some(home) = isolated_home("semantic_action_password_field_is_never_saved") else {
+        return;
+    };
+
+    struct PasswordSemanticBrain;
+    impl Brain for PasswordSemanticBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, false),
+                |(mut input, ctx, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut oid = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                oid = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(obs_id) = oid {
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: 1,
+                                        command_id: "sem-pw-1".into(),
+                                        observation_id: Some(obs_id),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::SemanticAction {
+                                        intent: "click".into(),
+                                        target: "password textbox".into(),
+                                        expected_effect: "focused password textbox".into(),
+                                    },
+                                }),
+                                (input, ctx, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    struct FixedPointMotor;
+    impl Motor for FixedPointMotor {
+        fn run(
+            &self,
+            _ctx: Ctx,
+            _goal: MotorGoal,
+            observations: Input<aries::desktop::Observation>,
+        ) -> Output<MotorEvent> {
+            Box::pin(stream::unfold(
+                (observations, false),
+                |(mut observations, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let obs = observations.next().await?;
+                    Some((
+                        Ok(MotorEvent::Target {
+                            observation_id: obs.observation_id,
+                            point: NormPoint {
+                                x: 450.0 / 1280.0,
+                                y: 340.0 / 720.0,
+                            },
+                            bounds: None,
+                        }),
+                        (observations, true),
+                    ))
+                },
+            ))
+        }
+    }
+
+    struct AlwaysConfirmedVerify;
+    impl Verify for AlwaysConfirmedVerify {
+        fn assess(
+            &self,
+            _ctx: Ctx,
+            _input: Check,
+        ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
+            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+        }
+    }
+
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let desktop = Arc::new(FakeDesktop::new());
+    desktop.set_active_window(Some(WindowInfo {
+        id: "fake".into(),
+        title: "Editor".into(),
+        app: Some("Editor.exe".into()),
+        editable: None,
+        bounds: Some(Rect {
+            x: 100,
+            y: 80,
+            width: 400,
+            height: 300,
+        }),
+    }));
+    desktop
+        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .unwrap();
+
+    let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
+    models.brain = Arc::new(PasswordSemanticBrain);
+    models.motor = Arc::new(FixedPointMotor);
+    models.verify = Arc::new(AlwaysConfirmedVerify);
+
+    let control = start_control(
+        ControlConfig {
+            execution_mode: ExecutionMode::Standard,
+            ui_memory_enabled: true,
+            ..ControlConfig::default()
+        },
+        desktop,
+        Arc::new(NoopOverlay::new()),
+        None,
+        models,
+    )
+    .await
+    .unwrap();
+
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click login field".into()),
+    )
+    .await
+    .expect("password semantic click timed out")
+    .unwrap();
+
+    assert!(store.load().unwrap().entries.is_empty());
+    control.stop().await.unwrap();
+}

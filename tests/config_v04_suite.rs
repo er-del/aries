@@ -9,7 +9,7 @@ use aries::{
     daemon::RuntimeSettingsPatch,
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
-use std::{fs, process::Command, time::Duration};
+use std::{fs, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -1081,7 +1081,7 @@ fn doctor_does_not_require_vlx_workers_for_local_systemone() {
         fs::write(&path, format!(
             "version=1\n[routing]\nverify='check'\n[providers.check]\nkind='{kind}'\nendpoint='http://127.0.0.1:1/v1/systemone'"
         )).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_aries"))
+        let output = aries_test_bin::command(&dir.path().join("aries_mem"))
             .args(["doctor", "--json", "--config"])
             .arg(&path)
             .env("HOME", dir.path())
@@ -1098,6 +1098,9 @@ fn doctor_does_not_require_vlx_workers_for_local_systemone() {
         }
     }
 }
+
+#[path = "aries_test_bin.rs"]
+mod aries_test_bin;
 
 #[test]
 fn doctor_filters_unused_workers_and_providers_unless_requested() {
@@ -1118,7 +1121,7 @@ api_key_env="UNUSED_TEST_KEY"
     )
     .unwrap();
     for all in [false, true] {
-        let output = Command::new(env!("CARGO_BIN_EXE_aries"))
+        let output = aries_test_bin::command(&temp.path().join("aries_mem"))
             .args(["doctor", "--json", "--config"])
             .arg(&file)
             .env("HOME", temp.path())

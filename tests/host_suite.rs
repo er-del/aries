@@ -1,3 +1,5 @@
+#[path = "aries_test_bin.rs"]
+mod aries_test_bin;
 #[path = "fixtures/surface/mod.rs"]
 pub mod fixtures;
 #[path = "control_support.rs"]
@@ -1109,7 +1111,7 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
         &["mcp", "--headless"],
         &["bench", "--gui", "--output", "unused"],
     ] {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_aries"))
+        let result = aries_test_bin::command(&dir.path().join("aries_mem"))
             .env("HOME", dir.path())
             .env("USERPROFILE", dir.path())
             .env("LOCALAPPDATA", dir.path().join("AppData/Local"))
@@ -1131,7 +1133,7 @@ fn acting_launch_modes_cannot_bypass_a_live_claim() {
             format!("version=1\n[routing]\n[control]\nexecution_mode='{mode}'\n"),
         )
         .unwrap();
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_aries"))
+        let result = aries_test_bin::command(&dir.path().join("aries_mem"))
             .env("HOME", dir.path())
             .env("USERPROFILE", dir.path())
             .env_remove("DISPLAY")

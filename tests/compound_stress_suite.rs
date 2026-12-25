@@ -1,5 +1,7 @@
 //! C3-S. Exercise real Owner, IPC, MCP, inference, logging and daemon boundaries.
 //! The desktop and the event clock are synthetic except in the X11 kill queue.
+#[path = "aries_test_bin.rs"]
+mod aries_test_bin;
 #[path = "fixtures/surface/mod.rs"]
 pub mod fixtures;
 #[path = "models_motor_fixtures.rs"]
@@ -426,6 +428,8 @@ async fn sigkill_recovery_queue() {
                 .env("HOME", home.path())
                 .env("XDG_RUNTIME_DIR", home.path())
                 .env("DISPLAY", &display)
+                .env(aries_test_bin::DISABLE_CREDMAN_ENV, "1")
+                .env(aries_test_bin::UI_MEMORY_DIR_ENV, home.path().join("aries_mem"))
                 .args(["daemon", "run", "--session", "x11", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

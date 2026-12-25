@@ -47,6 +47,17 @@ impl Update {
     }
 }
 
+pub(super) struct ExecutedClickMeta {
+    pub app: String,
+    pub window_id: String,
+    pub window_title: String,
+    pub window_bounds: Rect,
+    pub screen_point: (i32, i32),
+    pub button: MouseButton,
+    pub count: u8,
+    pub patch: crate::memory::PatchSignature,
+}
+
 pub(super) struct Work {
     pub ctx: Ctx,
     pub attempt: Option<Arc<execution::Attempt>>,
@@ -70,6 +81,7 @@ pub(super) struct Work {
     /// Client captures return to their own slot and never become Brain feedback.
     pub client_frame: bool,
     pub last: Option<Observation>,
+    pub last_click: Arc<std::sync::Mutex<Option<ExecutedClickMeta>>>,
 }
 
 // A sequence of inconclusive tool results must not drive an unbounded
@@ -483,6 +495,46 @@ impl Work {
             | Primitive::Scroll { target: point, .. } => self.record_pointer(frame, None, point)?,
             Primitive::Drag { from, to, .. } => self.record_pointer(frame, Some(from), to)?,
             _ => {}
+        }
+        // Record exact pre-click frame patch and clicked screen point for UI memory.
+        if let Primitive::Click {
+            point,
+            button,
+            count,
+        } = &primitive
+            && let Some(active) = frame.active_window.as_ref()
+            && let Some(app_name) = active.app.as_deref()
+            && let Some(win_bounds) = active.bounds
+            && frame.bounds.width > 0
+            && frame.bounds.height > 0
+        {
+            let px = frame
+                .bounds
+                .x
+                .saturating_add((point.x * f64::from(frame.bounds.width)).round() as i32);
+            let py = frame
+                .bounds
+                .y
+                .saturating_add((point.y * f64::from(frame.bounds.height)).round() as i32);
+            let fx = px - frame.bounds.x;
+            let fy = py - frame.bounds.y;
+            if let Some(patch) = crate::memory::PatchSignature::capture(
+                &frame.frame,
+                fx,
+                fy,
+                crate::memory::PATCH_SIZE,
+            ) {
+                *self.last_click.lock().unwrap() = Some(ExecutedClickMeta {
+                    app: crate::memory::normalize_app(app_name),
+                    window_id: active.id.clone(),
+                    window_title: active.title.clone(),
+                    window_bounds: win_bounds,
+                    screen_point: (px, py),
+                    button: *button,
+                    count: *count,
+                    patch,
+                });
+            }
         }
         // Even a backend returning immediately must give pending takeover events
         // a chance to preempt the next primitive in a burst.

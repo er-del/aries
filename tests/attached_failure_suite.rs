@@ -1,3 +1,12 @@
+#[path = "aries_test_bin.rs"]
+mod aries_test_bin;
+
+#[allow(dead_code)]
+fn cli_temp_dir(dir: &std::path::Path) -> std::path::PathBuf {
+    let mem = dir.join("aries_mem");
+    let _ = std::fs::create_dir_all(&mem);
+    mem
+}
 use aries::{
     control::CommandOutcome,
     daemon::{DaemonIpc, IpcRequest, IpcResponse},
@@ -241,8 +250,9 @@ locale="en"
         let old = other.daemon_status().await.unwrap();
         assert!(old.prompt_report);
         let nonce = old.instance.unwrap().nonce;
+        let mem_dir = cli_temp_dir(dir.path());
         let cli = |prompt: &str| {
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_aries"))
+            aries_test_bin::tokio_command(&mem_dir)
                 .args([
                     "--log",
                     "debug",

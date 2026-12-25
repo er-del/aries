@@ -137,6 +137,9 @@ pub(super) struct Owner {
     ui_memory: Option<crate::memory::UiMemoryStore>,
     last_command_phrase: Option<String>,
     pending_memory_click: Option<PendingMemoryClick>,
+    pending_semantic_save_eligible: bool,
+    pending_semantic_password: bool,
+    last_executed_click: Arc<std::sync::Mutex<Option<work::ExecutedClickMeta>>>,
     turn_memory_actions: u32,
     turn_saved_memory_id: Option<String>,
     last: Option<Observation>,
@@ -342,6 +345,9 @@ impl Owner {
             },
             last_command_phrase: None,
             pending_memory_click: None,
+            pending_semantic_save_eligible: false,
+            pending_semantic_password: false,
+            last_executed_click: Arc::new(std::sync::Mutex::new(None)),
             turn_memory_actions: 0,
             turn_saved_memory_id: None,
             last: None,
@@ -1422,6 +1428,7 @@ impl Owner {
             capture_request: self.capture_request.clone(),
             client_frame: false,
             last: self.last.clone(),
+            last_click: Arc::clone(&self.last_executed_click),
         }
     }
 
