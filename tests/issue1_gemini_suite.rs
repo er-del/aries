@@ -285,7 +285,7 @@ async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_sock
     let mut live = Live::open().await;
     live.rejected(
         "click",
-        json!({"target":{"point":{"x":925,"y":20}}}),
+        json!({"target":{"point":{"x":1001,"y":20}}}),
         "[0,1]",
     )
     .await;
@@ -293,6 +293,37 @@ async fn live_rejects_out_of_range_click_then_runs_a_correction_on_the_same_sock
         live.accepted(
             "click",
             json!({"target":{"point":{"x":0.925,"y":0.02}},"count":1.0}),
+            1
+        )
+        .await,
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.925, y: 0.02 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    );
+    send(
+        &mut live.socket,
+        json!({"serverContent":{"turnComplete":true}}),
+    )
+    .await;
+    assert_eq!(
+        live.events.next().await.unwrap().unwrap(),
+        BrainEvent::Finished
+    );
+}
+
+#[tokio::test]
+async fn live_normalizes_thousand_scale_click_arguments_to_a_ready_click() {
+    let mut live = Live::open().await;
+    assert_eq!(
+        live.accepted(
+            "click",
+            json!({
+                "target":{"point":{"x":925,"y":20}},
+                "button":"left",
+                "count":1
+            }),
             1
         )
         .await,
@@ -510,7 +541,7 @@ async fn live_rejects_the_whole_malformed_batch_and_reserves_no_ids() {
         &mut live.socket,
         json!({"toolCall":{"functionCalls":[
             {"id":"retry","name":"text","args":{"text":"must not run"}},
-            {"id":"bad","name":"drag","args":{"from":"handle","to":{"point":{"x":1,"y":1.01}}}}
+            {"id":"bad","name":"drag","args":{"from":"handle","to":{"point":{"x":0.5,"y":1.01}}}}
         ]}}),
     )
     .await;
@@ -770,7 +801,7 @@ async fn duplex_correction_requires_local_confirm_then_barge_in_keeps_the_same_s
     send(
         &mut socket,
         json!({"toolCall":{"functionCalls":[{
-            "id":"bad","name":"click","args":{"target":{"point":{"x":600,"y":800}}}
+            "id":"bad","name":"click","args":{"target":{"point":{"x":0.5,"y":600}}}
         }]}}),
     )
     .await;

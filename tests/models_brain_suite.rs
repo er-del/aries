@@ -2593,7 +2593,7 @@ async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
         json!({"target":{"x":0.5}}),
         json!({"target":{"y":0.5}}),
         json!({"target":{"x":-0.01,"y":0}}),
-        json!({"target":{"x":1,"y":1.01}}),
+        json!({"target":{"x":0.5,"y":1.01}}),
         json!({"target":{"x":"0.5","y":0.5}}),
         json!({"target":{"x":0.5,"y":null}}),
         json!({"target":{"x":0,"y":1,"query":"Save"}}),
