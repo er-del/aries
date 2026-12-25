@@ -85,3 +85,16 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
 - **Screenshots:** Rendered and inspected all 3 designs (8 states × light/dark × 100%, key states × 150%) plus 5 voice-preview states in [docs/screenshots/designs/](docs/screenshots/designs/).
 - **Verified:** `cargo test --lib -- ui::design_preview::tests` (`1 passed`), `cargo test --lib -- ui::tests` (`4 passed`), `cargo check --example preview_bar` (exit `0`), `cargo clippy --lib --examples -- -D warnings` (`0 issues`). No control core or permission code was modified.
 - **Next:** Stop and wait for design choice (A / B / C), then apply to `CommandBarWindow`, wire runtime hotkeys, and continue Phase 5.
+
+### Evolved Design B: Liquid-Glass 3-Form Surface Preview (ready for feedback)
+- **Assets:** Added Aries cursor SVGs matching the exact [assets/aries.svg](assets/aries.svg) silhouette (`aries_cursor.svg`, `aries_cursor_glow.svg`, `aries_cursor_click.svg`) plus `clock.svg`, `maximize.svg`, `minimize.svg`, and `sliders.svg` in [assets/ui/](assets/ui/). Updated [assets/ui/ASSETS.md](assets/ui/ASSETS.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Slint surface:** [ui/aries_surface.slint](ui/aries_surface.slint) + liquid-glass tokens in [ui/theme.slint](ui/theme.slint):
+  - **Orb (resting):** Floating `60×60` circle with logo, specular sheen, rim light, state dot, drag handler, hover → Pill (zero idle animation).
+  - **Pill:** True rounded ends (`border-radius: height / 2`), input, model label, status, Stop, Expand, preview-only `Ph 7` mic chip; Confirmation & Errors expand large enough to read in full.
+  - **Panel:** Recent requests (zero-call badge) + Quick settings (light/dark, `Switch to Ask` only — never `Switch to Full`). `Esc` steps back one form.
+  - **Aries cursor preview:** Exact logo silhouette with soft glow, click ripple, and typing pill, hidden when Panel is open.
+- **Interactive preview:** [examples/preview_surface.rs](examples/preview_surface.rs) (`cargo run --example preview_surface [--dark] [--form orb|pill|panel] [--state <slug>] [--full]`) — sample data only, controls nothing.
+- **Renderer check:** Slint `renderer-software` cannot do real `backdrop-blur` (requires `renderer-femtovg`/`skia` or Win32 DWM Acrylic/Mica). Simulated liquid glass with translucent gradients, specular sheen, inner rim light, and layered state glows. No renderer change or new dependencies added.
+- **Screenshots:** 32 PNGs (light/dark, all 3 forms, all 9 states + Full mode, 100% & 150%) in [docs/screenshots/liquid_glass/](docs/screenshots/liquid_glass/). Visually fixed Panel header alignment, cursor scale (`44 px`), and mock Target button overlap.
+- **Verified:** `cargo test --lib -- ui::surface_preview::tests` (`1 passed`), `cargo test --lib -- ui::tests` (`4 passed`), `cargo check --example preview_surface` (exit `0`), `cargo clippy --lib --examples -- -D warnings` (`0 errors`, 4 Slint export warnings). No control core or permission code changed.
+- **Not yet done:** Real app wiring (overlay cursor, saved orb position, hotkey → Pill focus, live hover takeover guard, hide/move when covering targets, release latency benchmark). Waiting for preview feedback first.

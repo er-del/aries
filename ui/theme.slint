@@ -111,8 +111,33 @@ export global Theme {
     out property <length> radius-xl: 20px;
     out property <length> radius-pill: 999px;
 
-    // Motion (100–200 ms, respecting system reduce-motion)
+    // Motion (100–300 ms, respecting system reduce-motion)
     out property <duration> anim-fast: reduce-motion ? 0ms : 120ms;
-    out property <duration> anim-normal: reduce-motion ? 0ms : 160ms;
-    out property <duration> anim-slow: reduce-motion ? 0ms : 200ms;
+    out property <duration> anim-normal: reduce-motion ? 0ms : 180ms;
+    out property <duration> anim-slow: reduce-motion ? 0ms : 260ms;
+
+    // Liquid glass simulation tokens (works in Slint software renderer)
+    out property <color> glass-top: high-contrast
+        ? (dark ? #000000 : #ffffff)
+        : (dark ? #2d3138e8 : #fffffff0);
+    out property <color> glass-bottom: high-contrast
+        ? (dark ? #000000 : #ffffff)
+        : (dark ? #1b1e24e6 : #eef3f9eb);
+    out property <color> glass-sheen: high-contrast
+        ? transparent
+        : (dark ? #ffffff22 : #ffffffbb);
+    out property <color> glass-rim: high-contrast
+        ? (dark ? #ffffff : #000000)
+        : (dark ? #ffffff36 : #ffffffe6);
+    out property <color> glass-edge: high-contrast
+        ? (dark ? #ffffff : #000000)
+        : (dark ? #4b556380 : #cbd5e1b0);
+    out property <color> glow-idle: high-contrast ? transparent : (dark ? #38bdf822 : #0f6cbd18);
+    out property <color> glow-active: high-contrast ? transparent : (dark ? #38bdf858 : #0f6cbd34);
+    out property <color> glow-warn: high-contrast ? transparent : (dark ? #fbbf2448 : #d977062e);
+    out property <color> glow-ok: high-contrast ? transparent : (dark ? #4ade8044 : #16a34a28);
+    out property <color> glow-danger: high-contrast ? transparent : (dark ? #f8717155 : #dc262632);
+    out property <color> stage-top: dark ? #10151f : #dfe8f4;
+    out property <color> stage-bottom: dark ? #181c24 : #eef2f7;
+    out property <color> stage-window: dark ? #1e232ce0 : #ffffffcc;
 }

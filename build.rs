@@ -2,8 +2,10 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/theme.slint");
     println!("cargo:rerun-if-changed=ui/command_bar.slint");
     println!("cargo:rerun-if-changed=ui/command_bar_designs.slint");
+    println!("cargo:rerun-if-changed=ui/aries_surface.slint");
     println!("cargo:rerun-if-changed=assets/aries.svg");
     println!("cargo:rerun-if-changed=assets/ui/icons");
+    println!("cargo:rerun-if-changed=assets/ui/cursor");
     slint_build::compile("ui/command_bar.slint").expect("failed to compile ui/command_bar.slint");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")

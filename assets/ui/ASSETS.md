@@ -42,3 +42,10 @@ or visible microphone button is wired into the live app until Phase 7.
 | `icons/stop.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Stop button / Stopped state |
 | `icons/sun.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Settings: light theme |
 | `icons/trash.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Memory: delete entry |
+| `icons/clock.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Panel: recent requests |
+| `icons/maximize.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Pill: expand to Panel |
+| `icons/minimize.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Panel: collapse to Pill |
+| `icons/sliders.svg` | Original Aries vector asset | MIT OR Apache-2.0 | Panel: quick settings |
+| `cursor/aries_cursor.svg` | Original Aries vector asset (exact `aries.svg` silhouette) | MIT OR Apache-2.0 | Overlay pointer (crisp silhouette) |
+| `cursor/aries_cursor_glow.svg` | Original Aries vector asset (exact `aries.svg` silhouette) | MIT OR Apache-2.0 | Overlay pointer with soft glow halo |
+| `cursor/aries_cursor_click.svg` | Original Aries vector asset (exact `aries.svg` silhouette) | MIT OR Apache-2.0 | Overlay pointer click-ripple state |

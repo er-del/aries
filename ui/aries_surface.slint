@@ -1,0 +1,1184 @@
+import { Theme } from "theme.slint";
+
+// Evolved Design B — Futuristic liquid-glass AI surface that morphs smoothly
+// between three forms: Orb (resting) -> Pill (hover / hotkey) -> Panel (expanded).
+// All effects stay inside Slint's software renderer (simulated translucent glass,
+// specular rim highlights, and layered state glows; zero animation while idle).
+
+export enum SurfaceForm {
+    orb,
+    pill,
+    panel,
+}
+
+export enum SurfaceState {
+    idle,
+    typing,
+    planning,
+    acting,
+    waiting-confirmation,
+    paused,
+    done,
+    failed,
+    stopped,
+}
+
+export struct RecentRequestItem {
+    title: string,
+    meta: string,
+    zero-calls: bool,
+}
+
+// Reusable liquid-glass shell with soft outer glow, layered shadow,
+// diagonal glass gradient, and crisp specular rim highlight.
+component LiquidGlassShell inherits Rectangle {
+    in property <length> corner-radius: 28px;
+    in property <color> glow-color: Theme.glow-idle;
+    in property <color> edge-color: Theme.glass-edge;
+    in property <length> edge-width: 1px;
+    in property <bool> show-glow: true;
+
+    // Outer ambient glow halo (soft radial simulation)
+    if (show-glow): Rectangle {
+        x: -10px;
+        y: -8px;
+        width: parent.width + 20px;
+        height: parent.height + 20px;
+        border-radius: root.corner-radius + 10px;
+        background: root.glow-color;
+        opacity: 0.45;
+        animate border-radius { duration: Theme.anim-slow; easing: ease-out; }
+        animate background { duration: Theme.anim-normal; }
+    }
+    if (show-glow): Rectangle {
+        x: -5px;
+        y: -3px;
+        width: parent.width + 10px;
+        height: parent.height + 10px;
+        border-radius: root.corner-radius + 5px;
+        background: root.glow-color;
+        opacity: 0.72;
+        animate border-radius { duration: Theme.anim-slow; easing: ease-out; }
+        animate background { duration: Theme.anim-normal; }
+    }
+
+    // Grounded contact shadow
+    Rectangle {
+        x: 2px;
+        y: 6px;
+        width: parent.width - 4px;
+        height: parent.height - 2px;
+        border-radius: root.corner-radius + 1px;
+        background: Theme.shadow-2;
+        animate border-radius { duration: Theme.anim-slow; easing: ease-out; }
+    }
+
+    // Translucent liquid-glass body
+    body := Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: root.corner-radius;
+        background: @linear-gradient(155deg, Theme.glass-top 0%, Theme.glass-bottom 100%);
+        border-width: root.edge-width;
+        border-color: root.edge-color;
+        clip: true;
+
+        animate border-radius { duration: Theme.anim-slow; easing: ease-out; }
+        animate border-color { duration: Theme.anim-normal; }
+
+        // Specular top sheen band (liquid-glass highlight)
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: min(parent.height * 0.48, 36px);
+            border-radius: root.corner-radius;
+            background: @linear-gradient(180deg, Theme.glass-sheen 0%, transparent 100%);
+            animate border-radius { duration: Theme.anim-slow; easing: ease-out; }
+        }
+
+        // Crisp inner rim highlight
+        Rectangle {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            border-radius: max(root.corner-radius - 1px, 0px);
+            background: transparent;
+            border-width: 1px;
+            border-color: Theme.glass-rim;
+            opacity: 0.45;
+            animate border-radius { duration: Theme.anim-slow; easing: ease-out; }
+        }
+
+        @children
+    }
+}
+
+component StateIcon inherits Rectangle {
+    in property <SurfaceState> state;
+    in property <length> size: 28px;
+    in property <bool> show-disc: true;
+    in property <bool> full-mode: false;
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+
+    property <color> fg: state == SurfaceState.done ? Theme.ok-fg
+        : (state == SurfaceState.failed || state == SurfaceState.stopped) ? Theme.danger-fg
+        : (state == SurfaceState.waiting-confirmation || state == SurfaceState.paused) ? Theme.warn-fg
+        : full-mode ? Theme.danger-fg
+        : Theme.info-fg;
+
+    background: !show-disc ? transparent
+        : state == SurfaceState.done ? Theme.ok-bg
+        : (state == SurfaceState.failed || state == SurfaceState.stopped) ? Theme.danger-bg
+        : (state == SurfaceState.waiting-confirmation || state == SurfaceState.paused) ? Theme.warn-bg
+        : full-mode ? Theme.danger-bg
+        : Theme.info-bg;
+
+    if (state == SurfaceState.planning): Image {
+        source: @image-url("../assets/ui/icons/sparkle.svg");
+        width: size * 0.56; height: size * 0.56;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.acting): Image {
+        source: @image-url("../assets/ui/icons/play.svg");
+        width: size * 0.5; height: size * 0.5;
+        x: (parent.width - self.width) / 2 + 1px; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.waiting-confirmation): Image {
+        source: @image-url("../assets/ui/icons/shield-alert.svg");
+        width: size * 0.56; height: size * 0.56;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.paused): Image {
+        source: @image-url("../assets/ui/icons/pause.svg");
+        width: size * 0.5; height: size * 0.5;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.done): Image {
+        source: @image-url("../assets/ui/icons/check-circle.svg");
+        width: size * 0.56; height: size * 0.56;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.failed): Image {
+        source: @image-url("../assets/ui/icons/alert-circle.svg");
+        width: size * 0.56; height: size * 0.56;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.stopped): Image {
+        source: @image-url("../assets/ui/icons/stop.svg");
+        width: size * 0.46; height: size * 0.46;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+    if (state == SurfaceState.typing || state == SurfaceState.idle): Image {
+        source: @image-url("../assets/ui/icons/send.svg");
+        width: size * 0.52; height: size * 0.52;
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        colorize: root.fg;
+    }
+}
+
+component FullPill inherits Rectangle {
+    in property <bool> compact: false;
+    height: compact ? 22px : 24px;
+    border-radius: Theme.radius-pill;
+    background: Theme.danger-bg;
+    border-width: 1px;
+    border-color: Theme.danger-fg;
+    width: row.preferred-width + 14px;
+    accessible-role: text;
+    accessible-label: "Full permission mode active";
+
+    row := HorizontalLayout {
+        padding-left: 6px; padding-right: 6px; spacing: 4px; alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../assets/ui/icons/shield-alert.svg");
+                width: 12px; height: 12px; colorize: Theme.danger-fg;
+            }
+        }
+        Text {
+            text: compact ? "FULL" : "Full mode";
+            color: Theme.danger-fg;
+            font-family: Theme.font-family;
+            font-size: Theme.font-xs;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component GlassButton inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> compact: false;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: label;
+
+    height: compact ? 28px : 30px;
+    width: inner.preferred-width + (compact ? 16px : 20px);
+    border-radius: Theme.radius-pill;
+    background: primary
+        ? (ta.has-hover ? Theme.accent.darker(0.08) : Theme.accent)
+        : danger
+        ? (ta.has-hover ? Theme.danger-bg.darker(0.06) : Theme.danger-bg)
+        : (ta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+    border-width: primary ? 0px : (fs.has-focus ? 2px : 1px);
+    border-color: fs.has-focus ? Theme.focus-ring : (danger ? Theme.danger-fg : Theme.border-strong);
+
+    animate background { duration: Theme.anim-fast; }
+
+    inner := HorizontalLayout {
+        padding-left: compact ? 8px : 10px;
+        padding-right: compact ? 8px : 10px;
+        spacing: 5px;
+        alignment: center;
+        if (has-icon): VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                width: 12px; height: 12px;
+                colorize: primary ? Theme.text-on-accent : (danger ? Theme.danger-fg : Theme.text-primary);
+            }
+        }
+        Text {
+            text: root.label;
+            color: primary ? Theme.text-on-accent : (danger ? Theme.danger-fg : Theme.text-primary);
+            font-family: Theme.font-family;
+            font-size: Theme.font-sm;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RoundIconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> a11y-label;
+    in property <bool> active: false;
+    callback clicked;
+    callback hovered(bool);
+
+    accessible-role: button;
+    accessible-label: a11y-label;
+
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    background: active || ta.has-hover ? Theme.surface-elevated : transparent;
+    border-width: fs.has-focus ? 2px : (active ? 1px : 0px);
+    border-color: fs.has-focus ? Theme.focus-ring : Theme.border-strong;
+    animate background { duration: Theme.anim-fast; }
+
+    Image {
+        source: root.icon;
+        width: 15px; height: 15px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        colorize: active ? Theme.accent : Theme.text-secondary;
+    }
+
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => { root.hovered(self.has-hover); }
+    }
+}
+
+component ChipBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> alert: false;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: label;
+    height: 26px;
+    width: txt.preferred-width + 18px;
+    border-radius: Theme.radius-pill;
+    background: selected
+        ? (alert ? Theme.danger-bg : Theme.info-bg)
+        : (ta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+    border-width: 1px;
+    border-color: selected
+        ? (alert ? Theme.danger-fg : Theme.accent)
+        : Theme.border;
+    animate background { duration: Theme.anim-fast; }
+
+    txt := Text {
+        text: root.label;
+        color: selected ? (alert ? Theme.danger-fg : Theme.info-fg) : Theme.text-secondary;
+        font-family: Theme.font-family;
+        font-size: Theme.font-xs;
+        font-weight: selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Reusable Aries cursor preserving the EXACT silhouette of assets/aries.svg.
+component AriesCursorOverlay inherits Rectangle {
+    in property <bool> cursor-visible: false;
+    in property <length> target-x: 240px;
+    in property <length> target-y: 120px;
+    in property <bool> clicking: false;
+    in property <bool> typing: false;
+
+    x: target-x - 22px;
+    y: target-y - 11px;
+    width: 44px;
+    height: 44px;
+    opacity: cursor-visible ? 1.0 : 0.0;
+
+    animate x { duration: Theme.anim-slow; easing: ease-in-out; }
+    animate y { duration: Theme.anim-slow; easing: ease-in-out; }
+    animate opacity { duration: Theme.anim-fast; }
+
+    if (clicking): Image {
+        source: @image-url("../assets/ui/cursor/aries_cursor_click.svg");
+        width: 44px; height: 44px;
+    }
+    if (!clicking): Image {
+        source: @image-url("../assets/ui/cursor/aries_cursor_glow.svg");
+        width: 44px; height: 44px;
+    }
+
+    if (typing): Rectangle {
+        x: 32px; y: 26px;
+        width: 34px; height: 18px;
+        border-radius: 9px;
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.accent;
+        Text {
+            text: "abc";
+            color: Theme.accent;
+            font-family: Theme.font-family;
+            font-size: 10px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// The actual morphing Aries surface (usable both standalone and inside the preview window).
+export component AriesMorphSurface inherits Rectangle {
+    in-out property <SurfaceForm> form: SurfaceForm.pill;
+    in-out property <SurfaceState> state: SurfaceState.idle;
+    in-out property <bool> full-mode: false;
+    in-out property <bool> model-is-local: false;
+    in-out property <string> model-label: "Gemini";
+    in-out property <string> prompt-text: "";
+    in-out property <string> status-title: "Ready";
+    in-out property <string> status-detail: "";
+    in-out property <bool> show-voice-preview: false;
+    in-out property <bool> dark-mode <=> Theme.dark;
+    in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+    in-out property <[RecentRequestItem]> recents: [
+        { title: "Scroll down in Firefox", meta: "Just now · 0 calls · Instant", zero-calls: true },
+        { title: "Open Notepad and write notes", meta: "4 min ago · 1 call · Gemini", zero-calls: false },
+        { title: "Switch to previous browser tab", meta: "12 min ago · 0 calls · Memory", zero-calls: true },
+    ];
+
+    callback form-requested(SurfaceForm);
+    callback stop-requested();
+    callback resume-requested();
+    callback allow-once();
+    callback deny-requested();
+    callback switch-to-ask();
+    callback submit(string);
+    callback orb-dragged(length, length);
+    callback step-back();
+
+    property <bool> needs-large-drawer: state == SurfaceState.waiting-confirmation
+        || state == SurfaceState.failed;
+    property <bool> has-status-strip: state != SurfaceState.idle && state != SurfaceState.typing;
+    property <bool> is-running: state == SurfaceState.planning || state == SurfaceState.acting;
+    property <bool> show-stop: state == SurfaceState.planning
+        || state == SurfaceState.acting
+        || state == SurfaceState.waiting-confirmation
+        || state == SurfaceState.paused;
+
+    property <color> state-glow: (full-mode || state == SurfaceState.failed || state == SurfaceState.stopped) ? Theme.glow-danger
+        : (state == SurfaceState.waiting-confirmation || state == SurfaceState.paused) ? Theme.glow-warn
+        : state == SurfaceState.done ? Theme.glow-ok
+        : (state == SurfaceState.planning || state == SurfaceState.acting || state == SurfaceState.typing) ? Theme.glow-active
+        : Theme.glow-idle;
+
+    property <color> state-edge: full-mode ? Theme.danger-fg
+        : (state == SurfaceState.failed) ? Theme.danger-fg
+        : (state == SurfaceState.waiting-confirmation || state == SurfaceState.paused) ? Theme.warn-fg
+        : (state == SurfaceState.done) ? Theme.ok-fg
+        : (state == SurfaceState.planning || state == SurfaceState.acting) ? Theme.accent
+        : Theme.glass-edge;
+
+    property <string> state-short-label: state == SurfaceState.idle ? "Ready"
+        : state == SurfaceState.typing ? "Typing"
+        : state == SurfaceState.planning ? "Planning"
+        : state == SurfaceState.acting ? "Acting"
+        : state == SurfaceState.waiting-confirmation ? "Confirm"
+        : state == SurfaceState.paused ? "Paused"
+        : state == SurfaceState.done ? "Done"
+        : state == SurfaceState.failed ? "Error"
+        : "Stopped";
+
+    width: form == SurfaceForm.orb ? 60px : (form == SurfaceForm.pill ? 620px : 620px);
+    height: form == SurfaceForm.orb ? 60px
+        : (form == SurfaceForm.pill
+            ? (needs-large-drawer ? 148px : (has-status-strip ? 96px : 56px))
+            : (needs-large-drawer ? 360px : 316px));
+
+    animate width { duration: Theme.anim-slow; easing: ease-in-out; }
+    animate height { duration: Theme.anim-slow; easing: ease-in-out; }
+
+    shell := LiquidGlassShell {
+        width: parent.width;
+        height: parent.height;
+        // True pill with fully round ends when compact; clean rounded panel when expanded.
+        corner-radius: root.form == SurfaceForm.orb ? 30px
+            : (root.form == SurfaceForm.pill && !root.has-status-strip ? 28px
+            : (root.form == SurfaceForm.pill ? 24px : 20px));
+        glow-color: root.state-glow;
+        edge-color: root.state-edge;
+        edge-width: (root.full-mode || root.state == SurfaceState.failed || root.state == SurfaceState.waiting-confirmation) ? 1.5px : 1px;
+        show-glow: root.form != SurfaceForm.orb || root.state != SurfaceState.idle || root.full-mode;
+
+        // --------------------------------------------------------------
+        // FORM 1: ORB (resting floating circle with exact logo + badge)
+        // --------------------------------------------------------------
+        if (root.form == SurfaceForm.orb): Rectangle {
+            width: parent.width;
+            height: parent.height;
+
+            Image {
+                source: @image-url("../assets/aries.svg");
+                width: 32px;
+                height: 32px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+
+            // Semantic state dot in bottom-right of orb (always legible even when resting)
+            if (root.state != SurfaceState.idle || root.full-mode): Rectangle {
+                x: parent.width - 18px;
+                y: parent.height - 18px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: root.full-mode ? Theme.danger-fg
+                    : root.state == SurfaceState.done ? Theme.ok-fg
+                    : (root.state == SurfaceState.failed || root.state == SurfaceState.stopped) ? Theme.danger-fg
+                    : (root.state == SurfaceState.waiting-confirmation || root.state == SurfaceState.paused) ? Theme.warn-fg
+                    : Theme.accent;
+                border-width: 2px;
+                border-color: Theme.surface-bg;
+            }
+
+            // Hover morphs Orb -> Pill; drag moves Orb. Never steals keyboard focus.
+            orb-touch := TouchArea {
+                mouse-cursor: grab;
+                property <length> press-x;
+                property <length> press-y;
+                property <bool> dragging: false;
+
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        press-x = self.mouse-x;
+                        press-y = self.mouse-y;
+                        dragging = true;
+                    } else if (event.kind == PointerEventKind.up) {
+                        dragging = false;
+                    }
+                }
+                moved => {
+                    if (dragging) {
+                        root.orb-dragged(self.mouse-x - press-x, self.mouse-y - press-y);
+                    }
+                }
+                changed has-hover => {
+                    if (self.has-hover && !dragging) {
+                        root.form-requested(SurfaceForm.pill);
+                    }
+                }
+            }
+        }
+
+        // --------------------------------------------------------------
+        // FORM 2 & 3: PILL and PANEL (shared top deck + morphing lower body)
+        // --------------------------------------------------------------
+        if (root.form != SurfaceForm.orb): VerticalLayout {
+            padding: 0;
+            spacing: 0;
+
+            // Thin Full-mode top rail so Full mode is unmistakable
+            if (root.full-mode): Rectangle {
+                height: 3px;
+                background: Theme.danger-fg;
+            }
+
+            // Top row (always matches the true pill 56px height)
+            HorizontalLayout {
+                padding-left: Theme.space-3;
+                padding-right: Theme.space-3;
+                height: 54px;
+                spacing: Theme.space-2;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("../assets/aries.svg");
+                        width: 26px;
+                        height: 26px;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    TextInput {
+                        text <=> root.prompt-text;
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-md;
+                        vertical-alignment: center;
+                        single-line: true;
+                        accessible-label: "Command input";
+                        accepted => {
+                            if (root.prompt-text != "") {
+                                root.submit(root.prompt-text);
+                            }
+                        }
+                        key-pressed(e) => {
+                            if (e.text == Key.Escape) {
+                                root.step-back();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    if (root.prompt-text == ""): Text {
+                        text: "Ask Aries anything…";
+                        color: Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-md;
+                        vertical-alignment: center;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                }
+
+                if (root.full-mode): VerticalLayout {
+                    alignment: center;
+                    FullPill { compact: true; }
+                }
+
+                // Quiet model label with icon
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image {
+                                source: root.model-is-local
+                                    ? @image-url("../assets/ui/icons/laptop.svg")
+                                    : @image-url("../assets/ui/icons/cloud.svg");
+                                width: 13px; height: 13px; colorize: Theme.text-muted;
+                            }
+                        }
+                        Text {
+                            text: root.model-label;
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-xs;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Compact status label on Pill idle/typing
+                if (root.form == SurfaceForm.pill && !root.has-status-strip && root.state == SurfaceState.typing): VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "Enter";
+                        color: Theme.accent;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                    }
+                }
+
+                // Mic button shown ONLY in preview mode (Phase 7 marker)
+                if (root.show-voice-preview): VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 26px;
+                        border-radius: 13px;
+                        background: Theme.info-bg;
+                        width: 58px;
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 6px; spacing: 3px; alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    source: @image-url("../assets/ui/icons/mic.svg");
+                                    width: 13px; height: 13px; colorize: Theme.info-fg;
+                                }
+                            }
+                            Text {
+                                text: "Ph 7";
+                                color: Theme.info-fg;
+                                font-family: Theme.font-family;
+                                font-size: 10px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // Quick Stop in pill top row when running & not showing big drawer
+                if (root.form == SurfaceForm.pill && root.show-stop && !root.needs-large-drawer): VerticalLayout {
+                    alignment: center;
+                    GlassButton {
+                        label: "Stop";
+                        icon: @image-url("../assets/ui/icons/stop.svg");
+                        has-icon: true;
+                        danger: root.full-mode;
+                        compact: true;
+                        clicked => { root.stop-requested(); }
+                    }
+                }
+
+                // Expand Pill -> Panel (or Collapse Panel -> Pill)
+                VerticalLayout {
+                    alignment: center;
+                    if (root.form == SurfaceForm.pill): RoundIconBtn {
+                        icon: @image-url("../assets/ui/icons/maximize.svg");
+                        a11y-label: "Expand panel";
+                        clicked => { root.form-requested(SurfaceForm.panel); }
+                    }
+                    if (root.form == SurfaceForm.panel): RoundIconBtn {
+                        icon: @image-url("../assets/ui/icons/minimize.svg");
+                        a11y-label: "Collapse to pill";
+                        clicked => { root.form-requested(SurfaceForm.pill); }
+                    }
+                }
+            }
+
+            // Divider when showing status strip or panel
+            if (root.has-status-strip || root.form == SurfaceForm.panel): Rectangle {
+                height: 1px;
+                background: Theme.border-subtle;
+            }
+
+            // Compact Pill status bar (acting, planning, paused, done, stopped)
+            if (root.form == SurfaceForm.pill && root.has-status-strip && !root.needs-large-drawer): Rectangle {
+                height: 38px;
+                background: Theme.surface-subtle;
+                HorizontalLayout {
+                    padding-left: Theme.space-3;
+                    padding-right: Theme.space-3;
+                    spacing: Theme.space-2;
+                    VerticalLayout {
+                        alignment: center;
+                        StateIcon { state: root.state; size: 22px; full-mode: root.full-mode; }
+                    }
+                    Text {
+                        text: root.status-title;
+                        color: Theme.text-primary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-xs;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.status-detail;
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if (root.state == SurfaceState.paused): VerticalLayout {
+                        alignment: center;
+                        GlassButton {
+                            label: "Resume";
+                            icon: @image-url("../assets/ui/icons/play.svg");
+                            has-icon: true;
+                            primary: true;
+                            compact: true;
+                            clicked => { root.resume-requested(); }
+                        }
+                    }
+                }
+            }
+
+            // Large readable drawer for Confirmation & Errors (both Pill and Panel!)
+            if (root.needs-large-drawer): Rectangle {
+                background: root.state == SurfaceState.failed ? Theme.danger-bg : Theme.warn-bg;
+                height: 90px;
+
+                HorizontalLayout {
+                    padding-left: Theme.space-4;
+                    padding-right: Theme.space-3;
+                    padding-top: Theme.space-2;
+                    padding-bottom: Theme.space-2;
+                    spacing: Theme.space-3;
+
+                    VerticalLayout {
+                        alignment: start;
+                        padding-top: 2px;
+                        StateIcon { state: root.state; size: 28px; full-mode: root.full-mode; }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 3px;
+                        Text {
+                            text: root.status-title;
+                            color: Theme.text-primary;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-sm;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.status-detail;
+                            color: Theme.text-secondary;
+                            font-family: Theme.font-family;
+                            font-size: Theme.font-xs;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: Theme.space-1;
+                        if (root.state == SurfaceState.waiting-confirmation): HorizontalLayout {
+                            spacing: Theme.space-2;
+                            GlassButton {
+                                label: "Allow once";
+                                compact: true;
+                                clicked => { root.allow-once(); }
+                            }
+                            GlassButton {
+                                label: "Deny";
+                                primary: true;
+                                compact: true;
+                                clicked => { root.deny-requested(); }
+                            }
+                        }
+                        if (root.state == SurfaceState.failed): GlassButton {
+                            label: "Stop";
+                            icon: @image-url("../assets/ui/icons/stop.svg");
+                            has-icon: true;
+                            compact: true;
+                            clicked => { root.stop-requested(); }
+                        }
+                    }
+                }
+            }
+
+            // Panel body: Recent requests + Quick settings (never "Switch to Full")
+            if (root.form == SurfaceForm.panel): Rectangle {
+                vertical-stretch: 1;
+                background: Theme.surface-subtle;
+
+                VerticalLayout {
+                    padding: Theme.space-4;
+                    spacing: Theme.space-3;
+
+                    // Active status strip inside panel when running/paused/done/stopped
+                    if (root.has-status-strip && !root.needs-large-drawer): Rectangle {
+                        height: 44px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.surface-bg;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-2;
+                            VerticalLayout { alignment: center; StateIcon { state: root.state; size: 24px; full-mode: root.full-mode; } }
+                            VerticalLayout {
+                                horizontal-stretch: 1; alignment: center;
+                                Text { text: root.status-title; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: root.status-detail; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
+                            }
+                            if (root.state == SurfaceState.paused): VerticalLayout {
+                                alignment: center;
+                                GlassButton { label: "Resume"; icon: @image-url("../assets/ui/icons/play.svg"); has-icon: true; primary: true; compact: true; clicked => { root.resume-requested(); } }
+                            }
+                            if (root.show-stop): VerticalLayout {
+                                alignment: center;
+                                GlassButton { label: "Stop"; icon: @image-url("../assets/ui/icons/stop.svg"); has-icon: true; danger: root.full-mode; compact: true; clicked => { root.stop-requested(); } }
+                            }
+                        }
+                    }
+
+                    // Two-column layout: Recent requests | Quick settings
+                    HorizontalLayout {
+                        spacing: Theme.space-4;
+
+                        // Left: Recent requests
+                        VerticalLayout {
+                            horizontal-stretch: 3;
+                            spacing: Theme.space-2;
+                            alignment: start;
+
+                            HorizontalLayout {
+                                height: 20px;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Image { source: @image-url("../assets/ui/icons/clock.svg"); width: 14px; height: 14px; colorize: Theme.text-muted; }
+                                }
+                                Text {
+                                    text: "Recent requests";
+                                    color: Theme.text-secondary;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            for item in root.recents: Rectangle {
+                                height: 42px;
+                                border-radius: Theme.radius-md;
+                                background: rec-ta.has-hover ? Theme.surface-elevated : Theme.surface-bg;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                animate background { duration: Theme.anim-fast; }
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space-3; padding-right: Theme.space-2; spacing: Theme.space-2;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; alignment: center; spacing: 1px;
+                                        Text { text: item.title; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; overflow: elide; }
+                                        Text { text: item.meta; color: item.zero-calls ? Theme.ok-fg : Theme.text-muted; font-family: Theme.font-family; font-size: 11px; overflow: elide; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Image { source: @image-url("../assets/ui/icons/chevron-right.svg"); width: 13px; height: 13px; colorize: Theme.text-muted; }
+                                    }
+                                }
+                                rec-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.submit(item.title); }
+                                }
+                            }
+                        }
+
+                        // Right: Quick settings (NEVER offers "Switch to Full")
+                        VerticalLayout {
+                            horizontal-stretch: 2;
+                            spacing: Theme.space-2;
+                            alignment: start;
+
+                            HorizontalLayout {
+                                height: 20px;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Image { source: @image-url("../assets/ui/icons/sliders.svg"); width: 14px; height: 14px; colorize: Theme.text-muted; }
+                                }
+                                Text {
+                                    text: "Quick settings";
+                                    color: Theme.text-secondary;
+                                    font-family: Theme.font-family;
+                                    font-size: Theme.font-xs;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-bg;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                VerticalLayout {
+                                    padding: Theme.space-3;
+                                    spacing: Theme.space-2;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: "Appearance"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
+                                        GlassButton {
+                                            label: root.dark-mode ? "Dark" : "Light";
+                                            icon: root.dark-mode ? @image-url("../assets/ui/icons/moon.svg") : @image-url("../assets/ui/icons/sun.svg");
+                                            has-icon: true;
+                                            compact: true;
+                                            clicked => { root.dark-mode = !root.dark-mode; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text { text: "Mode"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
+                                        if (!root.full-mode): HorizontalLayout {
+                                            spacing: 4px;
+                                            VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/shield-check.svg"); width: 13px; height: 13px; colorize: Theme.ok-fg; } }
+                                            Text { text: "Ask (safe)"; color: Theme.ok-fg; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
+                                        }
+                                        if (root.full-mode): GlassButton {
+                                            label: "Switch to Ask";
+                                            danger: true;
+                                            compact: true;
+                                            clicked => { root.switch-to-ask(); }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
+
+                                    Text {
+                                        text: "Full mode can only be enabled in Settings.";
+                                        color: Theme.text-muted;
+                                        font-family: Theme.font-family;
+                                        font-size: 10px;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: "Hotkey: Ctrl+Alt+Space · Stop: Ctrl+Alt+S · Esc goes back one form";
+                                        color: Theme.text-muted;
+                                        font-family: Theme.font-family;
+                                        font-size: 10px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Interactive desktop preview window (sample data only — controls nothing).
+export component AriesSurfacePreviewWindow inherits Window {
+    title: "Aries Liquid Glass Preview (Sample Data Only)";
+    width: 820px;
+    height: 540px;
+    background: @linear-gradient(155deg, Theme.stage-top 0%, Theme.stage-bottom 100%);
+
+    in-out property <SurfaceForm> form: SurfaceForm.pill;
+    in-out property <SurfaceState> state: SurfaceState.idle;
+    in-out property <bool> full-mode: false;
+    in-out property <bool> model-is-local: false;
+    in-out property <string> model-label: "Gemini";
+    in-out property <string> prompt-text: "";
+    in-out property <string> status-title: "Ready";
+    in-out property <string> status-detail: "";
+    in-out property <bool> show-voice-preview: false;
+    in-out property <bool> dark-mode <=> Theme.dark;
+    in-out property <bool> high-contrast <=> Theme.high-contrast;
+    in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+    in-out property <bool> show-cursor: true;
+    in-out property <bool> cursor-clicking: false;
+    in-out property <bool> cursor-typing: false;
+    in-out property <length> cursor-x: 616px;
+    in-out property <length> cursor-y: 416px;
+    in-out property <length> orb-x: 700px;
+    in-out property <length> orb-y: 132px;
+
+    callback pick-state(SurfaceState);
+    callback pick-form(SurfaceForm);
+    callback trigger-cursor-demo();
+
+    // Simulated subtle desktop backdrop card so liquid-glass translucency reads clearly
+    Rectangle {
+        x: 36px; y: 84px;
+        width: 748px; height: 392px;
+        border-radius: 16px;
+        background: Theme.stage-window;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        // Subtle mock titlebar dots
+        HorizontalLayout {
+            x: 16px; y: 14px; spacing: 8px;
+            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: Theme.border-strong; }
+            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: Theme.border-strong; }
+            Rectangle { width: 10px; height: 10px; border-radius: 5px; background: Theme.border-strong; }
+        }
+        Text {
+            x: 68px; y: 11px;
+            text: "Sample desktop backdrop (preview only — controls nothing)";
+            color: Theme.text-muted;
+            font-family: Theme.font-family;
+            font-size: Theme.font-xs;
+        }
+        // Subtle mock target button for Aries Cursor preview (placed clear of Pill/Panel)
+        if (root.form != SurfaceForm.panel): Rectangle {
+            x: 524px; y: 316px;
+            width: 116px; height: 34px;
+            border-radius: 8px;
+            background: Theme.info-bg;
+            border-width: 1px;
+            border-color: Theme.accent;
+            Text {
+                text: "Target button";
+                color: Theme.info-fg;
+                font-family: Theme.font-family;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Top toolbar: Form switcher + toggles
+    Rectangle {
+        x: 20px; y: 14px;
+        width: parent.width - 40px;
+        height: 44px;
+        border-radius: 22px;
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        HorizontalLayout {
+            padding-left: 12px; padding-right: 12px; spacing: 6px; alignment: space-between;
+            HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout { alignment: center; ChipBtn { label: "Orb"; selected: root.form == SurfaceForm.orb; clicked => { root.pick-form(SurfaceForm.orb); } } }
+                VerticalLayout { alignment: center; ChipBtn { label: "Pill"; selected: root.form == SurfaceForm.pill; clicked => { root.pick-form(SurfaceForm.pill); } } }
+                VerticalLayout { alignment: center; ChipBtn { label: "Panel"; selected: root.form == SurfaceForm.panel; clicked => { root.pick-form(SurfaceForm.panel); } } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout { alignment: center; ChipBtn { label: "Full mode"; selected: root.full-mode; alert: true; clicked => { root.full-mode = !root.full-mode; } } }
+                VerticalLayout { alignment: center; ChipBtn { label: "Cursor"; selected: root.show-cursor; clicked => { root.show-cursor = !root.show-cursor; root.trigger-cursor-demo(); } } }
+                VerticalLayout { alignment: center; ChipBtn { label: "Mic (Ph 7)"; selected: root.show-voice-preview; clicked => { root.show-voice-preview = !root.show-voice-preview; } } }
+                VerticalLayout { alignment: center; ChipBtn { label: root.dark-mode ? "Dark" : "Light"; selected: root.dark-mode; clicked => { root.dark-mode = !root.dark-mode; } } }
+                VerticalLayout { alignment: center; ChipBtn { label: "Reduce motion"; selected: root.reduce-motion; clicked => { root.reduce-motion = !root.reduce-motion; } } }
+            }
+        }
+    }
+
+    // Morphing surface positioned cleanly over the simulated desktop
+    surface := AriesMorphSurface {
+        x: root.form == SurfaceForm.orb ? root.orb-x : (parent.width - self.width) / 2;
+        y: root.form == SurfaceForm.orb ? root.orb-y
+            : (root.form == SurfaceForm.pill ? 156px : 96px);
+        form <=> root.form;
+        state <=> root.state;
+        full-mode <=> root.full-mode;
+        model-is-local <=> root.model-is-local;
+        model-label <=> root.model-label;
+        prompt-text <=> root.prompt-text;
+        status-title <=> root.status-title;
+        status-detail <=> root.status-detail;
+        show-voice-preview <=> root.show-voice-preview;
+        form-requested(f) => { root.pick-form(f); }
+        switch-to-ask => { root.full-mode = false; }
+        stop-requested => { root.pick-state(SurfaceState.stopped); }
+        resume-requested => { root.pick-state(SurfaceState.acting); }
+        deny-requested => { root.pick-state(SurfaceState.stopped); }
+        allow-once => { root.pick-state(SurfaceState.acting); }
+        step-back => {
+            if (root.form == SurfaceForm.panel) { root.pick-form(SurfaceForm.pill); }
+            else if (root.form == SurfaceForm.pill) { root.pick-form(SurfaceForm.orb); }
+        }
+        orb-dragged(dx, dy) => {
+            root.orb-x = clamp(root.orb-x + dx, 48px, parent.width - 108px);
+            root.orb-y = clamp(root.orb-y + dy, 92px, parent.height - 132px);
+        }
+    }
+
+    // Simulated Aries overlay cursor (exact logo silhouette + click ripple;
+    // hidden when Panel is open because Aries never targets its own UI)
+    AriesCursorOverlay {
+        cursor-visible: root.show-cursor
+            && root.form != SurfaceForm.panel
+            && (root.state == SurfaceState.acting || root.state == SurfaceState.planning || root.state == SurfaceState.typing);
+        target-x: root.cursor-x;
+        target-y: root.cursor-y;
+        clicking: root.cursor-clicking;
+        typing: root.cursor-typing;
+    }
+
+    // Bottom state switcher strip
+    Rectangle {
+        x: 20px; y: parent.height - 54px;
+        width: parent.width - 40px;
+        height: 40px;
+        border-radius: 20px;
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        HorizontalLayout {
+            padding-left: 10px; padding-right: 10px; spacing: 5px; alignment: center;
+            VerticalLayout { alignment: center; ChipBtn { label: "Idle"; selected: root.state == SurfaceState.idle; clicked => { root.pick-state(SurfaceState.idle); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Typing"; selected: root.state == SurfaceState.typing; clicked => { root.pick-state(SurfaceState.typing); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Planning"; selected: root.state == SurfaceState.planning; clicked => { root.pick-state(SurfaceState.planning); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Acting"; selected: root.state == SurfaceState.acting; clicked => { root.pick-state(SurfaceState.acting); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Confirm"; selected: root.state == SurfaceState.waiting-confirmation; clicked => { root.pick-state(SurfaceState.waiting-confirmation); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Paused"; selected: root.state == SurfaceState.paused; clicked => { root.pick-state(SurfaceState.paused); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Done"; selected: root.state == SurfaceState.done; clicked => { root.pick-state(SurfaceState.done); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Failed"; selected: root.state == SurfaceState.failed; clicked => { root.pick-state(SurfaceState.failed); } } }
+            VerticalLayout { alignment: center; ChipBtn { label: "Stopped"; selected: root.state == SurfaceState.stopped; clicked => { root.pick-state(SurfaceState.stopped); } } }
+        }
+    }
+
+    // Keyboard Esc steps back one form without stealing focus from buttons
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                if (root.form == SurfaceForm.panel) { root.pick-form(SurfaceForm.pill); }
+                else if (root.form == SurfaceForm.pill) { root.pick-form(SurfaceForm.orb); }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
