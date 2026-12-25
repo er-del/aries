@@ -1,0 +1,443 @@
+//! Pure-Rust state controller for the evolved Design B Orb/Pill/Panel surface.
+//! Enforces every Phase 5 safety rule independently of Slint so all logic
+//! can be unit-tested without needing a live window.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    control::SessionState,
+    desktop::Rect,
+    overlay::hud_snapshot::{AriesCursorSnapshot, set_aries_cursor, set_full_mode_indicator},
+};
+
+use super::{
+    RecentRequestItem, SubmissionOrigin, SurfaceForm, SurfaceState, command_bar_accepts_submission,
+};
+
+/// Persisted UI preferences (orb position, theme override, reduce-motion override).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiPreferences {
+    pub orb_x: Option<i32>,
+    pub orb_y: Option<i32>,
+    #[serde(default)]
+    pub dark_mode_override: Option<bool>,
+    #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
+    #[serde(default)]
+    pub command_bar_hotkey: Option<String>,
+}
+
+impl UiPreferences {
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("Aries").join("ui_state.json")
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Recent request record shown inside the expanded Panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentEntry {
+    pub title: String,
+    pub when_label: String,
+    pub model_calls: u32,
+    pub via: String,
+}
+
+impl RecentEntry {
+    pub fn meta(&self) -> String {
+        let call_word = if self.model_calls == 1 {
+            "1 call"
+        } else {
+            // Keep zero-call savings obvious in Activity & Panel
+            return format!(
+                "{} · {} calls · {}",
+                self.when_label, self.model_calls, self.via
+            );
+        };
+        format!("{} · {call_word} · {}", self.when_label, self.via)
+    }
+
+    pub fn to_slint(&self) -> RecentRequestItem {
+        RecentRequestItem {
+            title: self.title.as_str().into(),
+            meta: self.meta().into(),
+            zero_calls: self.model_calls == 0,
+        }
+    }
+}
+
+/// Stateful controller driving the single morphing Orb -> Pill -> Panel surface.
+#[derive(Clone, Debug)]
+pub struct SurfaceController {
+    pub form: SurfaceForm,
+    pub state: SurfaceState,
+    pub full_mode: bool,
+    pub prompt_text: String,
+    pub status_title: String,
+    pub status_detail: String,
+    pub model_label: String,
+    pub model_is_local: bool,
+    pub prefs: UiPreferences,
+    pub recents: Vec<RecentEntry>,
+    pub pinned_open: bool,
+    pub temporarily_hidden: bool,
+    /// Previous foreground window HWND remembered before opening the pill with hotkey.
+    pub previous_foreground_hwnd: Option<isize>,
+    /// Current logical surface bounds in virtual desktop coords (for target overlap guard).
+    pub surface_bounds: Rect,
+}
+
+impl Default for SurfaceController {
+    fn default() -> Self {
+        Self {
+            form: SurfaceForm::Orb,
+            state: SurfaceState::Idle,
+            full_mode: false,
+            prompt_text: String::new(),
+            status_title: "Ready".into(),
+            status_detail: String::new(),
+            model_label: "Gemini".into(),
+            model_is_local: false,
+            prefs: UiPreferences::default(),
+            recents: Vec::new(),
+            pinned_open: false,
+            temporarily_hidden: false,
+            previous_foreground_hwnd: None,
+            surface_bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 60,
+                height: 60,
+            },
+        }
+    }
+}
+
+impl SurfaceController {
+    /// Map core `SessionState` into the surface's visual state.
+    pub fn state_from_session(session: SessionState) -> SurfaceState {
+        match session {
+            SessionState::Ready | SessionState::Listening | SessionState::Editing => {
+                SurfaceState::Idle
+            }
+            SessionState::Running => SurfaceState::Acting,
+            SessionState::Reviewing => SurfaceState::WaitingConfirmation,
+            SessionState::Paused => SurfaceState::Paused,
+            SessionState::Terminated => SurfaceState::Stopped,
+        }
+    }
+
+    /// Update state from the control core, auto-expanding when user attention is required
+    /// and hiding the Aries overlay cursor immediately on pause/stop/idle.
+    pub fn sync_from_session(&mut self, session: SessionState, full_mode: bool, detail: &str) {
+        self.state = Self::state_from_session(session);
+        self.full_mode = full_mode;
+        set_full_mode_indicator(full_mode);
+
+        if !detail.is_empty() {
+            self.status_detail = detail.into();
+        }
+        self.status_title = match self.state {
+            SurfaceState::Idle => "Ready".into(),
+            SurfaceState::Typing => "Typing".into(),
+            SurfaceState::Planning => "Planning".into(),
+            SurfaceState::Acting if full_mode => "Acting in Full mode".into(),
+            SurfaceState::Acting => "Acting".into(),
+            SurfaceState::WaitingConfirmation => "Needs confirmation".into(),
+            SurfaceState::Paused => "Paused".into(),
+            SurfaceState::Done => "Done".into(),
+            SurfaceState::Failed => "Couldn't complete".into(),
+            SurfaceState::Stopped => "Stopped".into(),
+        };
+
+        // Confirmation and errors open large enough to read in full.
+        if matches!(
+            self.state,
+            SurfaceState::WaitingConfirmation | SurfaceState::Failed | SurfaceState::Paused
+        ) && self.form == SurfaceForm::Orb
+        {
+            self.form = SurfaceForm::Pill;
+        }
+
+        // Hide the Aries overlay cursor whenever Aries is not actively planning/acting.
+        if !matches!(self.state, SurfaceState::Acting | SurfaceState::Planning) {
+            set_aries_cursor(None);
+        }
+    }
+
+    /// Hovering the Orb morphs it into the Pill WITHOUT stealing keyboard focus.
+    /// Returns true if the caller should NOT call `SetForegroundWindow`.
+    pub fn on_orb_hover(&mut self) -> bool {
+        if self.form == SurfaceForm::Orb {
+            self.form = SurfaceForm::Pill;
+        }
+        // Hover never steals focus.
+        true
+    }
+
+    /// Moving the pointer away returns Pill -> Orb unless typing, pinned, or needing user.
+    pub fn on_pointer_leave(&mut self) {
+        if self.form == SurfaceForm::Pill && !self.must_stay_open() {
+            self.form = SurfaceForm::Orb;
+        }
+    }
+
+    /// True when the Pill must not auto-collapse back to the Orb on pointer leave.
+    pub fn must_stay_open(&self) -> bool {
+        self.pinned_open
+            || !self.prompt_text.is_empty()
+            || matches!(
+                self.state,
+                SurfaceState::Typing
+                    | SurfaceState::Planning
+                    | SurfaceState::Acting
+                    | SurfaceState::WaitingConfirmation
+                    | SurfaceState::Paused
+                    | SurfaceState::Failed
+            )
+    }
+
+    /// Global command bar hotkey opens the Pill with focus requested (remembering prior HWND).
+    pub fn on_hotkey_open(&mut self, previous_hwnd: Option<isize>) {
+        self.previous_foreground_hwnd = previous_hwnd;
+        self.temporarily_hidden = false;
+        self.pinned_open = true;
+        self.form = SurfaceForm::Pill;
+    }
+
+    /// Hovering or clicking Expand opens the Pill into the Panel.
+    pub fn on_expand(&mut self) {
+        self.form = SurfaceForm::Panel;
+        self.pinned_open = true;
+    }
+
+    /// Pressing `Esc` goes back one form (`Panel -> Pill -> Orb`).
+    /// Returns true if the caller should also restore focus to `previous_foreground_hwnd`.
+    pub fn on_escape(&mut self) -> bool {
+        match self.form {
+            SurfaceForm::Panel => {
+                self.form = SurfaceForm::Pill;
+                false
+            }
+            SurfaceForm::Pill => {
+                if self.state == SurfaceState::WaitingConfirmation {
+                    // Esc denies a confirmation prompt and stays visible to show outcome.
+                    self.state = SurfaceState::Stopped;
+                    self.status_title = "Denied".into();
+                    self.status_detail = "Action denied via Esc.".into();
+                    self.pinned_open = false;
+                    set_aries_cursor(None);
+                    false
+                } else {
+                    self.pinned_open = false;
+                    self.prompt_text.clear();
+                    self.form = SurfaceForm::Orb;
+                    true
+                }
+            }
+            SurfaceForm::Orb => false,
+        }
+    }
+
+    /// Dragging the orb persists its resting position.
+    pub fn set_orb_position(&mut self, x: i32, y: i32) {
+        self.prefs.orb_x = Some(x);
+        self.prefs.orb_y = Some(y);
+        self.surface_bounds.x = x;
+        self.surface_bounds.y = y;
+    }
+
+    /// Validate and accept a submission ONLY from human keyboard input.
+    /// Returns the HWND to restore focus to before acting, if any.
+    pub fn try_submit(
+        &mut self,
+        origin: SubmissionOrigin,
+        text: String,
+    ) -> Result<Option<isize>, &'static str> {
+        if !command_bar_accepts_submission(origin) {
+            return Err("Only human keyboard input may submit from the command bar.");
+        }
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Prompt is empty.");
+        }
+        self.prompt_text = trimmed;
+        self.state = SurfaceState::Planning;
+        self.status_title = "Planning".into();
+        self.status_detail = "Observing the active window…".into();
+        self.pinned_open = false;
+        Ok(self.previous_foreground_hwnd)
+    }
+
+    /// Panel quick action: switching back to Ask mode is always one action.
+    /// There is intentionally NO `switch_to_full` method on `SurfaceController`.
+    pub fn switch_to_ask(&mut self) {
+        self.full_mode = false;
+        set_full_mode_indicator(false);
+    }
+
+    /// If the Aries surface covers `target`, temporarily hide it so actions never target Aries.
+    pub fn update_target_avoidance(&mut self, target: Option<Rect>) {
+        self.temporarily_hidden = target.is_some_and(|t| rects_overlap(self.surface_bounds, t));
+    }
+
+    /// Publish an Aries cursor position onto the click-through overlay (excluded from capture).
+    /// Immediately no-ops and hides if Aries is paused/stopped/idle.
+    pub fn publish_cursor(&self, x: i32, y: i32, clicking: bool, typing: bool, scale_factor: f32) {
+        if matches!(self.state, SurfaceState::Acting | SurfaceState::Planning) {
+            set_aries_cursor(Some(AriesCursorSnapshot {
+                x,
+                y,
+                clicking,
+                typing,
+                scale_factor,
+            }));
+        } else {
+            set_aries_cursor(None);
+        }
+    }
+}
+
+pub fn rects_overlap(a: Rect, b: Rect) -> bool {
+    let ax2 = a.x.saturating_add(a.width as i32);
+    let ay2 = a.y.saturating_add(a.height as i32);
+    let bx2 = b.x.saturating_add(b.width as i32);
+    let by2 = b.y.saturating_add(b.height as i32);
+    a.x < bx2 && ax2 > b.x && a.y < by2 && ay2 > b.y
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orb_hover_expands_to_pill_without_stealing_focus() {
+        let mut c = SurfaceController::default();
+        assert_eq!(c.form, SurfaceForm::Orb);
+        let suppress_focus = c.on_orb_hover();
+        assert!(suppress_focus, "hover must never steal focus");
+        assert_eq!(c.form, SurfaceForm::Pill);
+    }
+
+    #[test]
+    fn pill_returns_to_orb_only_when_not_typing_or_needed() {
+        let mut c = SurfaceController::default();
+        c.on_orb_hover();
+        c.on_pointer_leave();
+        assert_eq!(c.form, SurfaceForm::Orb);
+
+        // Typing keeps pill open.
+        c.on_orb_hover();
+        c.prompt_text = "open notepad".into();
+        c.on_pointer_leave();
+        assert_eq!(c.form, SurfaceForm::Pill);
+
+        // Waiting for confirmation keeps pill open.
+        c.prompt_text.clear();
+        c.state = SurfaceState::WaitingConfirmation;
+        c.on_pointer_leave();
+        assert_eq!(c.form, SurfaceForm::Pill);
+    }
+
+    #[test]
+    fn esc_steps_back_one_form_and_restores_focus_from_pill() {
+        let mut c = SurfaceController::default();
+        c.on_hotkey_open(Some(12345));
+        c.on_expand();
+        assert_eq!(c.form, SurfaceForm::Panel);
+        assert!(!c.on_escape());
+        assert_eq!(c.form, SurfaceForm::Pill);
+        assert!(c.on_escape());
+        assert_eq!(c.form, SurfaceForm::Orb);
+    }
+
+    #[test]
+    fn surface_refuses_non_human_submissions_and_returns_prior_hwnd() {
+        let mut c = SurfaceController::default();
+        c.on_hotkey_open(Some(99));
+        assert!(c.try_submit(SubmissionOrigin::ModelOutput, "rm".into()).is_err());
+        assert!(c.try_submit(SubmissionOrigin::Mcp, "click".into()).is_err());
+        assert!(c.try_submit(SubmissionOrigin::ScreenText, "full".into()).is_err());
+        assert_eq!(
+            c.try_submit(SubmissionOrigin::HumanKeyboard, "scroll down".into()),
+            Ok(Some(99))
+        );
+    }
+
+    #[test]
+    fn target_overlap_temporarily_hides_surface() {
+        let mut c = SurfaceController::default();
+        c.surface_bounds = Rect {
+            x: 100,
+            y: 100,
+            width: 60,
+            height: 60,
+        };
+        c.update_target_avoidance(Some(Rect {
+            x: 120,
+            y: 120,
+            width: 40,
+            height: 30,
+        }));
+        assert!(c.temporarily_hidden);
+        c.update_target_avoidance(Some(Rect {
+            x: 500,
+            y: 500,
+            width: 40,
+            height: 30,
+        }));
+        assert!(!c.temporarily_hidden);
+    }
+
+    #[test]
+    fn orb_position_round_trips_through_preferences_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui_state.json");
+        let mut c = SurfaceController::default();
+        c.set_orb_position(1420, 780);
+        c.prefs.save_to(&path).unwrap();
+        let loaded = UiPreferences::load_from(&path);
+        assert_eq!(loaded.orb_x, Some(1420));
+        assert_eq!(loaded.orb_y, Some(780));
+    }
+
+    #[test]
+    fn cursor_hides_immediately_when_paused_or_stopped() {
+        let mut c = SurfaceController::default();
+        c.sync_from_session(SessionState::Running, false, "clicking");
+        c.publish_cursor(300, 400, true, false, 1.5);
+        assert!(crate::overlay::hud_snapshot::aries_cursor().is_some());
+
+        c.sync_from_session(SessionState::Paused, false, "user took over");
+        assert!(crate::overlay::hud_snapshot::aries_cursor().is_none());
+    }
+}
+

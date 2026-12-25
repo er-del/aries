@@ -35,17 +35,39 @@ pub struct HudSnapshot {
     pub canvas: Option<(Rect, Pixmap)>,
 }
 
+/// Snapshot of the click-through Aries overlay cursor (excluded from capture).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AriesCursorSnapshot {
+    pub x: i32,
+    pub y: i32,
+    pub clicking: bool,
+    pub typing: bool,
+    pub scale_factor: f32,
+}
+
 struct State {
     exclusion: Option<Exclusion>,
     snapshot: Option<Arc<HudSnapshot>>,
     full_mode: bool,
+    aries_cursor: Option<AriesCursorSnapshot>,
 }
 
 static HUD: Mutex<State> = Mutex::new(State {
     exclusion: None,
     snapshot: None,
     full_mode: false,
+    aries_cursor: None,
 });
+
+/// Publish or hide the Aries cursor drawn in the click-through overlay.
+pub fn set_aries_cursor(cursor: Option<AriesCursorSnapshot>) {
+    HUD.lock().unwrap().aries_cursor = cursor;
+}
+
+/// Return the active Aries cursor snapshot, if any.
+pub fn aries_cursor() -> Option<AriesCursorSnapshot> {
+    HUD.lock().unwrap().aries_cursor
+}
 
 /// Update the visible Full-mode indicator flag read by the overlay and UI.
 pub fn set_full_mode_indicator(active: bool) {

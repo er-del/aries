@@ -3,6 +3,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/command_bar.slint");
     println!("cargo:rerun-if-changed=ui/command_bar_designs.slint");
     println!("cargo:rerun-if-changed=ui/aries_surface.slint");
+    println!("cargo:rerun-if-changed=ui/main_window.slint");
     println!("cargo:rerun-if-changed=assets/aries.svg");
     println!("cargo:rerun-if-changed=assets/ui/icons");
     println!("cargo:rerun-if-changed=assets/ui/cursor");

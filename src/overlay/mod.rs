@@ -7,6 +7,7 @@ use tokio::time::Instant;
 
 use crate::desktop::{NormPoint, Rect};
 
+pub mod aries_cursor;
 pub mod companion;
 mod fake;
 pub mod hud_snapshot;

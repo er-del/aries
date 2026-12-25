@@ -11,7 +11,9 @@ use crate::control::SessionState;
 slint::include_modules!();
 
 pub mod design_preview;
+pub mod main_vm;
 pub mod render;
+pub mod state;
 pub mod surface_preview;
 
 /// Default configurable global hotkeys.
