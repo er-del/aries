@@ -10,6 +10,7 @@ use crate::control::SessionState;
 
 slint::include_modules!();
 
+pub mod design_preview;
 pub mod render;
 
 /// Default configurable global hotkeys.

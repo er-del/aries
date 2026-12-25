@@ -73,3 +73,15 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 
 ### Resume point
 After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, proceed with Step 1 runtime hotkey wiring (if approved) and Step 2 (Main window).
+
+### Step 1 design refresh (3 candidates ready for choice)
+- **Original icon library:** Created 33 crisp 24×24 Fluent-style single-color SVG icons in [assets/ui/icons/](assets/ui/icons/) via [scripts/generate_ui_icons.py](scripts/generate_ui_icons.py) (including voice preview icons for Phase 7 and icons for remaining Phase 5 screens). Documented in [assets/ui/ASSETS.md](assets/ui/ASSETS.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (MIT OR Apache-2.0).
+- **3 distinct Slint command bar designs** in [ui/command_bar_designs.slint](ui/command_bar_designs.slint) using refined [ui/theme.slint](ui/theme.slint) tokens:
+  - **Design A (`floating-pill`)**: Calm open row, whisper border, soft rounded pill, tinted icon disc.
+  - **Design B (`split-card`)**: Structured Fluent card with distinct tinted status tray, model cloud/laptop icon, and left Full-mode rail.
+  - **Design C (`compact-island`)**: Tighter 52 px ambient bar with model chip and semantic progress seam.
+- **Standalone desktop preview:** [examples/preview_bar.rs](examples/preview_bar.rs) (`cargo run --example preview_bar -- a|b|c [--dark] [--state <slug>] [--full]`) — sample data only, controls nothing.
+- **Renderer check:** Slint `renderer-software` draws crisp `border-radius` and `animate` transitions (`120–200 ms`, respecting `reduce-motion`), **not** true Gaussian `drop-shadow-blur`; previews use a multi-layer translucent shadow. Did not change renderer or add dependencies.
+- **Screenshots:** Rendered and inspected all 3 designs (8 states × light/dark × 100%, key states × 150%) plus 5 voice-preview states in [docs/screenshots/designs/](docs/screenshots/designs/).
+- **Verified:** `cargo test --lib -- ui::design_preview::tests` (`1 passed`), `cargo test --lib -- ui::tests` (`4 passed`), `cargo check --example preview_bar` (exit `0`), `cargo clippy --lib --examples -- -D warnings` (`0 issues`). No control core or permission code was modified.
+- **Next:** Stop and wait for design choice (A / B / C), then apply to `CommandBarWindow`, wire runtime hotkeys, and continue Phase 5.
