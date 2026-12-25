@@ -140,6 +140,7 @@ pub(super) struct Owner {
     pending_semantic_save_eligible: bool,
     pending_semantic_password: bool,
     last_action_source: ActionSource,
+    typed_input: Arc<std::sync::Mutex<permission::TypedInputGuard>>,
     last_executed_click: Arc<std::sync::Mutex<Option<work::ExecutedClickMeta>>>,
     turn_memory_actions: u32,
     turn_saved_memory_id: Option<String>,
@@ -350,6 +351,7 @@ impl Owner {
             pending_semantic_save_eligible: false,
             pending_semantic_password: false,
             last_action_source: ActionSource::Operator,
+            typed_input: Arc::new(std::sync::Mutex::new(permission::TypedInputGuard::default())),
             last_executed_click: Arc::new(std::sync::Mutex::new(None)),
             turn_memory_actions: 0,
             turn_saved_memory_id: None,
@@ -1475,6 +1477,7 @@ impl Owner {
             policy: self.policy.clone(),
             permission_mode: self.config.permission_mode,
             action_source: self.last_action_source,
+            typed_input: Arc::clone(&self.typed_input),
             telemetry_sink: self
                 .runtime
                 .telemetry

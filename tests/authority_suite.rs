@@ -942,12 +942,16 @@ async fn disabled_brain_rejects_prompts_without_a_turn_or_grant_loss() {
         io.applied.lock().unwrap().as_slice(),
         [(_, Primitive::Scroll { delta: -3, .. })]
     ));
-    let TelemetryEvent::History(record) = timeout(Duration::from_secs(2), records.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("missing instant command history")
+    let record = loop {
+        match timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TelemetryEvent::History(record) => break record,
+            TelemetryEvent::Action(_) => continue,
+            _ => panic!("missing instant command history"),
+        }
     };
     assert_eq!(record.turn_id, 1);
     assert!(matches!(record.steps.steps(), [step] if step.action == HistoryAction::Scroll));
@@ -1230,12 +1234,16 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
             assert_eq!(after.state, idle);
             assert_eq!(after.grant_owner, None);
             assert_eq!(after.execution_epoch, status.execution_epoch);
-            let TelemetryEvent::History(record) = timeout(Duration::from_secs(2), events.recv())
-                .await
-                .unwrap()
-                .unwrap()
-            else {
-                panic!("missing turn history")
+            let record = loop {
+                match timeout(Duration::from_secs(2), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                {
+                    TelemetryEvent::History(record) => break record,
+                    TelemetryEvent::Action(_) => continue,
+                    _ => panic!("missing turn history"),
+                }
             };
             assert_eq!(record.state, idle);
             let [step] = record.steps.steps() else {
@@ -2554,12 +2562,16 @@ async fn telemetry_counts_only_acknowledged_skips_and_bypassed_risk_calls() {
             .unwrap();
     }
     brain.unbounded_send(BrainEvent::Finished).unwrap();
-    let TelemetryEvent::Usage(usage) = timeout(Duration::from_secs(2), records.recv())
-        .await
-        .unwrap()
-        .unwrap()
-    else {
-        panic!("missing usage")
+    let usage = loop {
+        match timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            TelemetryEvent::Usage(usage) => break usage,
+            TelemetryEvent::Action(_) => continue,
+            _ => panic!("missing usage"),
+        }
     };
     assert_eq!(usage.bytes_avoided, 64 * 48 * 4);
     assert_eq!(usage.decider_calls_saved, 1);

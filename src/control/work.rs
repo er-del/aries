@@ -68,6 +68,7 @@ pub(super) struct Work {
     pub policy: Arc<execution::Policy>,
     pub permission_mode: PermissionMode,
     pub action_source: ActionSource,
+    pub typed_input: Arc<std::sync::Mutex<permission::TypedInputGuard>>,
     pub telemetry_sink: Option<Arc<dyn crate::telemetry::TelemetrySink>>,
     pub session_id: String,
     pub pacing: ActionPacing,
@@ -501,6 +502,14 @@ impl Work {
             ) {
                 a.refuse(RefusalCode::PolicyDenied);
                 return Err(ControlError::InvalidRequest(reason.message().into()));
+            }
+            {
+                let mut guard = self.typed_input.lock().unwrap();
+                if let Some(reason) = guard.check(du) {
+                    a.refuse(RefusalCode::PolicyDenied);
+                    return Err(ControlError::InvalidRequest(reason.message().into()));
+                }
+                guard.record(du);
             }
         }
         let action = self.desktop.apply_paced(

@@ -106,15 +106,18 @@ impl SafetyAdmission {
                 ));
             }
         };
-        // Check Aries hard blocks unconditionally (both Ask and Full modes).
-        if let crate::control::GateDecision::HardBlock(reason) =
-            crate::control::permission::evaluate_permission_gate(
-                work.permission_mode,
-                update,
-                work.entry.as_ref(),
-                own_target,
-            )
-        {
+        // Check Aries hard blocks unconditionally (both Ask and Full modes),
+        // including rolling line detection across split typing/key/paste actions.
+        let hard_block = match crate::control::permission::evaluate_permission_gate(
+            work.permission_mode,
+            update,
+            work.entry.as_ref(),
+            own_target,
+        ) {
+            crate::control::GateDecision::HardBlock(reason) => Some(reason),
+            _ => work.typed_input.lock().unwrap().check(update),
+        };
+        if let Some(reason) = hard_block {
             if let Some(attempt) = &work.attempt {
                 attempt.refuse(super::RefusalCode::PolicyDenied);
             }
@@ -136,13 +139,25 @@ impl SafetyAdmission {
         let sensitive = matches!(work.entry, Some(TextEntryEvidence::Protected))
             || risk_cat == Some(crate::control::RiskCategory::Credentials);
         match &base {
-            AdmissionDecision::Allow => log_decision(
-                work,
-                risk_cat,
-                crate::telemetry::ActionOutcome::Allowed,
-                sensitive,
-                None,
-            ),
+            AdmissionDecision::Allow => {
+                // Record clipboard_paste payloads here because Work::apply sees the
+                // resolved Ctrl+V key chord rather than the pasted text.
+                if matches!(
+                    update,
+                    Update::SemanticAction { intent, .. }
+                        if intent.eq_ignore_ascii_case("clipboard_paste")
+                            || intent.eq_ignore_ascii_case("paste")
+                ) {
+                    work.typed_input.lock().unwrap().record(update);
+                }
+                log_decision(
+                    work,
+                    risk_cat,
+                    crate::telemetry::ActionOutcome::Allowed,
+                    sensitive,
+                    None,
+                )
+            }
             AdmissionDecision::Review { .. } => log_decision(
                 work,
                 risk_cat,

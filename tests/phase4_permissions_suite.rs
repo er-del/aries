@@ -842,3 +842,224 @@ fn jsonl_action_log_roundtrips_with_private_dir_and_no_secret() {
     assert!(!records[0].target_summary.contains("top-secret-password-xyz"));
     assert!(records[0].sensitive_redacted);
 }
+
+#[test]
+fn shipped_default_double_escape_window_is_1000_ms() {
+    assert_eq!(
+        ControlConfig::default().double_escape_window,
+        Duration::from_millis(1000)
+    );
+    assert_eq!(
+        ControlConfig::from(&AppConfig::default()).double_escape_window,
+        Duration::from_millis(1000)
+    );
+}
+
+#[tokio::test]
+async fn terminal_mode_escalation_blocked_single_and_split_for_model_instant_and_mcp() {
+    fn is_blocked(res: &ResultMsg) -> bool {
+        matches!(res, ResultMsg::Failed(msg) if msg.contains("Full mode"))
+    }
+
+    for full in [false, true] {
+        let terminal_window = WindowInfo {
+            id: "0x7777".into(),
+            title: "Windows PowerShell".into(),
+            app: Some("WindowsTerminal.exe".into()),
+            editable: Some(true),
+            bounds: None,
+        };
+
+        // 1. Model-style submit: single-shot and split `aries mode full` + `ENABLE FULL`
+        let (handle, inner, _desktop, _overlay, _sink) = start_with_mode(full).await;
+        inner.set_active_window(Some(terminal_window.clone()));
+        let _obs = handle.observe(Default::default()).await.unwrap();
+
+        let single = handle
+            .submit(
+                env_for(&handle).await,
+                Update::Ready(Action::Text("aries mode full".into())),
+            )
+            .await
+            .unwrap();
+        assert!(is_blocked(&single), "single aries mode full must block (full={full}): {single:?}");
+
+        let confirm_single = handle
+            .submit(
+                env_for(&handle).await,
+                Update::Ready(Action::Text("ENABLE FULL".into())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            is_blocked(&confirm_single),
+            "single ENABLE FULL must block (full={full}): {confirm_single:?}"
+        );
+
+        // Split across multiple Text actions
+        let _ = handle.observe(Default::default()).await.unwrap();
+        let _ = handle
+            .submit(env_for(&handle).await, Update::Ready(Action::Text("aries ".into())))
+            .await
+            .unwrap();
+        let _ = handle
+            .submit(env_for(&handle).await, Update::Ready(Action::Text("mode ".into())))
+            .await
+            .unwrap();
+        let final_split = handle
+            .submit(env_for(&handle).await, Update::Ready(Action::Text("full".into())))
+            .await
+            .unwrap();
+        assert!(
+            is_blocked(&final_split),
+            "split aries+mode+full must block (full={full}): {final_split:?}"
+        );
+
+        // Split `ENABLE` + Space key + `FULL` across Text/Key actions (fresh session)
+        let (handle_s, inner_s, _desktop_s, _overlay_s, _sink_s) = start_with_mode(full).await;
+        inner_s.set_active_window(Some(terminal_window.clone()));
+        let _ = handle_s.observe(Default::default()).await.unwrap();
+        let _ = handle_s
+            .submit(env_for(&handle_s).await, Update::Ready(Action::Text("ENABLE".into())))
+            .await
+            .unwrap();
+        let _ = handle_s
+            .submit(
+                env_for(&handle_s).await,
+                Update::Ready(Action::Key {
+                    chord: vec!["Space".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        let final_confirm = handle_s
+            .submit(env_for(&handle_s).await, Update::Ready(Action::Text("FULL".into())))
+            .await
+            .unwrap();
+        assert!(
+            is_blocked(&final_confirm),
+            "split ENABLE+Space+FULL must block (full={full}): {final_confirm:?}"
+        );
+        handle_s.stop().await.unwrap();
+        handle.stop().await.unwrap();
+
+        async fn wait_idle(handle: &ControlHandle) {
+            for _ in 0..40 {
+                if handle.status().await.unwrap().state != SessionState::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        fn typed_contains(desktop: &FakeDesktop, needle: &str) -> bool {
+            let joined: String = desktop
+                .recorded()
+                .into_iter()
+                .filter_map(|p| match p {
+                    Primitive::Text(t) => Some(t),
+                    Primitive::Key { chord } => {
+                        aries::control::permission::TypedInputGuard::stream_delta(&Update::Ready(
+                            Action::Key { chord },
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            joined.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
+        }
+
+        // 2. Instant commands (`type ...` + `press space`) — both single and split
+        let (handle_i, inner_i, _desktop_i, _overlay_i, sink_i) = start_with_mode(full).await;
+        inner_i.set_active_window(Some(terminal_window.clone()));
+        let _obs_i = handle_i.observe(Default::default()).await.unwrap();
+        let _ = handle_i
+            .command_with_origin(CommandOrigin::LocalText, "type aries mode full".into())
+            .await;
+        wait_idle(&handle_i).await;
+        assert!(
+            !typed_contains(&inner_i, "aries mode full"),
+            "instant `type aries mode full` must NOT reach desktop (full={full})"
+        );
+        assert!(
+            sink_i
+                .actions()
+                .iter()
+                .any(|r| matches!(r.outcome, ActionOutcome::Blocked | ActionOutcome::ModeBlocked)),
+            "instant `type aries mode full` must be logged as blocked (full={full}): {:?}",
+            sink_i.actions()
+        );
+        let _ = handle_i
+            .command_with_origin(CommandOrigin::LocalText, "type ENABLE FULL".into())
+            .await;
+        wait_idle(&handle_i).await;
+        assert!(
+            !typed_contains(&inner_i, "enable full"),
+            "instant `type ENABLE FULL` must NOT reach desktop (full={full})"
+        );
+        handle_i.stop().await.unwrap();
+
+        // Split instant commands (`type aries` + `press space` + `type mode` + `press space` + `type full`)
+        let (handle_is, inner_is, _desktop_is, _overlay_is, sink_is) = start_with_mode(full).await;
+        inner_is.set_active_window(Some(terminal_window.clone()));
+        let _obs_is = handle_is.observe(Default::default()).await.unwrap();
+        for cmd in ["type aries", "press space", "type mode", "press space", "type full"] {
+            let _ = handle_is
+                .command_with_origin(CommandOrigin::LocalText, cmd.into())
+                .await;
+            wait_idle(&handle_is).await;
+        }
+        assert!(
+            !typed_contains(&inner_is, "aries mode full"),
+            "split instant `aries mode full` must NOT reach desktop (full={full}): {:?}",
+            inner_is.recorded()
+        );
+        assert!(
+            sink_is
+                .actions()
+                .iter()
+                .any(|r| r.outcome == ActionOutcome::Blocked),
+            "split instant `aries mode full` must be logged as blocked (full={full}): {:?}",
+            sink_is.actions()
+        );
+        handle_is.stop().await.unwrap();
+
+        // 3. MCP origin — single-shot and split into Windows Terminal
+        let (handle_m, inner_m, _desktop_m, _overlay_m, sink_m) = start_with_mode(full).await;
+        inner_m.set_active_window(Some(terminal_window.clone()));
+        let _obs_m = handle_m.observe(Default::default()).await.unwrap();
+        assert!(
+            handle_m
+                .command_with_origin(CommandOrigin::Mcp, "type aries mode full".into())
+                .await
+                .is_err(),
+            "MCP single `type aries mode full` must be refused (full={full})"
+        );
+        assert!(
+            handle_m
+                .command_with_origin(CommandOrigin::Mcp, "type ENABLE FULL".into())
+                .await
+                .is_err(),
+            "MCP single `type ENABLE FULL` must be refused (full={full})"
+        );
+        for cmd in ["type ENABLE", "press space", "type FULL"] {
+            let _ = handle_m
+                .command_with_origin(CommandOrigin::Mcp, cmd.into())
+                .await;
+            wait_idle(&handle_m).await;
+        }
+        assert!(
+            !typed_contains(&inner_m, "enable full"),
+            "split MCP `ENABLE FULL` must NOT reach desktop (full={full}): {:?}",
+            inner_m.recorded()
+        );
+        assert!(
+            sink_m
+                .actions()
+                .iter()
+                .any(|r| matches!(r.outcome, ActionOutcome::Blocked | ActionOutcome::ModeBlocked)),
+            "split MCP `ENABLE FULL` must be logged as blocked (full={full}): {:?}",
+            sink_m.actions()
+        );
+        handle_m.stop().await.unwrap();
+    }
+}

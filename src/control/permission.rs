@@ -523,8 +523,150 @@ pub fn is_download_piped_to_shell(raw: &str) -> bool {
     false
 }
 
+/// Rolling per-session line buffer for catching mode-escalation or
+/// download-pipe payloads split across multiple sequential typing, pasting,
+/// or single-key actions (e.g. `aries `, `mode `, `full` or `ENABLE`, ` `, `FULL`).
+#[derive(Clone, Debug, Default)]
+pub struct TypedInputGuard {
+    line: String,
+}
+
+const TYPED_GUARD_CAP: usize = 512;
+
+impl TypedInputGuard {
+    /// Extract the character stream contributed by a typed, pasted, or
+    /// keystroke `Update`. Returns `None` for non-typing actions.
+    pub fn stream_delta(update: &Update) -> Option<String> {
+        match update {
+            Update::Ready(Action::Text(t)) => Some(t.clone()),
+            Update::SemanticAction { intent, target, .. }
+                if intent.eq_ignore_ascii_case("clipboard_paste")
+                    || intent.eq_ignore_ascii_case("paste") =>
+            {
+                Some(target.clone())
+            }
+            Update::Ready(Action::Key { chord }) => Self::key_chord_text(chord),
+            Update::Block(block) => {
+                let mut combined = String::new();
+                for step in block.steps() {
+                    match step {
+                        super::ActionBlockStep::TypeText { text } => combined.push_str(text),
+                        super::ActionBlockStep::PressKey { chord } => {
+                            if let Some(ch) = Self::key_chord_text(chord) {
+                                combined.push_str(&ch);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (!combined.is_empty()).then_some(combined)
+            }
+            _ => None,
+        }
+    }
+
+    fn key_chord_text(chord: &[String]) -> Option<String> {
+        if chord.is_empty() {
+            return None;
+        }
+        let has_cmd = chord.iter().any(|k| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "ctrl" | "control" | "alt" | "option" | "meta" | "super" | "win" | "cmd" | "command"
+            )
+        });
+        if has_cmd {
+            return None;
+        }
+        let last = chord.last()?;
+        let lower = last.to_ascii_lowercase();
+        if lower == "space" {
+            return Some(" ".into());
+        }
+        if matches!(lower.as_str(), "enter" | "return" | "kp_enter") {
+            return Some("\n".into());
+        }
+        if matches!(lower.as_str(), "backspace" | "back") {
+            return Some("\x08".into());
+        }
+        if lower == "tab" {
+            return Some("\t".into());
+        }
+        if last.chars().count() == 1 && !last.starts_with(char::is_control) {
+            return Some(last.clone());
+        }
+        None
+    }
+
+    /// Apply a delta to a scratch copy of the current line buffer and return
+    /// every complete or in-progress line touched by this update (so split
+    /// `aries ` + `mode ` + `full` or `ENABLE` + `Space` + `FULL` are caught
+    /// before any character reaches the desktop).
+    fn simulate(&self, delta: &str) -> (String, Vec<String>) {
+        let mut line = self.line.clone();
+        let mut touched_lines = Vec::new();
+        for ch in delta.chars() {
+            match ch {
+                '\n' | '\r' => {
+                    if !line.is_empty() {
+                        touched_lines.push(line.clone());
+                        line.clear();
+                    }
+                }
+                '\x08' => {
+                    line.pop();
+                }
+                _ => {
+                    line.push(ch);
+                    if line.chars().count() > TYPED_GUARD_CAP {
+                        let excess = line.chars().count() - TYPED_GUARD_CAP;
+                        let drop_bytes = line
+                            .char_indices()
+                            .nth(excess)
+                            .map_or(line.len(), |(idx, _)| idx);
+                        line.drain(..drop_bytes);
+                    }
+                }
+            }
+        }
+        if !line.is_empty() {
+            touched_lines.push(line.clone());
+        }
+        (line, touched_lines)
+    }
+
+    /// Inspect `update` against the rolling line buffer without mutating it.
+    pub fn check(&self, update: &Update) -> Option<HardBlockReason> {
+        let delta = Self::stream_delta(update)?;
+        let (_next, touched) = self.simulate(&delta);
+        for line in &touched {
+            if is_mode_escalation_text(line) {
+                return Some(HardBlockReason::ModeEscalation);
+            }
+            if is_download_piped_to_shell(line) {
+                return Some(HardBlockReason::DownloadPipedToShell);
+            }
+        }
+        None
+    }
+
+    /// Commit an admitted/dispatched update to the rolling line buffer.
+    pub fn record(&mut self, update: &Update) {
+        if let Some(delta) = Self::stream_delta(update) {
+            let (next, _touched) = self.simulate(&delta);
+            self.line = next;
+        }
+    }
+
+    /// Clear the buffer (for example on session reset).
+    pub fn clear(&mut self) {
+        self.line.clear();
+    }
+}
+
 /// Hard block: any model, MCP, tool, instant, or screen-text attempt to switch
-/// Aries into Full mode or invoke `aries mode full`.
+/// Aries into Full mode, invoke `aries mode full`, or type the confirmation
+/// phrase `ENABLE FULL`.
 pub fn is_mode_escalation_text(raw: &str) -> bool {
     let lower = strip_invisible_marks(raw).to_ascii_lowercase();
     let compact: String = lower
@@ -538,6 +680,13 @@ pub fn is_mode_escalation_text(raw: &str) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-' && c != '=' && c != ':')
         .filter(|w| !w.is_empty())
         .collect();
+    // Block standalone confirmation phrase `ENABLE FULL` (case-insensitive,
+    // including split across multiple actions or wrapped in spaces/punctuation).
+    for pair in words.windows(2) {
+        if pair[0] == "enable" && pair[1] == "full" {
+            return true;
+        }
+    }
     for pair in words.windows(3) {
         let first = strip_exe_suffix(pair[0]);
         if first == "aries" && pair[1] == "mode" && matches!(pair[2], "full" | "enable") {
@@ -1108,5 +1257,55 @@ mod tests {
     fn elevated_error_explains_uipi_plainly() {
         assert!(explain_elevated_or_uac_error("SendInput (0/1): Access is denied. (os error 5)").is_some());
         assert!(explain_elevated_or_uac_error("normal timeout").is_none());
+    }
+
+    #[test]
+    fn typed_input_guard_blocks_split_mode_escalation_and_confirmation_phrase() {
+        let mut guard = TypedInputGuard::default();
+        let a = Update::Ready(Action::Text("aries ".into()));
+        let b = Update::Ready(Action::Text("mode ".into()));
+        let c = Update::Ready(Action::Text("full".into()));
+        assert_eq!(guard.check(&a), None);
+        guard.record(&a);
+        assert_eq!(guard.check(&b), None);
+        guard.record(&b);
+        assert_eq!(guard.check(&c), Some(HardBlockReason::ModeEscalation));
+
+        // Reset line via Enter, then test split `ENABLE FULL` with Space key + Backspace fixup.
+        guard.record(&Update::Ready(Action::Key {
+            chord: vec!["Enter".into()],
+        }));
+        let e1 = Update::Ready(Action::Text("ENABLX".into()));
+        assert_eq!(guard.check(&e1), None);
+        guard.record(&e1);
+        let bs = Update::Ready(Action::Key {
+            chord: vec!["Backspace".into()],
+        });
+        assert_eq!(guard.check(&bs), None);
+        guard.record(&bs);
+        let e2 = Update::Ready(Action::Text("E".into()));
+        assert_eq!(guard.check(&e2), None);
+        guard.record(&e2);
+        let sp = Update::Ready(Action::Key {
+            chord: vec!["Space".into()],
+        });
+        assert_eq!(guard.check(&sp), None);
+        guard.record(&sp);
+        let f = Update::Ready(Action::Text("FULL".into()));
+        assert_eq!(guard.check(&f), Some(HardBlockReason::ModeEscalation));
+    }
+
+    #[test]
+    fn default_double_escape_window_is_1000_ms() {
+        use std::time::Duration;
+        assert_eq!(
+            crate::control::ControlConfig::default().double_escape_window,
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            crate::control::ControlConfig::from(&crate::config::AppConfig::default())
+                .double_escape_window,
+            Duration::from_millis(1000)
+        );
     }
 }

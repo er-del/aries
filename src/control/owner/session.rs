@@ -153,6 +153,7 @@ impl Owner {
         self.revoke_connections(false);
         self.status.session_id = Uuid::new_v4().to_string();
         self.session_tag = crate::logging::session_tag();
+        self.typed_input.lock().unwrap().clear();
         self.protected_input = false;
         self.context.reset();
         self.replacement_summary = None;
