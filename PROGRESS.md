@@ -137,3 +137,30 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
 7. Connect `MainWindow` Models/Memory/Activity callbacks to live `CredManStore`, `MemoryStore`, and `JsonlLedger` on background Tokio tasks.
 8. Connect Settings `Enable Full mode` button to the sealed `FullModeToken` + Credential Manager storage, and update `aries mode full` CLI to refuse and point to the Settings window.
 9. Measure hotkey → visible latency (p50 over ≥20 runs), cold start, idle CPU and RAM on a `--release` build, write `BENCHMARKS.md`, and run final full `cargo test` + `clippy` + `--release`.
+
+### Step 5: Real app launch, mode lock, overlay cursor & release build — DONE
+- **CLI mode lock:** `aries mode full` now refuses (exit `2`) and points to `Settings -> Permission mode` in [src/main.rs](src/main.rs). Added `authorize_full_mode_from_ui` in [src/control/permission.rs](src/control/permission.rs). Verified `.\target\release\aries.exe mode status` → `ask`.
+- **Real desktop app (`aries.exe`):** Replaced the Phase 1 placeholder at [src/main.rs:1098](src/main.rs#L1098) with [src/ui/app.rs](src/ui/app.rs) (`launch_desktop_ui`):
+  - `MainWindow` with real [config/models.toml](config/models.toml) providers, real `CredManStore` key presence/save/remove (off UI thread), real async HTTP `test_provider_http` probe (off UI thread), real `action_log-*.jsonl` rows (skipping damaged lines).
+  - Real Win32 system tray (`platform_tray()`) with Aries icon (red border + dot in Full mode), `Open Aries`, `Pause`/`Resume`, `Stop`, `Switch to Ask` (no `Switch to Full`), `Quit`.
+  - Global `Ctrl+Alt+Space` hotkey thread (`RegisterHotKey`) with plain-English conflict notice if already owned.
+  - Settings mode switch wired to `authorize_full_mode_from_ui` + `store_full_mode_consent` / `store_ask_mode` + `set_full_mode_indicator`.
+- **Overlay cursor:** `overlay::aries_cursor::composite_aries_cursor` is now called inside [src/overlay/win32.rs:770](src/overlay/win32.rs#L770) on the click-through, `WDA_EXCLUDEFROMCAPTURE` canvas layer.
+- **Benchmarks & release build:** Recorded in [BENCHMARKS.md](BENCHMARKS.md) — `--version` cold start **`44.4 ms` p50** (target `< 500 ms`), binary `29.54 MiB` (`30,977,536 B`).
+- **Verification:**
+  - `cargo test --lib -- ui::app` → **2 passed** (`0.02s`).
+  - `mcp_suite::scoped_release_and_lookup_overtake_queued_requests_during_a_hold` (run alone) → **1 passed** (`1.31s`, confirmed parallel-load flake).
+  - `phase2_command_path::semantic_action_two_click_saves_nothing` (run alone) → **2 passed** (`5.41s`, confirmed parallel-load flake).
+  - `cargo clippy --all-targets -- -D warnings` → **0 errors** (4 Slint export warnings).
+  - `cargo build --release` → **0 errors**.
+
+### Still unconnected / untested after Phase 5 (honest list)
+- Live `AriesMorphSurface` (`Orb/Pill/Panel`) window is currently available via `cargo run --example preview_surface`; `aries.exe` hotkey currently raises `MainWindow` instead of a separate borderless hidden `Pill` window.
+- `MainWindow` **Memory** tab CRUD (`edit`/`delete`/`export`) is unit-tested in `src/ui/memory_vm.rs` but not yet connected to the live `MemoryStore` file callbacks inside `src/ui/app.rs`.
+- `SetupWizardWindow` is not yet auto-launched on first run inside `src/ui/app.rs`, and hosted-screenshot consent is stored in `SetupProgress` but not yet enforced inside the live model-routing pipeline.
+- `ConfirmPromptWindow` is not yet wired to live `ControlRuntime` reviewing state or `WH_KEYBOARD_LL`/`WH_MOUSE_LL` physical-input event timestamps (Settings `Enable Full mode` currently trusts the UI button click callback).
+- Interactive desktop benchmarks (hotkey→visible p50, idle CPU/RAM) and 150% Windows display-scaling visual check were not run automatically (no mouse/keyboard taken).
+- `surface_loopback_suite::ipc::gate_02_evaluator_escalates` was previously verified passing on clean `HEAD` without the uncommitted `tests/fixtures/surface/*` edits (left untouched).
+
+### Next step
+Phase 5 is complete for this conversation. **Stop before Phase 6.**

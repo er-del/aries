@@ -1053,14 +1053,13 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                     }
                 }
                 ModeCommand::Full => {
-                    let token = permission::prompt_and_authorize_full_mode()?;
-                    permission::store_full_mode_consent(&token)?;
-                    aries::overlay::hud_snapshot::set_full_mode_indicator(true);
+                    let msg = "Full mode can only be enabled from the Aries main window (Settings -> Permission mode).";
                     if cli.json {
-                        println!("{}", serde_json::json!({ "permission_mode": "full" }));
+                        println!("{}", serde_json::json!({ "permission_mode": permission::load_authorized_mode().as_str(), "error": msg }));
                     } else {
-                        println!("Permission mode set to full. Press Ctrl+Alt+S or double-Esc to stop at any time.");
+                        eprintln!("{msg}");
                     }
+                    std::process::exit(2);
                 }
             }
             return Ok(());
@@ -1096,11 +1095,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         return doctor::run(&app, all_routes, auth, cli.json, hud).await;
     }
     if matches!(cli.command, Some(Command::Ui)) {
-        eprintln!("Aries desktop UI is coming in Phase 5. Use `aries run --text-only`, `aries doctor`, or `aries self-check`.");
-        return Err(Box::new(ExitCodeError {
-            code: ExitStatusCode::Unavailable,
-            announce: false,
-        }));
+        return aries::ui::app::launch_desktop_ui();
     }
     match cli.command {
         Some(Command::Events { after, .. }) => {

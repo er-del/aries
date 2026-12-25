@@ -767,7 +767,13 @@ impl Surfaces for Windows {
             self.panel.passthrough(true)?;
         }
         if let Some(image) = u.canvas {
-            self.canvas.draw(image, u.workspace, u.damage)?;
+            if let Some(cursor) = super::hud_snapshot::aries_cursor() {
+                let mut frame = image.clone();
+                super::aries_cursor::composite_aries_cursor(&mut frame, u.workspace, cursor);
+                self.canvas.draw(&frame, u.workspace, None)?;
+            } else {
+                self.canvas.draw(image, u.workspace, u.damage)?;
+            }
         }
         if u.pill_dirty || pill_changed {
             self.pill

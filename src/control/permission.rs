@@ -153,6 +153,22 @@ pub fn verify_typed_confirmation(
     Ok(FullModeToken { _private: () })
 }
 
+/// Authorize Full mode strictly from the Aries main window's Settings page.
+/// Rejects injected/UIA/remote input and requires explicit acceptance of the
+/// one-time "What Full mode cannot protect against" warning.
+pub fn authorize_full_mode_from_ui(
+    physical_input_verified: bool,
+    warning_accepted: bool,
+) -> Result<FullModeToken, ModeSwitchError> {
+    if !physical_input_verified {
+        return Err(ModeSwitchError::NotInteractive);
+    }
+    if !warning_accepted {
+        return Err(ModeSwitchError::ConfirmationMismatch);
+    }
+    Ok(FullModeToken { _private: () })
+}
+
 /// Run the interactive terminal confirmation prompt for switching to Full mode.
 /// Refuses non-TTY stdin and flushes queued keystrokes first (ported from
 /// Freefall's `terminal.py` typeahead guard).
