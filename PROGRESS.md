@@ -5,37 +5,41 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 ## Phase 1–2 — DONE (`363b307`, `617697b`, `2f45720`)
 - Windows-only Rust crate ported from DeskDive; `src/instant/`, `src/grammar/`, warm `--aries-uia-worker`, `src/memory/` 4-tier store/resolver.
 
-## Phase 3: Providers & pre-Phase-4 fixes — DONE (`03055a9` → `a8d89c2`, `4027ad4`, `031bc4c`, `eeff297`)
+## Phase 3: Providers & pre-Phase-4 fixes — DONE (`03055a9` → `811d531`)
+- [config/models.toml](config/models.toml), Windows Credential Manager ([credman.rs](src/config/credman.rs)), resilience/failover, norm1000→`[0,1]`, UI memory live write-back with bounded cancellation/deadline-aware `settle_repaint`.
+
+## Phase 4: Permission modes, stop and takeover — DONE
 
 ### Done
-- [config/models.toml](config/models.toml) + [src/models/registry.rs](src/models/registry.rs): docs-verified registry with `fallback_models`; benchmarked defaults:
-  - Gemini: `gemini-3.5-flash-lite` (**3/3 ok, 3/3 hit, 3,486 ms avg**), fallbacks `gemini-3.5-flash` (0/3 parseable, 16,881 ms), `gemini-3.8-flash` (0/2, 503).
-  - OpenRouter `:free`: `openrouter/free`, fallbacks `particle-ai/particle-1:free` (1/3 ok, 1,119 ms, 429×2), `google/gemma-4-26b-a4b-it:free` (429×3), `nvidia/nemotron-3.5-super-vl:free` (503×3).
-  - NVIDIA NIM: `nvidia/nemotron-3.5-super-vl-120b-a12b` (text `975 ms`, vision 503×3), fallback `qwen/qwen4-35b-a3b` (vision 503×3).
-- [src/config/credman.rs](src/config/credman.rs): Windows Credential Manager + `aries keys import <path>` (never opened `.env`).
-- [src/models/resilience.rs](src/models/resilience.rs) & [src/models/stream_exec.rs](src/models/stream_exec.rs): `BackoffPolicy`, HTTP `503`/timeout retry & failover, `FailoverPolicy`, `ScreenshotConsent`, immediate line emit.
-- UI memory write-back ([work.rs](src/control/work.rs), [owner.rs](src/control/owner.rs), [turn.rs](src/control/owner/dialogue/turn.rs)):
-  - Pre-click frame patch + exact point capture for `Target::Point`, `Target::Query`, and `semantic_action` clicks.
-  - **Root cause of live `Uncertain` verdict:** `verify_capture_diag` showed `dispatch_to_after_ms=24.33 ms`, `roi_cmp=Unchanged`, `verdict_detail=Uncertain { reason: "Screen changed outside the target region" }` (all save prerequisites `true`). Fixed with a minimal bounded repaint-settle retry in `work.rs` (non-`Fake` desktop only, up to `2 × 150 ms` when `roi_cmp == Unchanged`), extracted to cancellation/deadline-aware `settle_repaint` with unit + integration tests.
-  - Temporary debug logging removed from `work.rs`, `turn.rs`, and `tools.rs`.
-- Test isolation: `ControlConfig` defaults `ui_memory_enabled: false`; `cfg!(test)` guards unit tests; spawned `aries.exe` tests share [tests/aries_test_bin.rs](tests/aries_test_bin.rs) (`ARIES_DISABLE_CREDMAN=1` + temp `ARIES_UI_MEMORY_DIR`).
+- [src/control/permission.rs](src/control/permission.rs): Single Aries permission gate (`evaluate_permission_gate`) with zero new dependencies (linear-time pure-Rust scanners, invisible-mark stripping ported from Freefall's `gate.py`):
+  - **Ask mode (default)**: confirms all 7 risky categories (`Sending`, `Deleting`, `Paying`, `Credentials`, `Installing`, `ShellCommand`, `SystemSettings`); password-field typing (`TextEntryEvidence::Protected`) stays strictly refused in Ask mode.
+  - **Full mode**: runs all risky categories unprompted (no confirmation prompts, no legacy `ProtectedEntry` block under `ExecutionMode::Standard`).
+  - **Hard blocks in both modes**: download-piped-into-shell (`curl`/`wget`/`iwr`/`irm` piped or substituted into shell/`iex`/stdin interpreter — plain PowerShell is **not** hard-blocked), own-window actions, and mode-escalation attempts.
+  - **Sealed mode switching**: unforgeable `FullModeToken` constructed only after interactive TTY confirmation (`ENABLE FULL` after Win32 `FlushConsoleInputBuffer`), persisted only in Windows Credential Manager (`aries/permission_mode`). Never read from `config.toml`, env vars, IPC, MCP, model output, or screen text.
+  - **Plain-English UIPI/UAC reporting**: `explain_elevated_or_uac_error` translates access-denied/UIPI/UAC errors without retrying.
+- Unified gate wiring: `SafetyAdmission::decide` ([admission.rs](src/control/owner/admission.rs)) covers model, UI memory, instant commands, and MCP; defense-in-depth hard-block + own-window checks also run in `Work::apply` ([work.rs](src/control/work.rs)), `native::dispatch` ([native.rs](src/control/native.rs)), `Work::evaluate` / `Work::preflight` ([execution.rs](src/control/execution.rs)), and `Win32Desktop` ([focus.rs](src/desktop/win32/focus.rs), [win32.rs](src/desktop/win32.rs)).
+- CLI mode command ([cli/mod.rs](src/cli/mod.rs), [main.rs](src/main.rs)): `aries mode [status|ask|full]` (no `--yes`/`--force`/env bypass).
+- Stop & takeover ([control/mod.rs](src/control/mod.rs), [input.rs](src/desktop/win32/input.rs), [intervention.rs](src/control/owner/intervention.rs)): `Ctrl+Alt+S` global stop hotkey (tracked in `KeyEdges`), `DOUBLE_ESCAPE_WINDOW` raised to `1000 ms` (using `config.double_escape_window`), physical mouse/key takeover pauses immediately and releases held inputs via `release_all_inputs()` in both modes.
+- Full-mode indicator: `ControlStatus.permission_mode` + `overlay::hud_snapshot::{set_full_mode_indicator, full_mode_active}`.
+- Local action log ([src/telemetry/action_log.rs](src/telemetry/action_log.rs), [ledger.rs](src/telemetry/ledger.rs)): private-ACL `action_log-YYYY-MM-DD.jsonl` recording decisions, outcomes, mode changes, stops, and takeovers, with automatic credential/token redaction (`sensitive_redacted: true`, never stores password/sensitive text).
+- Updated [tests/safety_v04_suite.rs](tests/safety_v04_suite.rs) double-Esc boundary tests to match `control_support.rs`'s `400 ms` configured window now that `intervention.rs` honors `config.double_escape_window`.
+
+### Not done
+- Visual Aries window & Full-mode badge UI (Phase 5 Slint interface will wire into `set_full_mode_indicator` / `FullModeToken`).
+- Real desktop live `SendInput` test for `Ctrl+Alt+S` (unit-tested in `KeyEdges`, integration-tested via `FakeDesktop`).
 
 ### How each item was verified
+- `cargo test --test phase4_permissions_suite` → **9/9 passed** (all 7 risky categories in Ask & Full, download-pipe hard block vs plain PowerShell, non-TTY `aries.exe mode full` refusal, config/model/MCP escalation blocks, own-window block, `Ctrl+Alt+S` + 650 ms double-Esc + mouse/key takeover releasing inputs, source-level input-layer invariant scan, JSONL action log redaction).
+- `cargo test --lib -- control::permission telemetry::action_log desktop::win32::focus desktop::win32::input control::policy` → **35 passed, 1 ignored** (including real Win32 own-window refusal and `KeyEdges` `Ctrl+Alt+S`).
+- `cargo test --lib` → **573 passed, 0 failed, 5 ignored**.
+- `safety_v04_suite` → **32/32 passed**; `control_suite` → **203/203 passed**; `mcp_suite` → **46/46 passed**; `phase2_command_path` → **13/13 passed**; `phase3_providers_suite` → **8/8 passed**.
 - `cargo clippy --all-targets -- -D warnings` → **0 issues**.
-- `phase2_command_path` → **13/13 passed**; `verify_suite` → **25/25 passed**; `logging_suite` → **25/25 passed**; `phase3_providers_suite` → **8/8 passed**.
-- `cargo test --lib` → **565 passed, 0 failed, 5 ignored**.
-- `cargo test --lib -- models::brain::tools` → **9/9 passed** (norm1000→`[0,1]` normalization + mixed/out-of-range rejection in [tools.rs](src/models/brain/tools.rs)).
-- `cargo test --lib -- control::work` → **7/7 passed** (repaint-settle retry bound, cancellation, deadline, recapture failure).
-- `cargo build --release` → exit `0` (`5m 13s`).
-- Live test window (`task-854`, `target\release\aries.exe`, empty temp memory, `gemini-3.5-flash-lite`):
-  - **Step 1:** Clicked `"Target Button"` (`BUTTON_TEXT='Clicked: 1'`), repaint-settle verified `Confirmed`, **wrote `ui_memory.json`** (`format_version: 1`, `bottom_left`, `dx=204, dy=-119`, 32×32 patch, `verified: true`).
-  - **Step 2:** Button had turned blue→green (`"Target Button"` → `"Clicked: 1"`), so the 32×32 patch guard intentionally rejected the stale blue patch and re-resolved via the model (`BUTTON_TEXT='Clicked: 2'`, wrote updated `resolution_log.jsonl`).
-  - Note: repeat hits with **0 model calls** are already verified end-to-end in `phase2_command_path` (when button pixels match) and `ui_memory.json` live write-back is now confirmed.
+- `cargo build --release` → exit `0` (`4m 23s`).
 
-### Open items (for user review)
-- To see **0 model calls** on the live `aries.exe` repeat itself, test against a button whose **own** pixels stay identical on click (e.g. an external status label updates to `"Clicked: N"` instead of recoloring/relabeling the button).
-- `surface_loopback_suite` parallel default: 2 `gate_02` cold-start timeouts (`policy_unavailable`, passes 103/103 with `--test-threads=1`). Production timeout untouched.
-- Untested providers (no keys): Groq, Cloudflare, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek.
+### What Full mode cannot protect against
+- Prompt injection from web pages/docs/screen text that causes risky actions within allowed categories (since Full skips all confirmation prompts).
+- Accidental destructive commands or credentials entered into wrong/phishing windows.
+- Malware or same-user processes directly modifying Windows Credential Manager, calling Win32 APIs, or tampering with binaries/memory outside Aries.
 
 ### Next step
-Start a new conversation with `Do prompts/phase-4.md` (Ask/Full permission modes, `Ctrl+Alt+S` stop hotkey, takeover).
+Start a new conversation with `Do prompts/phase-5.md` (Slint command bar, main window, onboarding, SVG icon, Full-mode indicator).

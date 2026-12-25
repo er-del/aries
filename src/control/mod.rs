@@ -20,6 +20,7 @@ mod lineage;
 mod motion;
 mod native;
 mod owner;
+pub mod permission;
 pub mod policy;
 pub mod validation;
 mod work;
@@ -44,6 +45,10 @@ pub use owner::{
     session::ProvisionalOrigin,
 };
 pub use policy::{PolicyDecision, PolicyReason};
+pub use permission::{
+    ActionSource, FULL_MODE_CONFIRM_PHRASE, FullModeToken, GateDecision, HardBlockReason,
+    PermissionMode, RiskCategory,
+};
 pub use validation::ControlValidation;
 
 use crate::audio::{AudioBackend, AudioError};
@@ -781,6 +786,9 @@ pub struct ControlStatus {
     pub pause_cause: Option<PauseCause>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub error_pause: bool,
+    /// Active Aries permission mode (`ask` by default; `full` only via local user consent).
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
 }
 
 pub(crate) fn is_false(value: &bool) -> bool {
@@ -802,6 +810,9 @@ pub struct ControlConfig {
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
     pub execution_mode: ExecutionMode,
+    /// Active Aries permission mode. Always initialized to `Ask` unless loaded
+    /// from sealed local user consent (never from `config.toml` or IPC/MCP).
+    pub permission_mode: PermissionMode,
     pub pacing: ActionPacing,
     pub action_block_enabled: bool,
     pub motion_trail: bool,
@@ -812,7 +823,7 @@ pub struct ControlConfig {
     pub min_speech_ms: u64,
     pub max_session_micro_usd: Option<u64>,
     pub deadband_px: f64,
-    /// Retained for source compatibility. Physical stop always uses 350 ms.
+    /// Double-Esc stop window (1.0 s by default, configurable).
     pub double_escape_window: Duration,
     pub review_timeout: Duration,
     pub model_timeout: Duration,
@@ -820,7 +831,7 @@ pub struct ControlConfig {
     pub ui_memory_enabled: bool,
 }
 
-const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
+const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(1000);
 
 impl Default for ControlConfig {
     fn default() -> Self {
@@ -861,6 +872,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,
+            permission_mode: PermissionMode::Ask,
             pacing: settings.pacing,
             action_block_enabled: settings.action_block_enabled,
             motion_trail: false,
@@ -978,6 +990,8 @@ enum Control {
     ResetSession(SessionResetReason, Reply<SessionResetOutcome>),
     Pause(PauseCause, Reply<()>),
     SetExecutionMode(ExecutionMode, Reply<()>),
+    SetPermissionModeAsk(Reply<()>),
+    SetPermissionModeFull(FullModeToken, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
     SetMuted(bool, Reply<()>),
@@ -1330,6 +1344,20 @@ impl ControlHandle {
 
     pub async fn set_execution_mode(&self, mode: ExecutionMode) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::SetExecutionMode(mode, tx)).await
+    }
+
+    pub async fn set_permission_mode_ask(&self) -> Result<(), ControlError> {
+        ask(&self.controls, Control::SetPermissionModeAsk).await
+    }
+
+    /// Requires an unforgeable [`FullModeToken`] created only by local interactive
+    /// confirmation. Model outputs, MCP clients, IPC payloads, and config edits
+    /// cannot construct this token.
+    pub async fn set_permission_mode_full(
+        &self,
+        token: FullModeToken,
+    ) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| Control::SetPermissionModeFull(token, tx)).await
     }
 
     pub async fn set_pacing(&self, pacing: ActionPacing) -> Result<(), ControlError> {

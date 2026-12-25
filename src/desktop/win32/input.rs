@@ -6,7 +6,9 @@ use std::{
 };
 use tokio::time::Instant;
 #[cfg(windows)]
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F8};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_ESCAPE, VK_F8, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU, VK_S,
+};
 
 #[cfg(windows)]
 use super::*;
@@ -47,22 +49,53 @@ struct KeyEdges {
     escape: [Cell<bool>; 3],
     physical_f8: RefCell<PhysicalF8>,
     injected_f8: [Cell<bool>; 2],
+    ctrl_down: [Cell<bool>; 3],
+    alt_down: [Cell<bool>; 3],
+    stop_hotkey_down: [Cell<bool>; 3],
 }
 
 impl KeyEdges {
     fn decode(&self, vk: u32, flags: u32, marker: usize, at: Instant) -> Option<InputEvent> {
         let source = source(flags, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED, marker);
         let pressed = flags & LLKHF_UP == 0;
+        let index = match source {
+            InputSource::Synthetic => 0,
+            InputSource::ExternalInjected => 1,
+            InputSource::Physical => 2,
+        };
+        if vk == u32::from(VK_CONTROL)
+            || vk == u32::from(VK_LCONTROL)
+            || vk == u32::from(VK_RCONTROL)
+        {
+            self.ctrl_down[index].set(pressed);
+        } else if vk == u32::from(VK_MENU)
+            || vk == u32::from(VK_LMENU)
+            || vk == u32::from(VK_RMENU)
+        {
+            self.alt_down[index].set(pressed);
+        }
         // WH_KEYBOARD_LL has no repeat bit. The physical latch rejects
         // duplicate downs, independently of injected releases.
         let kind = if vk == u32::from(VK_F8) && source == InputSource::Physical {
             self.physical_f8.borrow_mut().edge(source, pressed, false)?
+        } else if vk == u32::from(VK_S)
+            && pressed
+            && self.ctrl_down[index].get()
+            && self.alt_down[index].get()
+        {
+            if self.stop_hotkey_down[index].replace(true) {
+                return None;
+            }
+            InputKind::Key {
+                key: "Ctrl+Alt+S".into(),
+                pressed: true,
+            }
+        } else if vk == u32::from(VK_S) && !pressed && self.stop_hotkey_down[index].replace(false) {
+            InputKind::Key {
+                key: "Ctrl+Alt+S".into(),
+                pressed: false,
+            }
         } else {
-            let index = match source {
-                InputSource::Synthetic => 0,
-                InputSource::ExternalInjected => 1,
-                InputSource::Physical => 2,
-            };
             let (key, held) = if vk == u32::from(VK_ESCAPE) {
                 ("Escape", Some(&self.escape[index]))
             } else if vk == u32::from(VK_F8) {
@@ -277,11 +310,15 @@ mod native {
                 unsafe { SendInput(1, &inputs[sent], size_of::<INPUT>() as i32) };
             }
             let operation = format!("SendInput ({sent}/{})", inputs.len());
-            return Err(DesktopError::Backend(if error.raw_os_error() == Some(0) {
+            let raw = if error.raw_os_error() == Some(0) {
                 operation
             } else {
                 format!("{operation}: {error}")
-            }));
+            };
+            if let Some(uipi_msg) = crate::control::permission::explain_elevated_or_uac_error(&raw) {
+                return Err(DesktopError::Unavailable(uipi_msg.into()));
+            }
+            return Err(DesktopError::Backend(raw));
         }
         Ok(())
     }
@@ -1109,5 +1146,31 @@ mod tests {
             owners.record(&sample, card, window, point);
             assert_eq!(owners.take(&sample, Some(card)), None);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn physical_ctrl_alt_s_emits_global_stop_hotkey_and_ignores_repeats() {
+        let edges = KeyEdges::default();
+        let now = Instant::now();
+        // Plain S without Ctrl+Alt emits ordinary "Key".
+        let plain = edges.decode(u32::from(VK_S), 0, 0, now).unwrap();
+        assert!(matches!(plain.kind, InputKind::Key { ref key, pressed: true } if key == "Key"));
+        let _ = edges.decode(u32::from(VK_S), LLKHF_UP, 0, now);
+
+        // Hold Ctrl + Alt, then press S -> emits "Ctrl+Alt+S" pressed.
+        let _ = edges.decode(u32::from(VK_LCONTROL), 0, 0, now);
+        let _ = edges.decode(u32::from(VK_LMENU), 0, 0, now);
+        let stop = edges.decode(u32::from(VK_S), 0, 0, now).unwrap();
+        assert!(stop.is_global_stop_hotkey());
+        assert!(matches!(stop.kind, InputKind::Key { ref key, pressed: true } if key == "Ctrl+Alt+S"));
+
+        // Repeat down while held is suppressed.
+        assert!(edges.decode(u32::from(VK_S), 0, 0, now).is_none());
+
+        // Release Ctrl before S -> releasing S still emits Ctrl+Alt+S up cleanly.
+        let _ = edges.decode(u32::from(VK_LCONTROL), LLKHF_UP, 0, now);
+        let up = edges.decode(u32::from(VK_S), LLKHF_UP, 0, now).unwrap();
+        assert!(matches!(up.kind, InputKind::Key { ref key, pressed: false } if key == "Ctrl+Alt+S"));
     }
 }

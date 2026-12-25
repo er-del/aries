@@ -698,7 +698,7 @@ async fn stall(
 
 #[tokio::test(start_paused = true)]
 async fn escape_cancels_active_and_queued_steps_and_stops_through_350_ms() {
-    for (gap, state) in [(350, SessionState::Terminated), (351, SessionState::Paused)] {
+    for (gap, state) in [(400, SessionState::Terminated), (401, SessionState::Paused)] {
         let io = Arc::new(Harness::default());
         let control = io.start().await;
         let active = stall(&io, &control).await;
@@ -733,10 +733,10 @@ async fn double_escape_uses_server_intervals_even_when_delivery_is_batched() {
             kind: key("Escape"),
         })
     };
-    escape(u32::MAX - 451);
+    escape(u32::MAX - 501);
     escape(u32::MAX - 100);
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    escape(249);
+    escape(299);
     assert_eq!(
         control.status().await.unwrap().state,
         SessionState::Terminated

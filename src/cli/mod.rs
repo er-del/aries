@@ -104,6 +104,11 @@ pub enum Command {
     /// Import provider API keys into Windows Credential Manager.
     #[command(subcommand)]
     Keys(KeysCommand),
+    /// Show or switch permission mode (Ask or Full).
+    Mode {
+        #[command(subcommand)]
+        action: Option<ModeCommand>,
+    },
     /// Open the terminal console.
     Ui,
     #[command(subcommand)]
@@ -293,6 +298,16 @@ pub enum KeysCommand {
         /// Path to the .env file to import.
         path: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+pub enum ModeCommand {
+    /// Print the active permission mode.
+    Status,
+    /// Switch to Ask mode (default; confirms every risky action).
+    Ask,
+    /// Switch to Full mode (requires interactive typed confirmation).
+    Full,
 }
 
 #[derive(Subcommand)]

@@ -342,11 +342,25 @@ impl Work {
         let bound = decision.await;
         let decision = bound.decision();
         let _ = a.bound.set(bound);
-        a.progress.lock().unwrap().decision = Some(decision);
-        if let PolicyDecision::Deny(reason) = decision {
+        let full_override = self.permission_mode.is_full()
+            && self.ctx.execution_mode == ExecutionMode::Standard
+            && matches!(
+                decision,
+                PolicyDecision::RequireReview { .. }
+                    | PolicyDecision::Deny(
+                        PolicyReason::ProtectedEntry | PolicyReason::EntryEvidenceRequired
+                    )
+            );
+        let effective = if full_override {
+            PolicyDecision::Pass
+        } else {
+            decision
+        };
+        a.progress.lock().unwrap().decision = Some(effective);
+        if let PolicyDecision::Deny(reason) = effective {
             return Err(a.refuse(reason.refusal_code()));
         }
-        Ok(decision)
+        Ok(effective)
     }
 
     pub async fn recheck_policy_target(&self, frame: &Observation) -> Result<(), ControlError> {
@@ -421,11 +435,20 @@ impl Work {
         if anchor != live.target.anchor && !self.continuous {
             return Err(a.refuse(RefusalCode::StaleTarget));
         }
-        self.policy
+        let rechecked = self
+            .policy
             .gate
-            .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
-            .map_err(|code| a.refuse(code))?;
-        Ok(target)
+            .recheck(&mut self.policy.state.lock().unwrap(), bound, &live);
+        match rechecked {
+            Ok(_) => Ok(target),
+            Err(RefusalCode::ProtectedEntry | RefusalCode::EntryEvidenceRequired)
+                if self.permission_mode.is_full()
+                    && self.ctx.execution_mode == ExecutionMode::Standard =>
+            {
+                Ok(target)
+            }
+            Err(code) => Err(a.refuse(code)),
+        }
     }
 }
 

@@ -370,6 +370,7 @@ impl Owner {
         self.status.supervision = Some(self.supervision());
         self.status.execution_epoch = self.authority.epoch();
         self.status.grant_owner = self.authority.owner(Instant::now().into());
+        self.status.permission_mode = self.config.permission_mode;
         let mut status = self.status.clone();
         status.state = self.presented_state();
         if status.state != Reviewing {

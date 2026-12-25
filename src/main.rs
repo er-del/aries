@@ -370,6 +370,9 @@ async fn launch(
         )
     });
     let mut control_config = control::ControlConfig::from(&app);
+    // Load permission mode ONLY from sealed local Credential Manager consent, never from config.toml.
+    control_config.permission_mode = aries::control::permission::load_authorized_mode();
+    aries::overlay::hud_snapshot::set_full_mode_indicator(control_config.permission_mode.is_full());
     control_config.ui_memory_enabled = true;
     let control = ControlHandle::start_with_runtime(
         control_config,
@@ -1015,6 +1018,40 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                     println!("All keys verified. Deleted {}", path.display());
                 } else {
                     println!("Not all keys verified. Kept {}", path.display());
+                }
+            }
+            return Ok(());
+        }
+        Some(Command::Mode { action }) => {
+            use aries::cli::ModeCommand;
+            use aries::control::permission;
+            match action.unwrap_or(ModeCommand::Status) {
+                ModeCommand::Status => {
+                    let mode = permission::load_authorized_mode();
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "permission_mode": mode.as_str() }));
+                    } else {
+                        println!("{}", mode.as_str());
+                    }
+                }
+                ModeCommand::Ask => {
+                    permission::store_ask_mode()?;
+                    aries::overlay::hud_snapshot::set_full_mode_indicator(false);
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "permission_mode": "ask" }));
+                    } else {
+                        println!("Permission mode set to ask.");
+                    }
+                }
+                ModeCommand::Full => {
+                    let token = permission::prompt_and_authorize_full_mode()?;
+                    permission::store_full_mode_consent(&token)?;
+                    aries::overlay::hud_snapshot::set_full_mode_indicator(true);
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "permission_mode": "full" }));
+                    } else {
+                        println!("Permission mode set to full. Press Ctrl+Alt+S or double-Esc to stop at any time.");
+                    }
                 }
             }
             return Ok(());

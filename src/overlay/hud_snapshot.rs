@@ -38,12 +38,24 @@ pub struct HudSnapshot {
 struct State {
     exclusion: Option<Exclusion>,
     snapshot: Option<Arc<HudSnapshot>>,
+    full_mode: bool,
 }
 
 static HUD: Mutex<State> = Mutex::new(State {
     exclusion: None,
     snapshot: None,
+    full_mode: false,
 });
+
+/// Update the visible Full-mode indicator flag read by the overlay and UI.
+pub fn set_full_mode_indicator(active: bool) {
+    HUD.lock().unwrap().full_mode = active;
+}
+
+/// Return true when Aries is currently operating in Full permission mode.
+pub fn full_mode_active() -> bool {
+    HUD.lock().unwrap().full_mode
+}
 
 pub fn overlay_excluded() -> Option<bool> {
     HUD.lock().unwrap().exclusion.map(|e| e == Exclusion::All)

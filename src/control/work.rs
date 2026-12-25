@@ -66,6 +66,10 @@ pub(super) struct Work {
     pub topology: u64,
     pub semantic: Option<Arc<SemanticBinding>>,
     pub policy: Arc<execution::Policy>,
+    pub permission_mode: PermissionMode,
+    pub action_source: ActionSource,
+    pub telemetry_sink: Option<Arc<dyn crate::telemetry::TelemetrySink>>,
+    pub session_id: String,
     pub pacing: ActionPacing,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
@@ -440,6 +444,65 @@ impl Work {
             return Err(DesktopError::Cancelled.into());
         }
         let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Defense-in-depth: verify hard blocks and own-window guard immediately
+        // before every desktop input call, even if a caller bypassed admission.
+        let dispatch_update = match &primitive {
+            Primitive::Move { point } => Some(Update::Ready(Action::Move {
+                target: Target::Point(*point),
+            })),
+            Primitive::Click {
+                point,
+                button,
+                count,
+            } => Some(Update::Ready(Action::Click {
+                target: Target::Point(*point),
+                button: *button,
+                count: *count,
+            })),
+            Primitive::Drag { from, to, .. } => Some(Update::Ready(Action::Drag {
+                from: Target::Point(*from),
+                to: Target::Point(*to),
+            })),
+            Primitive::Scroll { target, delta } => Some(Update::Ready(Action::Scroll {
+                target: Target::Point(*target),
+                delta: *delta,
+            })),
+            Primitive::Key { chord } => Some(Update::Ready(Action::Key {
+                chord: chord.clone(),
+            })),
+            Primitive::Text(text) => Some(Update::Ready(Action::Text(text.clone()))),
+            _ => None,
+        };
+        if let Some(ref du) = dispatch_update {
+            let own_point = match &primitive {
+                Primitive::Move { point }
+                | Primitive::Click { point, .. }
+                | Primitive::Scroll { target: point, .. } => point
+                    .to_pixel(frame.bounds)
+                    .ok()
+                    .is_some_and(|(x, y)| self.desktop.is_own_point(x, y)),
+                Primitive::Drag { from, to, .. } => {
+                    from.to_pixel(frame.bounds)
+                        .ok()
+                        .is_some_and(|(x, y)| self.desktop.is_own_point(x, y))
+                        || to
+                            .to_pixel(frame.bounds)
+                            .ok()
+                            .is_some_and(|(x, y)| self.desktop.is_own_point(x, y))
+                }
+                _ => false,
+            };
+            let own_target = own_point || permission::is_own_window_info(frame.active_window.as_ref());
+            if let GateDecision::HardBlock(reason) = permission::evaluate_permission_gate(
+                self.permission_mode,
+                du,
+                self.entry.as_ref(),
+                own_target,
+            ) {
+                a.refuse(RefusalCode::PolicyDenied);
+                return Err(ControlError::InvalidRequest(reason.message().into()));
+            }
+        }
         let action = self.desktop.apply_paced(
             id,
             primitive,

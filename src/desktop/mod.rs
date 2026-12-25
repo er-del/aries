@@ -250,6 +250,14 @@ pub trait DesktopBackend: Send + Sync {
     fn focus_window_by_id(&self, _id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         Box::pin(async { Ok(false) })
     }
+    /// Return true when `id` refers to one of Aries's own windows.
+    fn is_own_window_id(&self, _id: &str) -> bool {
+        false
+    }
+    /// Return true when the physical desktop point `(x, y)` hits one of Aries's own windows.
+    fn is_own_point(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
     /// The caller validates HTTP(S). Keep the full URL intact and recheck
     /// cancellation on the STA worker immediately before ShellExecuteExW.
     /// Cancellation across the OS call must return Uncertain.
@@ -487,6 +495,14 @@ impl InputEvent {
         self.source.may_interrupt(interrupt_on_external_input)
             && matches!(&self.kind, InputKind::Key { key, pressed: true }
                 if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
+    }
+
+    /// Return true for the physical global stop hotkey (`Ctrl+Alt+S`).
+    /// Works in both Ask and Full modes regardless of `interrupt_on_external_input`.
+    pub(crate) fn is_global_stop_hotkey(&self) -> bool {
+        self.source == InputSource::Physical
+            && matches!(&self.kind, InputKind::Key { key, pressed: true }
+                if key.eq_ignore_ascii_case("ctrl+alt+s"))
     }
 
     pub fn f8_edge(&self, conversational_pointing: bool) -> Option<F8Edge> {

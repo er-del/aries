@@ -232,6 +232,21 @@ impl Owner {
             && self.authority.current_owner() == Some(GrantOwner::Voice);
         let error = if blocked(self.status.state) || !self.authority.is_active() {
             Some(ControlError::Blocked(self.status.state))
+        } else if !origin.can_remember() && permission::is_mode_escalation_text(&text) {
+            self.log_event(
+                match origin {
+                    CommandOrigin::Mcp => ActionSource::Mcp,
+                    CommandOrigin::Model => ActionSource::Model,
+                    _ => ActionSource::Operator,
+                },
+                "mode_escalation",
+                "[blocked mode change]",
+                crate::telemetry::ActionOutcome::ModeBlocked,
+                Some(HardBlockReason::ModeEscalation.message()),
+            );
+            Some(ControlError::InvalidRequest(
+                HardBlockReason::ModeEscalation.message().into(),
+            ))
         } else if origin == CommandOrigin::CommittedSpeech
             && self.voice_grant.is_none()
             && !external_voice_grant
@@ -407,9 +422,13 @@ impl Owner {
             self.listen();
         }
         let Some(update) = instant else {
+            self.last_action_source = ActionSource::Model;
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
+        if self.last_action_source != ActionSource::Memory {
+            self.last_action_source = ActionSource::Instant;
+        }
         self.hud_command = Some(Arc::from(text));
         self.submit_instant(update, reply).await;
     }

@@ -128,6 +128,21 @@ impl Win32Desktop {
     pub fn system_uses_light_theme() -> bool {
         focus::system_uses_light_theme()
     }
+
+    /// Return true if `id` refers to one of Aries's own windows.
+    pub fn is_own_window_id(id: &str) -> bool {
+        focus::is_own_window_id(id)
+    }
+
+    /// Return true if `(x, y)` lies on one of Aries's own windows.
+    pub fn is_own_point(x: i32, y: i32) -> bool {
+        focus::is_own_point(x, y)
+    }
+}
+
+/// Module-level helper for checking own-window id without constructing `Win32Desktop`.
+pub(crate) fn is_own_window_id(id: &str) -> bool {
+    focus::is_own_window_id(id)
 }
 
 static APP_LAUNCHER: OnceLock<launcher::Launcher> = OnceLock::new();
@@ -482,10 +497,20 @@ impl Driver for Win32Desktop {
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        if focus::is_own_point(x, y) {
+            return Err(DesktopError::Backend(
+                "Blocked: Aries cannot move pointer onto its own window.".into(),
+            ));
+        }
         input::move_to(x, y)
     }
 
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        if pressed && focus::is_own_cursor() {
+            return Err(DesktopError::Backend(
+                "Blocked: Aries cannot click its own window.".into(),
+            ));
+        }
         input::button(button, pressed)
     }
 
@@ -494,10 +519,20 @@ impl Driver for Win32Desktop {
     }
 
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        if focus::is_own_cursor() {
+            return Err(DesktopError::Backend(
+                "Blocked: Aries cannot scroll its own window.".into(),
+            ));
+        }
         input::wheel(delta)
     }
 
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        if pressed && focus::is_own_foreground() {
+            return Err(DesktopError::Backend(
+                "Blocked: Aries cannot send keys to its own window.".into(),
+            ));
+        }
         self.keys.lock().unwrap().set(key, pressed)
     }
 
@@ -506,6 +541,11 @@ impl Driver for Win32Desktop {
     }
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        if focus::is_own_foreground() {
+            return Err(DesktopError::Backend(
+                "Blocked: Aries cannot type into its own window.".into(),
+            ));
+        }
         for (index, ch) in text.chars().enumerate() {
             if index > 0 {
                 tokio::time::sleep(TEXT_CHAR_GAP).await;
@@ -534,5 +574,13 @@ impl Driver for Win32Desktop {
 
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
         focus::focus_window_by_id(id).await
+    }
+
+    fn is_own_window_id(&self, id: &str) -> bool {
+        focus::is_own_window_id(id)
+    }
+
+    fn is_own_point(&self, x: i32, y: i32) -> bool {
+        focus::is_own_point(x, y)
     }
 }

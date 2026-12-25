@@ -356,6 +356,26 @@ impl Owner {
             refusal,
         });
         self.emit(SessionFact::actuation(&receipt, refusal));
+        let action_outcome = match (receipt.dispatch, verification) {
+            (DispatchDisposition::NotDispatched, _) => {
+                if refusal.is_some() {
+                    crate::telemetry::ActionOutcome::Blocked
+                } else {
+                    crate::telemetry::ActionOutcome::Cancelled
+                }
+            }
+            (_, V::Confirmed) => crate::telemetry::ActionOutcome::Verified,
+            (_, V::Unavailable | V::Uncertain) => crate::telemetry::ActionOutcome::AppliedUnverified,
+            (_, V::Contradicted) => crate::telemetry::ActionOutcome::Failed,
+            (_, V::NotRequested) => crate::telemetry::ActionOutcome::Dispatched,
+        };
+        self.log_event(
+            self.last_action_source,
+            &format!("{:?}", receipt.effect).to_ascii_lowercase(),
+            &format!("proposal#{}", receipt.step.proposal_id),
+            action_outcome,
+            refusal.map(RefusalCode::label),
+        );
         if receipt.dispatch != DispatchDisposition::NotDispatched {
             self.emit(SessionFact::VerificationSettled {
                 step,

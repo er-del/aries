@@ -22,6 +22,7 @@ struct State {
     pointer: (i32, i32),
     buttons: [bool; 2],
     recorded: Vec<Primitive>,
+    own_window_ids: Vec<String>,
 }
 
 impl Default for FakeDesktop {
@@ -67,9 +68,14 @@ impl FakeDesktop {
                 pointer: (desktop.x, desktop.y),
                 buttons: [false; 2],
                 recorded: Vec::new(),
+                own_window_ids: Vec::new(),
             })),
             events: broadcast::channel(256).0,
         })
+    }
+
+    pub fn set_own_window_ids(&self, ids: Vec<String>) {
+        self.state.lock().unwrap().own_window_ids = ids;
     }
 
     pub fn set_monitors(&self, monitors: Vec<MonitorInfo>) -> Result<(), DesktopError> {
@@ -347,12 +353,30 @@ impl Driver for FakeDesktop {
         self.state.lock().unwrap().recorded.push(primitive);
     }
 
+    fn is_own_window_id(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .own_window_ids
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(id))
+    }
+
     async fn list_windows(&self) -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
         Ok(self.state.lock().unwrap().windows.clone())
     }
 
     async fn focus_window_by_id(&self, id: &str) -> Result<bool, DesktopError> {
         let mut state = self.state.lock().unwrap();
+        if state
+            .own_window_ids
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(id))
+        {
+            return Err(DesktopError::Backend(
+                "Blocked: Aries cannot control its own windows.".into(),
+            ));
+        }
         let Some(windows) = &state.windows else {
             return Ok(false);
         };

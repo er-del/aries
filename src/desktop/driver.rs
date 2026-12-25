@@ -184,6 +184,12 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
         async { Ok(false) }
     }
+    fn is_own_window_id(&self, _id: &str) -> bool {
+        false
+    }
+    fn is_own_point(&self, _x: i32, _y: i32) -> bool {
+        false
+    }
     fn record(&self, _primitive: Primitive) {}
 }
 
@@ -997,6 +1003,14 @@ impl<D: Driver> DesktopBackend for D {
     fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
         let id = id.to_owned();
         Box::pin(async move { Driver::focus_window_by_id(self, &id).await })
+    }
+
+    fn is_own_window_id(&self, id: &str) -> bool {
+        Driver::is_own_window_id(self, id)
+    }
+
+    fn is_own_point(&self, x: i32, y: i32) -> bool {
+        Driver::is_own_point(self, x, y)
     }
 }
 

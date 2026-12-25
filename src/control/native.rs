@@ -125,6 +125,23 @@ pub(super) async fn dispatch(
     intent: &str,
     target: &str,
 ) -> Result<DispatchDisposition, ControlError> {
+    // Defense-in-depth: check the single Aries permission gate before any
+    // native launcher, URL open, minimize, or close call.
+    let semantic_update = Update::SemanticAction {
+        intent: intent.to_owned(),
+        target: target.to_owned(),
+        expected_effect: String::new(),
+    };
+    let own_target = matches!(intent, "minimize_window" | "close_window" | "focus_window")
+        && work.desktop.is_own_window_id(target);
+    if let GateDecision::HardBlock(reason) = permission::evaluate_permission_gate(
+        work.permission_mode,
+        &semantic_update,
+        work.entry.as_ref(),
+        own_target,
+    ) {
+        return Err(ControlError::InvalidRequest(reason.message().into()));
+    }
     #[cfg(windows)]
     if intent == "open_url" {
         return work
@@ -145,6 +162,11 @@ pub(super) async fn dispatch(
         } else {
             target.to_owned()
         };
+        if work.desktop.is_own_window_id(&hwnd_id) {
+            return Err(ControlError::InvalidRequest(
+                HardBlockReason::OwnWindow.message().into(),
+            ));
+        }
         let result = if intent == "minimize_window" {
             crate::desktop::Win32Desktop::minimize_window(&hwnd_id)
         } else {

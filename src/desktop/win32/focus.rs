@@ -86,11 +86,65 @@ fn process_name(pid: u32) -> Option<String> {
     executable_basename(&process_image_path(pid)?)
 }
 
+/// Return true if `hwnd` belongs to Aries itself (own PID, `PILL_PROPERTY`, or
+/// an `Aries.*` window class).
+pub(crate) fn is_own_hwnd(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    if process_id(hwnd) == Some(std::process::id()) {
+        return true;
+    }
+    if unsafe { !GetPropW(hwnd, PILL_PROPERTY).is_null() } {
+        return true;
+    }
+    window_class(hwnd).is_some_and(|class| {
+        let lower = class.to_ascii_lowercase();
+        lower == "aries" || lower.starts_with("aries.")
+    })
+}
+
+/// Return true if the window id string refers to one of Aries's own windows.
+pub(crate) fn is_own_window_id(id: &str) -> bool {
+    parse_hwnd_id(id).is_some_and(|raw| is_own_hwnd(raw as HWND))
+}
+
+/// Return true if the physical screen point `(x, y)` lies on one of Aries's own windows.
+pub(crate) fn is_own_point(x: i32, y: i32) -> bool {
+    let child = unsafe { WindowFromPoint(POINT { x, y }) };
+    if child.is_null() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(child, GA_ROOT) };
+    is_own_hwnd(root) || is_own_hwnd(child)
+}
+
+/// Return true if the currently focused foreground window belongs to Aries.
+pub(crate) fn is_own_foreground() -> bool {
+    is_own_hwnd(unsafe { GetForegroundWindow() })
+}
+
+/// Return true if the current cursor position lies over one of Aries's own windows.
+pub(crate) fn is_own_cursor() -> bool {
+    let Ok(pixels) = PhysicalPixels::enter() else {
+        return false;
+    };
+    let Ok(pt) = pixels.cursor() else {
+        return false;
+    };
+    is_own_point(pt.x, pt.y)
+}
+
 /// Minimize a window directly via Win32 without clicking its title bar button.
 pub(crate) fn minimize_window(id: &str) -> Result<(), DesktopError> {
     let raw = parse_hwnd_id(id)
         .ok_or_else(|| DesktopError::InvalidInput(format!("invalid window id {id:?}")))?;
     let hwnd = raw as HWND;
+    if is_own_hwnd(hwnd) {
+        return Err(DesktopError::Backend(
+            "Blocked: Aries cannot minimize its own window.".into(),
+        ));
+    }
     unsafe {
         if IsWindow(hwnd) == 0 {
             return Err(DesktopError::Backend(format!("window {id} is no longer open")));
@@ -107,6 +161,11 @@ pub(crate) fn close_window(id: &str) -> Result<(), DesktopError> {
     let raw = parse_hwnd_id(id)
         .ok_or_else(|| DesktopError::InvalidInput(format!("invalid window id {id:?}")))?;
     let hwnd = raw as HWND;
+    if is_own_hwnd(hwnd) {
+        return Err(DesktopError::Backend(
+            "Blocked: Aries cannot close its own window.".into(),
+        ));
+    }
     unsafe {
         if IsWindow(hwnd) == 0 {
             return Err(DesktopError::Backend(format!("window {id} is no longer open")));
@@ -378,6 +437,11 @@ fn parse_hwnd_id(id: &str) -> Option<usize> {
 
 fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, DesktopError> {
     let hwnd = raw as HWND;
+    if is_own_hwnd(hwnd) {
+        return Err(DesktopError::Backend(
+            "Blocked: Aries cannot focus its own window.".into(),
+        ));
+    }
     if cancelled.load(Ordering::Acquire) {
         return Err(DesktopError::Cancelled);
     }
@@ -567,5 +631,12 @@ mod tests {
             !candidates.iter().any(|c| c.id == pill_id),
             "PILL_PROPERTY window {pill_id} must be excluded from enumeration"
         );
+
+        // Aries must refuse to act on its own real Win32 windows.
+        assert!(is_own_window_id(&own_id));
+        assert!(is_own_window_id(&pill_id));
+        assert!(minimize_window(&own_id).is_err());
+        assert!(close_window(&own_id).is_err());
+        assert!(activate_hwnd(own.0 as usize, &own_id, &AtomicBool::new(false)).is_err());
     }
 }

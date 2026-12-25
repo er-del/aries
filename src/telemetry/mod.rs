@@ -4,11 +4,13 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
+pub mod action_log;
 pub mod history;
 pub mod ledger;
 pub mod pricing;
 pub mod usage;
 
+pub use action_log::{ActionLogRecord, ActionOutcome};
 pub use history::{HistoryRecord, HistoryStep};
 pub use ledger::JsonlLedger;
 pub use pricing::{format_cost, quote_micro_usd};
@@ -19,6 +21,7 @@ pub use usage::{ProviderUsageSummary, UsageRecord, UsageSummary};
 pub enum TelemetryEvent {
     Usage(UsageRecord),
     History(HistoryRecord),
+    Action(ActionLogRecord),
 }
 
 pub trait TelemetrySink: Send + Sync {

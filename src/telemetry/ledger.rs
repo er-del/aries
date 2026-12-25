@@ -241,6 +241,15 @@ impl JsonlLedger {
     pub fn latest_history_session(&self, days: usize) -> io::Result<Option<Uuid>> {
         Ok(self.latest_spatial_trace(days)?.map(|(id, _)| id))
     }
+
+    pub fn action_records(
+        &self,
+        days: usize,
+    ) -> io::Result<Vec<super::action_log::ActionLogRecord>> {
+        self.read("action_log", days, |r: &super::action_log::ActionLogRecord, day| {
+            date(r.timestamp_ms / DAY_MS) == day
+        })
+    }
 }
 
 impl TelemetrySink for JsonlLedger {
@@ -256,6 +265,7 @@ impl TelemetrySink for JsonlLedger {
             // HistoryPoint and HistorySteps enforce bounds and ordering on
             // construction and deserialization. Neither exposes mutable data.
             TelemetryEvent::History(r) => self.append("history", r.timestamp_ms, &r),
+            TelemetryEvent::Action(r) => self.append("action_log", r.timestamp_ms, &r),
         }
     }
 }

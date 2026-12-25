@@ -139,6 +139,7 @@ pub(super) struct Owner {
     pending_memory_click: Option<PendingMemoryClick>,
     pending_semantic_save_eligible: bool,
     pending_semantic_password: bool,
+    last_action_source: ActionSource,
     last_executed_click: Arc<std::sync::Mutex<Option<work::ExecutedClickMeta>>>,
     turn_memory_actions: u32,
     turn_saved_memory_id: Option<String>,
@@ -332,6 +333,7 @@ impl Owner {
                 grant_owner: None,
                 pause_cause: None,
                 error_pause: false,
+                permission_mode: config.permission_mode,
             },
             token: CancellationToken::new(),
             job: None,
@@ -347,6 +349,7 @@ impl Owner {
             pending_memory_click: None,
             pending_semantic_save_eligible: false,
             pending_semantic_password: false,
+            last_action_source: ActionSource::Operator,
             last_executed_click: Arc::new(std::sync::Mutex::new(None)),
             turn_memory_actions: 0,
             turn_saved_memory_id: None,
@@ -569,7 +572,10 @@ impl Owner {
                 (origin, text, reply, shortcut) = async { self.browser_check.as_mut().unwrap().await }, if self.browser_check.is_some() => {
                     self.browser_check = None;
                     match shortcut {
-                        Ok(Some(update)) => self.admit_command(origin, text, reply, Some(update)).await,
+                        Ok(Some(update)) => {
+                            self.last_action_source = ActionSource::Memory;
+                            self.admit_command(origin, text, reply, Some(update)).await;
+                        }
                         Ok(None) => self.admit_command_after_memory(origin, text, reply).await,
                         Err(error) => self.reject_command(reply, error),
                     }
@@ -888,6 +894,34 @@ impl Owner {
                 let result = self.apply_execution_mode(mode).await;
                 self.refresh_local_panel();
                 let _ = reply.send(result);
+            }
+            Control::SetPermissionModeAsk(reply) => {
+                self.config.permission_mode = PermissionMode::Ask;
+                self.status.permission_mode = PermissionMode::Ask;
+                crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+                self.log_event(
+                    ActionSource::Operator,
+                    "permission_mode",
+                    "ask",
+                    crate::telemetry::ActionOutcome::ModeChanged,
+                    Some("Switched to Ask mode"),
+                );
+                self.refresh_local_panel();
+                let _ = reply.send(Ok(()));
+            }
+            Control::SetPermissionModeFull(_token, reply) => {
+                self.config.permission_mode = PermissionMode::Full;
+                self.status.permission_mode = PermissionMode::Full;
+                crate::overlay::hud_snapshot::set_full_mode_indicator(true);
+                self.log_event(
+                    ActionSource::Operator,
+                    "permission_mode",
+                    "full",
+                    crate::telemetry::ActionOutcome::ModeChanged,
+                    Some("Switched to Full mode after local interactive confirmation"),
+                );
+                self.refresh_local_panel();
+                let _ = reply.send(Ok(()));
             }
             Control::SetPacing(pacing, reply) => {
                 self.config.pacing = pacing;
@@ -1402,6 +1436,32 @@ impl Owner {
         }
     }
 
+    pub(super) fn log_event(
+        &self,
+        source: ActionSource,
+        action_kind: &str,
+        target_summary: &str,
+        outcome: crate::telemetry::ActionOutcome,
+        reason: Option<&str>,
+    ) {
+        if let Some((sink, _, _)) = &self.runtime.telemetry {
+            let _ = sink.record(crate::telemetry::TelemetryEvent::Action(
+                crate::telemetry::ActionLogRecord {
+                    timestamp_ms: crate::telemetry::action_log::now_unix_ms(),
+                    session_id: self.status.session_id.clone(),
+                    source,
+                    permission_mode: self.config.permission_mode,
+                    action_kind: action_kind.to_owned(),
+                    target_summary: crate::telemetry::action_log::redact_secrets(target_summary),
+                    risk_category: None,
+                    outcome,
+                    sensitive_redacted: false,
+                    reason: reason.map(crate::telemetry::action_log::redact_secrets),
+                },
+            ));
+        }
+    }
+
     fn work(&self) -> Work {
         Work {
             ctx: self.context(self.token.child_token()),
@@ -1413,6 +1473,14 @@ impl Owner {
                 None => self.remote.semantic.clone(),
             },
             policy: self.policy.clone(),
+            permission_mode: self.config.permission_mode,
+            action_source: self.last_action_source,
+            telemetry_sink: self
+                .runtime
+                .telemetry
+                .as_ref()
+                .map(|(sink, _, _)| Arc::clone(sink)),
+            session_id: self.status.session_id.clone(),
             pacing: self.config.pacing,
             post_action: PostAction::Automatic,
             entry: None,
@@ -1594,6 +1662,11 @@ impl Owner {
     async fn submit(&mut self, envelope: Envelope, update: Update, mut reply: Destination) {
         reply.still = ControlValidation::still_request(&update);
         let from_brain = !reply.local() && !self.instant_turn && self.dialogue.is_some();
+        if reply.external {
+            self.last_action_source = ActionSource::Mcp;
+        } else if from_brain {
+            self.last_action_source = ActionSource::Model;
+        }
         if self.remote.active() && !reply.external && effect(&update).requires_execution_authority()
         {
             self.respond(reply, Err(ControlError::Busy(GrantOwner::Mcp)));

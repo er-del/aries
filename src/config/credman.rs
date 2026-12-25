@@ -263,6 +263,33 @@ fn cred_read(target: &str) -> Result<Option<SecretValue>, ModelError> {
     result
 }
 
+/// Read a non-secret raw generic credential string (used for sealed local
+/// permission mode consent stored outside config files).
+pub(crate) fn read_raw(target: &str) -> Result<Option<String>, ModelError> {
+    if credman_disabled() {
+        return Ok(None);
+    }
+    Ok(cred_read(target)?.map(|s| s.expose().to_owned()))
+}
+
+/// Write a raw generic credential string directly to Windows Credential Manager.
+pub(crate) fn write_raw(target: &str, value: &str) -> Result<(), ModelError> {
+    if credman_disabled() {
+        return Err(ModelError::Unavailable(
+            "Windows Credential Manager is disabled".into(),
+        ));
+    }
+    cred_write(target, value)
+}
+
+/// Delete a raw generic credential from Windows Credential Manager.
+pub(crate) fn delete_raw(target: &str) -> Result<(), ModelError> {
+    if credman_disabled() {
+        return Ok(());
+    }
+    cred_delete(target)
+}
+
 fn cred_delete(target: &str) -> Result<(), ModelError> {
     use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
     use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};

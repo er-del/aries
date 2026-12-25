@@ -81,7 +81,91 @@ impl SafetyAdmission {
         work: &mut Work,
     ) -> Result<AdmissionDecision, ControlError> {
         let nodes = update.node_ids().next().is_some();
+        let own_target = Self::targets_own_window(update, work);
+        let log_decision = |work: &Work,
+                            risk: Option<crate::control::RiskCategory>,
+                            outcome: crate::telemetry::ActionOutcome,
+                            sensitive: bool,
+                            reason: Option<&str>| {
+            if let Some(sink) = &work.telemetry_sink {
+                let (action_kind, target_summary, redacted) =
+                    crate::telemetry::action_log::summarize_update(update, sensitive);
+                let _ = sink.record(crate::telemetry::TelemetryEvent::Action(
+                    crate::telemetry::ActionLogRecord {
+                        timestamp_ms: crate::telemetry::action_log::now_unix_ms(),
+                        session_id: work.session_id.clone(),
+                        source: work.action_source,
+                        permission_mode: work.permission_mode,
+                        action_kind,
+                        target_summary,
+                        risk_category: risk,
+                        outcome,
+                        sensitive_redacted: redacted,
+                        reason: reason.map(crate::telemetry::action_log::redact_secrets),
+                    },
+                ));
+            }
+        };
+        // Check Aries hard blocks unconditionally (both Ask and Full modes).
+        if let crate::control::GateDecision::HardBlock(reason) =
+            crate::control::permission::evaluate_permission_gate(
+                work.permission_mode,
+                update,
+                work.entry.as_ref(),
+                own_target,
+            )
+        {
+            if let Some(attempt) = &work.attempt {
+                attempt.refuse(super::RefusalCode::PolicyDenied);
+            }
+            let sensitive =
+                crate::control::permission::classify_update_risk(update, work.entry.as_ref())
+                    == Some(crate::control::RiskCategory::Credentials);
+            log_decision(
+                work,
+                None,
+                crate::telemetry::ActionOutcome::Blocked,
+                sensitive,
+                Some(reason.message()),
+            );
+            return Ok(AdmissionDecision::Block(reason.message().into()));
+        }
         let mut base = self.safety(update, work, nodes).await?;
+        let risk_cat =
+            crate::control::permission::classify_update_risk(update, work.entry.as_ref());
+        let sensitive = matches!(work.entry, Some(TextEntryEvidence::Protected))
+            || risk_cat == Some(crate::control::RiskCategory::Credentials);
+        match &base {
+            AdmissionDecision::Allow => log_decision(
+                work,
+                risk_cat,
+                crate::telemetry::ActionOutcome::Allowed,
+                sensitive,
+                None,
+            ),
+            AdmissionDecision::Review { .. } => log_decision(
+                work,
+                risk_cat,
+                crate::telemetry::ActionOutcome::WaitingConfirmation,
+                sensitive,
+                risk_cat.map(|c| c.label()),
+            ),
+            AdmissionDecision::Block(reason) => log_decision(
+                work,
+                risk_cat,
+                crate::telemetry::ActionOutcome::Blocked,
+                sensitive,
+                Some(reason),
+            ),
+            AdmissionDecision::RepeatBlocked => log_decision(
+                work,
+                risk_cat,
+                crate::telemetry::ActionOutcome::Blocked,
+                sensitive,
+                Some("repeat_blocked"),
+            ),
+            AdmissionDecision::Plan(_) => {}
+        }
         let review = matches!(base, AdmissionDecision::Review { .. });
         if !matches!(
             base,
@@ -128,6 +212,11 @@ impl SafetyAdmission {
             }
         };
         let _ = attempt.resolved.set(pin);
+        // Full mode never prompts or blocks on legacy ProtectedEntry/Review rules
+        // (Aries hard blocks already ran above and at dispatch).
+        if work.permission_mode.is_full() && work.ctx.execution_mode == ExecutionMode::Standard {
+            return Ok(AdmissionDecision::Allow);
+        }
         match decision.restrict(
             base,
             work.overlay
@@ -140,6 +229,59 @@ impl SafetyAdmission {
                 Ok(AdmissionDecision::Block(code.label().into()))
             }
         }
+    }
+
+    fn targets_own_window(update: &Update, work: &Work) -> bool {
+        if let Update::SemanticAction { intent, target, .. } = update
+            && matches!(
+                intent.as_str(),
+                "minimize_window" | "close_window" | "focus_window"
+            )
+            && work.desktop.is_own_window_id(target)
+        {
+            return true;
+        }
+        if let Some(frame) = work.last.as_ref() {
+            if let Update::Ready(action) = update {
+                let point = match action {
+                    Action::Click {
+                        target: Target::Point(p),
+                        ..
+                    }
+                    | Action::Move {
+                        target: Target::Point(p),
+                    }
+                    | Action::Scroll {
+                        target: Target::Point(p),
+                        ..
+                    } => Some(*p),
+                    Action::Drag {
+                        from: Target::Point(p),
+                        ..
+                    } => Some(*p),
+                    _ => None,
+                };
+                if let Some(p) = point
+                    && let Ok((x, y)) = p.to_pixel(frame.bounds)
+                    && work.desktop.is_own_point(x, y)
+                {
+                    return true;
+                }
+            }
+            let touches_active = matches!(
+                update,
+                Update::Ready(Action::Text(_) | Action::Key { .. })
+            ) || matches!(
+                update,
+                Update::SemanticAction { intent, target, .. }
+                    if matches!(intent.as_str(), "minimize_window" | "close_window") && target == "active"
+            );
+            if touches_active && crate::control::permission::is_own_window_info(frame.active_window.as_ref())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     async fn safety(
@@ -196,9 +338,17 @@ impl SafetyAdmission {
         if gate::protected_entry(update) {
             work.entry = Some(work.wait(work.desktop.text_entry_evidence()).await?);
         }
+        // Full mode never prompts for any risky category (hard blocks already ran in decide).
+        if work.permission_mode.is_full() && mode == ExecutionMode::Standard {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
         let entry = &work.entry;
+        let aries_risk =
+            crate::control::permission::classify_update_risk(update, entry.as_ref());
         let floor = if node_review
             || mode == ExecutionMode::StepConfirm
+            || aries_risk.is_some()
             || matches!(
                 entry,
                 Some(TextEntryEvidence::UnknownFocus { .. } | TextEntryEvidence::Protected)
