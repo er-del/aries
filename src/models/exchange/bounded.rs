@@ -44,6 +44,18 @@ pub(in crate::models) enum Reports<'a> {
     Gateway(Option<&'a UsageMeter>),
 }
 
+/// Plain notice inserted instead of a screenshot when a hosted provider lacks user consent.
+pub(in crate::models) const HOSTED_SCREENSHOT_OMITTED_NOTICE: &str =
+    "[screenshot omitted: hosted-screenshot consent not granted; continuing in text-only mode]";
+
+/// Returns true if a screenshot may be sent for `tier` given explicit hosted consent.
+pub(in crate::models) fn allow_screenshot_for_tier(
+    tier: crate::models::DisclosureTier,
+    consent_allowed: bool,
+) -> bool {
+    tier == crate::models::DisclosureTier::Local || consent_allowed
+}
+
 pub(in crate::models) fn request_timeout(billing: &Billing, profile_secs: Option<u64>) -> Duration {
     Duration::from_secs(
         billing
@@ -544,8 +556,19 @@ impl<C: Codec> Client<C> {
             messages.push(self.codec.user(context));
         }
         if let Some(image) = &turn.image {
-            self.codec
-                .attach_image(&mut messages, image, &cfg.vision.image_detail)?;
+            let tier = cfg.billing.route().map(|r| r.disclosure);
+            if let Some(d) = tier
+                && !allow_screenshot_for_tier(d, crate::ui::setup::hosted_screenshots_allowed())
+            {
+                tracing::warn!(
+                    target: "aries::models",
+                    "hosted_screenshot_omitted_no_consent"
+                );
+                messages.push(self.codec.user(HOSTED_SCREENSHOT_OMITTED_NOTICE));
+            } else {
+                self.codec
+                    .attach_image(&mut messages, image, &cfg.vision.image_detail)?;
+            }
         }
         self.codec.request(cfg, tools, epoch, messages)
     }
@@ -1339,5 +1362,14 @@ pub(in crate::models) mod tests {
                 result, Err(ModelError::Config(message)) if message.contains("store:false")
             )),
         }
+    }
+
+    #[test]
+    fn hosted_screenshot_consent_blocks_cloud_and_allows_local() {
+        use crate::models::DisclosureTier;
+        assert!(!allow_screenshot_for_tier(DisclosureTier::Cloud, false));
+        assert!(allow_screenshot_for_tier(DisclosureTier::Cloud, true));
+        assert!(allow_screenshot_for_tier(DisclosureTier::Local, false));
+        assert!(allow_screenshot_for_tier(DisclosureTier::Local, true));
     }
 }

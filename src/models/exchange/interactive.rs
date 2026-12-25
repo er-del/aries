@@ -255,6 +255,18 @@ impl Connection {
     // feed() accepts the image into the WS sink. Only flush() completing can
     // acknowledge it. No other writer is outstanding at image admission.
     async fn enqueue_image(&mut self, ctx: &Ctx, data: String) -> Result<(), ModelError> {
+        if let Some(route) = self.billing.route()
+            && !super::bounded::allow_screenshot_for_tier(
+                route.disclosure,
+                crate::ui::setup::hosted_screenshots_allowed(),
+            )
+        {
+            tracing::warn!(
+                target: "aries::models",
+                "hosted_screenshot_omitted_no_consent"
+            );
+            return Ok(());
+        }
         ctx.check_budget()?;
         self.billing.reserve()?;
         let frames = self.wire.encode(Outbound::Image(data));

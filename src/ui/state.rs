@@ -38,6 +38,8 @@ pub struct UiPreferences {
     pub setup_skipped: bool,
     #[serde(default)]
     pub hosted_screenshot_consent: Option<bool>,
+    #[serde(default)]
+    pub active_provider: Option<String>,
 }
 
 impl UiPreferences {

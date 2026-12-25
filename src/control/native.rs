@@ -179,6 +179,39 @@ pub(super) async fn dispatch(
     Ok(DispatchDisposition::Dispatched)
 }
 
+/// Gate-checked direct window minimize/close helper for UI instant commands.
+#[cfg(windows)]
+pub(crate) fn gated_window_op(
+    mode: PermissionMode,
+    intent: &str,
+    hwnd_id: &str,
+) -> Result<(), ControlError> {
+    if !matches!(intent, "minimize_window" | "close_window") {
+        return Err(ControlError::InvalidRequest("Unsupported window op".into()));
+    }
+    let semantic_update = Update::SemanticAction {
+        intent: intent.to_owned(),
+        target: hwnd_id.to_owned(),
+        expected_effect: String::new(),
+    };
+    let own_target = crate::desktop::win32::is_own_window_id(hwnd_id);
+    if let GateDecision::HardBlock(reason) =
+        permission::evaluate_permission_gate(mode, &semantic_update, None, own_target)
+    {
+        return Err(ControlError::InvalidRequest(reason.message().into()));
+    }
+    if own_target {
+        return Err(ControlError::InvalidRequest(
+            HardBlockReason::OwnWindow.message().into(),
+        ));
+    }
+    if intent == "minimize_window" {
+        crate::desktop::Win32Desktop::minimize_window(hwnd_id).map_err(ControlError::from)
+    } else {
+        crate::desktop::Win32Desktop::close_window(hwnd_id).map_err(ControlError::from)
+    }
+}
+
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
     #[cfg(target_os = "windows")]
     if intent == "launch_app" {

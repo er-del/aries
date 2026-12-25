@@ -24,7 +24,7 @@ const AMBER: Color = Color::rgb(255, 211, 148);
 
 // Font discovery scans the whole system. Share that immutable inventory
 // between offscreen previews and the owner, keeping shaping caches local.
-pub(super) fn font_system() -> FontSystem {
+pub(crate) fn font_system() -> FontSystem {
     static FONTS: std::sync::OnceLock<(String, cosmic_text::fontdb::Database)> =
         std::sync::OnceLock::new();
     let (locale, db) = FONTS.get_or_init(|| {

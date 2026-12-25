@@ -14,7 +14,7 @@ pub mod hud_snapshot;
 mod layout;
 mod native;
 pub mod panel;
-mod render;
+pub(crate) mod render;
 mod win32;
 
 pub use crate::control::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};

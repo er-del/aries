@@ -56,6 +56,7 @@ impl MemoryViewModel {
                 action_summary: e.action_summary.as_str().into(),
                 verified: e.verified,
                 uses: e.uses as i32,
+                read_only: e.id.starts_with("md:"),
             })
             .collect()
     }
@@ -117,6 +118,52 @@ impl MemoryViewModel {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         Self::new(entries)
+    }
+
+    /// Merge read-only non-password lines from DeskDive's `memory/*.md` files when displaying.
+    pub fn load_markdown_notes(&mut self, memory_dir: &Path) {
+        let Ok(read_dir) = fs::read_dir(memory_dir) else {
+            return;
+        };
+        for item in read_dir.flatten() {
+            let p = item.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            let file_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("memory.md")
+                .to_string();
+            let Ok(text) = fs::read_to_string(&p) else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || contains_password_marker(t) {
+                    continue;
+                }
+                let id = format!("md:{file_name}:{idx}");
+                if !self.entries.iter().any(|e| e.id == id) {
+                    self.entries.push(EditableMemoryEntry {
+                        id,
+                        phrase: t.to_string(),
+                        action_summary: format!("Saved note from memory/{file_name}"),
+                        verified: true,
+                        uses: 0,
+                        is_password_field: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Look up an editable entry's current `(phrase, summary)`.
+    pub fn get_entry(&self, id: &str) -> Option<(&str, &str)> {
+        self.entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| (e.phrase.as_str(), e.action_summary.as_str()))
     }
 
     /// Save current non-password entries atomically back to disk.

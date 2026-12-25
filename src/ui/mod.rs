@@ -13,6 +13,7 @@ slint::include_modules!();
 pub mod app;
 pub mod confirm;
 pub mod design_preview;
+pub mod executor;
 pub mod keys_vm;
 pub mod main_vm;
 pub mod memory_vm;
@@ -20,6 +21,7 @@ pub mod render;
 pub mod setup;
 pub mod state;
 pub mod surface_preview;
+pub mod surface_win32;
 
 /// Default configurable global hotkeys.
 pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Ctrl+Alt+Space";

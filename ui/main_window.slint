@@ -1,3 +1,4 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
 export enum MainTab {
@@ -25,6 +26,7 @@ export struct MemoryRow {
     action-summary: string,
     verified: bool,
     uses: int,
+    read-only: bool,
 }
 
 export struct ActivityRow {
@@ -112,6 +114,7 @@ component Btn inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> danger: false;
+    in property <bool> enabled-btn: true;
     callback clicked;
 
     accessible-role: button;
@@ -119,9 +122,10 @@ component Btn inherits Rectangle {
     height: 30px;
     width: t.preferred-width + 24px;
     border-radius: Theme.radius-sm;
-    background: primary ? (ta.has-hover ? Theme.accent.darker(0.08) : Theme.accent)
-        : danger ? (ta.has-hover ? Theme.danger-bg.darker(0.05) : Theme.danger-bg)
-        : (ta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+    opacity: enabled-btn ? 1.0 : 0.45;
+    background: primary ? (ta.has-hover && enabled-btn ? Theme.accent.darker(0.08) : Theme.accent)
+        : danger ? (ta.has-hover && enabled-btn ? Theme.danger-bg.darker(0.05) : Theme.danger-bg)
+        : (ta.has-hover && enabled-btn ? Theme.surface-elevated : Theme.surface-bg);
     border-width: primary ? 0px : (fs.has-focus ? 2px : 1px);
     border-color: fs.has-focus ? Theme.focus-ring : (danger ? Theme.danger-fg : Theme.border-strong);
     animate background { duration: Theme.anim-fast; }
@@ -134,20 +138,25 @@ component Btn inherits Rectangle {
     }
     fs := FocusScope {
         key-pressed(e) => {
-            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            if (root.enabled-btn && (e.text == Key.Return || e.text == " ")) { root.clicked(); return accept; }
             return reject;
         }
     }
     ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => {
+            if (root.enabled-btn) { root.clicked(); }
+        }
     }
 }
 
 export component MainWindow inherits Window {
     title: "Aries";
-    width: 940px;
-    height: 620px;
+    icon: @image-url("../assets/aries.svg");
+    preferred-width: 940px;
+    preferred-height: 620px;
+    min-width: 720px;
+    min-height: 480px;
     background: Theme.canvas-bg;
 
     in-out property <bool> dark-mode <=> Theme.dark;
@@ -157,7 +166,9 @@ export component MainWindow inherits Window {
     in-out property <MainTab> active-tab: MainTab.home;
     in-out property <string> status-label: "Ready";
     in-out property <bool> full-mode-active: false;
+    in-out property <bool> full-switch-allowed: false;
     in-out property <string> active-provider: "Google Gemini";
+    in-out property <string> active-provider-id: "gemini";
     in-out property <string> active-model: "gemini-3.5-flash-lite";
     in-out property <bool> active-is-local: false;
     in-out property <string> bar-hotkey: "Ctrl+Alt+Space";
@@ -165,10 +176,14 @@ export component MainWindow inherits Window {
     in-out property <string> data-dir: "%LOCALAPPDATA%\\Aries";
     in-out property <bool> start-with-windows: false;
     in-out property <string> theme-choice: "System";
+    in-out property <string> screenshot-consent-label: "Not set (text-only)";
     in-out property <string> memory-search: "";
     in-out property <string> api-key-draft: "";
     in-out property <string> key-feedback: "";
     in-out property <string> pending-delete-id: "";
+    in-out property <string> editing-memory-id: "";
+    in-out property <string> edit-phrase-draft: "";
+    in-out property <string> edit-summary-draft: "";
     in-out property <string> activity-filter: "All";
     in-out property <int> skipped-log-lines: 0;
     in-out property <bool> show-full-warning: false;
@@ -179,11 +194,15 @@ export component MainWindow inherits Window {
     in-out property <[ActivityRow]> activity-rows: [];
 
     callback open-command-bar();
+    callback open-setup-wizard();
+    callback toggle-screenshot-consent();
     callback test-provider(string);
     callback select-provider(string);
     callback save-provider-key(string, string);
     callback remove-provider-key(string);
     callback edit-memory(string);
+    callback save-edit-memory(string, string, string);
+    callback cancel-edit-memory();
     callback delete-memory(string);
     callback confirm-delete-memory(string);
     callback cancel-delete-memory();
@@ -255,21 +274,27 @@ export component MainWindow inherits Window {
         // Hairline rail divider
         Rectangle { width: 1px; background: Theme.border; }
 
-        // Main content area
+        // Main content area (scrollable per tab, wraps cleanly on resize)
         Rectangle {
             horizontal-stretch: 1;
             background: Theme.surface-bg;
 
             // ---- HOME TAB ----
-            if (root.active-tab == MainTab.home): VerticalLayout {
-                padding: Theme.space-6; spacing: Theme.space-4; alignment: start;
+            if (root.active-tab == MainTab.home): ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    padding: Theme.space-6; spacing: Theme.space-4; alignment: start;
 
                 HorizontalLayout {
                     alignment: space-between;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "Home"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                        Text { text: "Status, active model, and shortcuts at a glance."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; }
+                        Text { text: "Status, active model, and shortcuts at a glance."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
                     }
                     VerticalLayout {
                         alignment: center;
@@ -282,12 +307,12 @@ export component MainWindow inherits Window {
                     spacing: Theme.space-3;
 
                     Rectangle {
-                        horizontal-stretch: 1; height: 92px; border-radius: Theme.radius-md;
+                        horizontal-stretch: 1; min-width: 140px; height: 96px; border-radius: Theme.radius-md;
                         background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
                         VerticalLayout {
-                            padding: Theme.space-4; spacing: 6px; alignment: center;
+                            padding: Theme.space-3; spacing: 6px; alignment: center;
                             Text { text: "Status"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; }
-                            Text { text: root.status-label; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                            Text { text: root.status-label; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; overflow: elide; }
                             SmallPill {
                                 label: root.full-mode-active ? "Full mode" : "Ask mode (safe)";
                                 bg: root.full-mode-active ? Theme.danger-bg : Theme.ok-bg;
@@ -298,24 +323,24 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle {
-                        horizontal-stretch: 1; height: 92px; border-radius: Theme.radius-md;
+                        horizontal-stretch: 1; min-width: 140px; height: 96px; border-radius: Theme.radius-md;
                         background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
                         VerticalLayout {
-                            padding: Theme.space-4; spacing: 6px; alignment: center;
+                            padding: Theme.space-3; spacing: 6px; alignment: center;
                             Text { text: "Active model"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; }
                             Text { text: root.active-model; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; overflow: elide; }
-                            Text { text: root.active-provider + (root.active-is-local ? " · Local" : " · Hosted"); color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; }
+                            Text { text: root.active-provider + (root.active-is-local ? " · Local" : " · Hosted"); color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
                         }
                     }
 
                     Rectangle {
-                        horizontal-stretch: 1; height: 92px; border-radius: Theme.radius-md;
+                        horizontal-stretch: 1; min-width: 140px; height: 96px; border-radius: Theme.radius-md;
                         background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
                         VerticalLayout {
-                            padding: Theme.space-4; spacing: 6px; alignment: center;
+                            padding: Theme.space-3; spacing: 6px; alignment: center;
                             Text { text: "Hotkeys"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; }
-                            Text { text: "Bar: " + root.bar-hotkey; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; }
-                            Text { text: "Stop: " + root.stop-hotkey; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; }
+                            Text { text: "Bar: " + root.bar-hotkey; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; overflow: elide; }
+                            Text { text: "Stop: " + root.stop-hotkey; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
                         }
                     }
                 }
@@ -327,8 +352,8 @@ export component MainWindow inherits Window {
                     border-color: Theme.warn-fg;
                     HorizontalLayout {
                         padding: Theme.space-3; spacing: Theme.space-3; alignment: space-between;
-                        Text { text: "No API key or local model is ready yet. Open Models to configure a provider."; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; vertical-alignment: center; }
-                        Btn { label: "Open Models"; clicked => { root.active-tab = MainTab.models; } }
+                        Text { horizontal-stretch: 1; text: "No API key or local model is ready yet. Open Models to configure a provider."; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; vertical-alignment: center; wrap: word-wrap; }
+                        VerticalLayout { alignment: center; Btn { label: "Open Models"; clicked => { root.active-tab = MainTab.models; } } }
                     }
                 }
 
@@ -336,10 +361,13 @@ export component MainWindow inherits Window {
                 if (root.activity-rows.length == 0): Rectangle {
                     height: 84px; border-radius: Theme.radius-md;
                     background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    Text {
-                        text: "No actions recorded yet. Press " + root.bar-hotkey + " to give Aries a task.";
-                        color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
-                        horizontal-alignment: center; vertical-alignment: center;
+                    VerticalLayout {
+                        padding: Theme.space-3; alignment: center;
+                        Text {
+                            text: "No actions recorded yet. Press " + root.bar-hotkey + " to give Aries a task.";
+                            color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
+                            horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                        }
                     }
                 }
                 for row in root.activity-rows: Rectangle {
@@ -347,7 +375,7 @@ export component MainWindow inherits Window {
                     background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-subtle;
                     HorizontalLayout {
                         padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-3;
-                        Text { text: row.time; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 64px; vertical-alignment: center; }
+                        Text { text: row.time; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 48px; vertical-alignment: center; }
                         Text { text: row.action; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                         VerticalLayout {
                             alignment: center;
@@ -360,15 +388,22 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
 
             // ---- MODELS TAB ----
-            if (root.active-tab == MainTab.models): VerticalLayout {
-                padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
-                Text { text: "Models & Providers"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                Text { text: "Loaded from config/models.toml. Keys are stored masked in Windows Credential Manager."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; }
+            if (root.active-tab == MainTab.models): ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
 
-                // Masked API key entry for the active hosted provider
+                VerticalLayout {
+                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
+                Text { text: "Models & Providers"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
+                Text { text: "Loaded from config/models.toml. Keys for " + root.active-provider + " are stored masked in Windows Credential Manager."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
+
+                // Masked API key entry for the selected active provider
                 Rectangle {
                     border-radius: Theme.radius-md;
                     background: Theme.surface-subtle;
@@ -389,9 +424,10 @@ export component MainWindow inherits Window {
                                 accessible-label: "API key for active provider";
                             }
                             if (root.api-key-draft == ""): Text {
-                                x: 10px; text: "Paste API key for active provider (masked, never logged)…";
+                                x: 10px; width: parent.width - 20px;
+                                text: "Paste API key for " + root.active-provider + " (masked, never logged)…";
                                 color: Theme.text-muted; font-size: Theme.font-xs;
-                                vertical-alignment: center; height: parent.height;
+                                vertical-alignment: center; height: parent.height; overflow: elide;
                             }
                         }
                         VerticalLayout {
@@ -399,18 +435,18 @@ export component MainWindow inherits Window {
                             Btn {
                                 label: "Save key"; primary: true;
                                 clicked => {
-                                    root.save-provider-key(root.active-provider, root.api-key-draft);
+                                    root.save-provider-key(root.active-provider-id, root.api-key-draft);
                                     root.api-key-draft = "";
                                 }
                             }
                         }
                         VerticalLayout {
                             alignment: center;
-                            Btn { label: "Remove"; danger: true; clicked => { root.remove-provider-key(root.active-provider); } }
+                            Btn { label: "Remove"; danger: true; clicked => { root.remove-provider-key(root.active-provider-id); } }
                         }
                     }
                 }
-                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; }
+                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
 
                 if (root.providers.length == 0): Text { text: "No providers loaded from config/models.toml."; color: Theme.text-muted; font-size: Theme.font-sm; }
 
@@ -425,12 +461,12 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1; spacing: 3px;
                             HorizontalLayout {
                                 spacing: Theme.space-2;
-                                Text { text: p.name; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; }
+                                Text { text: p.name; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; overflow: elide; }
                                 SmallPill { label: p.is-local ? "Local" : "Hosted"; bg: p.is-local ? Theme.info-bg : Theme.surface-bg; fg: p.is-local ? Theme.info-fg : Theme.text-secondary; }
                                 if (p.has-vision): SmallPill { label: "Vision"; bg: Theme.surface-bg; fg: Theme.text-secondary; }
                                 if (p.key-configured || p.is-local): SmallPill { label: "Ready"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: Theme.ok-fg; }
                             }
-                            Text { text: "Default: " + p.default-model; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; }
+                            Text { text: "Default: " + p.default-model; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
                             Text { text: p.data-note; color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap; }
                         }
                         VerticalLayout {
@@ -440,29 +476,36 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
 
             // ---- MEMORY TAB ----
-            if (root.active-tab == MainTab.memory): VerticalLayout {
-                padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
+            if (root.active-tab == MainTab.memory): ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
                 HorizontalLayout {
                     alignment: space-between;
                     VerticalLayout {
+                        horizontal-stretch: 1;
                         spacing: 2px;
                         Text { text: "Memory"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                        Text { text: "Saved phrases and UI selectors. Edited entries must pass verification again before reuse."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; }
+                        Text { text: "Saved phrases and UI selectors. Edited entries must pass verification again before reuse."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
                     }
                     VerticalLayout { alignment: center; Btn { label: "Export"; clicked => { root.export-memory(); } } }
                 }
 
                 // Lock notice: password fields never stored
                 Rectangle {
-                    height: 36px; border-radius: Theme.radius-sm;
+                    min-height: 36px; border-radius: Theme.radius-sm;
                     background: Theme.info-bg; border-width: 1px; border-color: Theme.border;
                     HorizontalLayout {
-                        padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: 8px;
+                        padding: Theme.space-2; padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: 8px;
                         VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/lock.svg"); width: 14px; height: 14px; colorize: Theme.info-fg; } }
-                        Text { text: "Password-field text and secrets are never saved in Memory."; color: Theme.info-fg; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: "Password-field text and secrets are never saved in Memory."; color: Theme.info-fg; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; wrap: word-wrap; }
                     }
                 }
 
@@ -485,12 +528,44 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                // Inline edit bar (editing clears verified=false so re-verification is required)
+                if (root.editing-memory-id != ""): Rectangle {
+                    border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1.5px; border-color: Theme.accent;
+                    VerticalLayout {
+                        padding: Theme.space-3; spacing: Theme.space-2;
+                        Text { text: "Edit memory entry (clears Verified status)"; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; }
+                        Rectangle {
+                            height: 32px; border-radius: Theme.radius-sm; background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
+                            TextInput {
+                                x: 10px; width: parent.width - 20px; height: parent.height;
+                                text <=> root.edit-phrase-draft;
+                                color: Theme.text-primary; font-size: Theme.font-xs; vertical-alignment: center;
+                                accessible-label: "Edit phrase";
+                            }
+                        }
+                        Rectangle {
+                            height: 32px; border-radius: Theme.radius-sm; background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
+                            TextInput {
+                                x: 10px; width: parent.width - 20px; height: parent.height;
+                                text <=> root.edit-summary-draft;
+                                color: Theme.text-primary; font-size: Theme.font-xs; vertical-alignment: center;
+                                accessible-label: "Edit action summary";
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-2; alignment: end;
+                            Btn { label: "Cancel"; clicked => { root.cancel-edit-memory(); } }
+                            Btn { label: "Save edit"; primary: true; clicked => { root.save-edit-memory(root.editing-memory-id, root.edit-phrase-draft, root.edit-summary-draft); } }
+                        }
+                    }
+                }
+
                 // Confirm-before-delete bar
                 if (root.pending-delete-id != ""): Rectangle {
                     border-radius: Theme.radius-sm; background: Theme.danger-bg; border-width: 1px; border-color: Theme.danger-fg;
                     HorizontalLayout {
                         padding: Theme.space-2; spacing: Theme.space-2; alignment: space-between;
-                        Text { text: "Delete this memory entry? This cannot be undone."; color: Theme.danger-fg; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; text: "Delete this memory entry? This cannot be undone."; color: Theme.danger-fg; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: Theme.space-1;
                             Btn { label: "Cancel"; clicked => { root.cancel-delete-memory(); } }
@@ -499,22 +574,27 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
+
                 if (root.memory-rows.length == 0): Rectangle {
                     height: 96px; border-radius: Theme.radius-md;
                     background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    Text { text: "No saved memory entries yet. Repeated tasks will appear here automatically."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-alignment: center; vertical-alignment: center; }
+                    VerticalLayout {
+                        padding: Theme.space-3; alignment: center;
+                        Text { text: "No saved memory entries yet. Repeated tasks will appear here automatically."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    }
                 }
 
                 for m in root.memory-rows: Rectangle {
-                    height: 58px; border-radius: Theme.radius-md;
+                    min-height: 58px; border-radius: Theme.radius-md;
                     background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
                     HorizontalLayout {
-                        padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-3;
+                        padding: Theme.space-2; padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-3;
                         VerticalLayout {
                             horizontal-stretch: 1; alignment: center; spacing: 2px;
                             HorizontalLayout {
                                 spacing: Theme.space-2;
-                                Text { text: m.phrase; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; }
+                                Text { text: m.phrase; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; overflow: elide; }
                                 SmallPill {
                                     label: m.verified ? "Verified" : "Needs re-verify";
                                     bg: m.verified ? Theme.ok-bg : Theme.warn-bg;
@@ -528,19 +608,31 @@ export component MainWindow inherits Window {
                             alignment: center;
                             HorizontalLayout {
                                 spacing: Theme.space-1;
-                                Btn { label: "Edit"; clicked => { root.edit-memory(m.id); } }
-                                Btn { label: "Delete"; danger: true; clicked => { root.delete-memory(m.id); } }
+                                if (m.read-only): SmallPill {
+                                    label: "Read-only";
+                                    bg: Theme.surface-bg;
+                                    fg: Theme.text-muted;
+                                }
+                                if (!m.read-only): Btn { label: "Edit"; clicked => { root.edit-memory(m.id); } }
+                                if (!m.read-only): Btn { label: "Delete"; danger: true; clicked => { root.delete-memory(m.id); } }
                             }
                         }
                     }
                 }
+                }
             }
 
             // ---- ACTIVITY TAB ----
-            if (root.active-tab == MainTab.activity): VerticalLayout {
-                padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
+            if (root.active-tab == MainTab.activity): ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
+
+                VerticalLayout {
+                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
                 Text { text: "Activity"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                Text { text: "Local JSONL action log showing decisions, outcomes, and model calls used."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; }
+                Text { text: "Local JSONL action log showing decisions, outcomes, and model calls used."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
 
                 HorizontalLayout {
                     spacing: Theme.space-2;
@@ -551,18 +643,25 @@ export component MainWindow inherits Window {
                 }
 
                 if (root.skipped-log-lines > 0): Rectangle {
-                    height: 32px; border-radius: Theme.radius-sm; background: Theme.warn-bg; border-width: 1px; border-color: Theme.warn-fg;
-                    Text {
-                        text: "Skipped " + root.skipped-log-lines + " damaged log line(s) safely.";
-                        color: Theme.warn-fg; font-family: Theme.font-family; font-size: Theme.font-xs;
-                        vertical-alignment: center; x: 12px;
+                    min-height: 32px; border-radius: Theme.radius-sm; background: Theme.warn-bg; border-width: 1px; border-color: Theme.warn-fg;
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: "Skipped " + root.skipped-log-lines + " damaged log line(s) safely.";
+                            color: Theme.warn-fg; font-family: Theme.font-family; font-size: Theme.font-xs;
+                            vertical-alignment: center; wrap: word-wrap;
+                        }
                     }
                 }
 
                 if (root.activity-rows.length == 0): Rectangle {
                     height: 96px; border-radius: Theme.radius-md;
                     background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    Text { text: "No matching entries in the action log yet."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-alignment: center; vertical-alignment: center; }
+                    VerticalLayout {
+                        padding: Theme.space-3; alignment: center;
+                        Text { text: "No matching entries in the action log yet."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    }
                 }
 
                 for row in root.activity-rows: Rectangle {
@@ -570,7 +669,7 @@ export component MainWindow inherits Window {
                     background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-subtle;
                     HorizontalLayout {
                         padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-2;
-                        Text { text: row.time; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 64px; vertical-alignment: center; }
+                        Text { text: row.time; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 44px; vertical-alignment: center; }
                         VerticalLayout { alignment: center; SmallPill { label: row.source; bg: Theme.surface-bg; fg: Theme.text-secondary; } }
                         Text { text: row.action; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
                         VerticalLayout {
@@ -593,11 +692,17 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+                }
             }
 
             // ---- SETTINGS TAB ----
-            if (root.active-tab == MainTab.settings): VerticalLayout {
-                padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
+            if (root.active-tab == MainTab.settings): ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
                 Text { text: "Settings"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
 
                 Rectangle {
@@ -605,30 +710,53 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         padding: Theme.space-4; spacing: Theme.space-3;
                         HorizontalLayout {
-                            alignment: space-between;
+                            alignment: space-between; spacing: Theme.space-2;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 Text { text: "Theme"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Follows Windows by default (" + root.theme-choice + ")."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; }
+                                Text { text: "Current: " + root.theme-choice; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
                             }
-                            Btn { label: root.dark-mode ? "Switch to Light" : "Switch to Dark"; clicked => { root.toggle-theme(); } }
+                            VerticalLayout { alignment: center; Btn { label: root.dark-mode ? "Switch to Light" : "Switch to Dark"; clicked => { root.toggle-theme(); } } }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
                         HorizontalLayout {
-                            alignment: space-between;
+                            alignment: space-between; spacing: Theme.space-2;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 Text { text: "Command bar hotkey"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Stop hotkey: " + root.stop-hotkey; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; }
+                                Text { text: "Stop hotkey: " + root.stop-hotkey + " · Hotkey rebinding is not configurable yet."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
                             }
-                            SmallPill { label: root.bar-hotkey; bg: Theme.surface-bg; fg: Theme.text-primary; }
+                            VerticalLayout { alignment: center; SmallPill { label: root.bar-hotkey; bg: Theme.surface-bg; fg: Theme.text-primary; } }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
                         HorizontalLayout {
-                            alignment: space-between;
+                            alignment: space-between; spacing: Theme.space-2;
                             VerticalLayout {
-                                Text { text: "Data location"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: root.data-dir + " (private ACL)"; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; }
+                                horizontal-stretch: 1;
+                                Text { text: "Hosted screenshots"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: root.screenshot-consent-label; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
                             }
-                            SmallPill { label: "Start with Windows: " + (root.start-with-windows ? "On" : "Off"); }
+                            VerticalLayout { alignment: center; Btn { label: "Toggle consent"; clicked => { root.toggle-screenshot-consent(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "First-run setup"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Re-run provider selection, connection test, dry run, and consent."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; Btn { label: "Run setup wizard"; clicked => { root.open-setup-wizard(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Data location"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: root.data-dir + " (private ACL)"; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; SmallPill { label: "Start with Windows: Off (fixed)"; } }
                         }
                     }
                 }
@@ -642,24 +770,28 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         padding: Theme.space-4; spacing: Theme.space-2;
                         HorizontalLayout {
-                            alignment: space-between;
+                            alignment: space-between; spacing: Theme.space-2;
                             VerticalLayout {
+                                horizontal-stretch: 1;
                                 Text { text: "Permission mode"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
                                 Text {
                                     text: root.full-mode-active
                                         ? "Full mode is active. Risky actions run without confirmation prompts."
-                                        : "Ask mode (default): risky actions wait for your approval. Password typing is refused.";
-                                    color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs;
+                                        : (root.full-switch-allowed
+                                            ? "Ask mode (default): risky actions wait for your approval. Password typing is refused."
+                                            : "Ask mode (locked): physical-input hook unavailable, so Enable Full is disabled.");
+                                    color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
                                 }
                             }
-                            if (root.full-mode-active): Btn { label: "Switch to Ask"; danger: true; clicked => { root.switch-to-ask(); } }
-                            if (!root.full-mode-active): Btn { label: "Enable Full…"; clicked => { root.show-full-warning = true; } }
+                            if (root.full-mode-active): VerticalLayout { alignment: center; Btn { label: "Switch to Ask"; danger: true; clicked => { root.switch-to-ask(); } } }
+                            if (!root.full-mode-active): VerticalLayout { alignment: center; Btn { label: "Enable Full…"; enabled-btn: root.full-switch-allowed; clicked => { root.show-full-warning = true; } } }
                         }
 
                         Text {
                             text: "Remote or on-screen injected input may not be accepted for mode switches or approvals.";
-                            color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px;
+                            color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap;
                         }
+                        if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.danger-fg; font-size: 11px; wrap: word-wrap; }
 
                         if (root.show-full-warning): Rectangle {
                             border-radius: Theme.radius-sm; background: Theme.surface-bg; border-width: 1px; border-color: Theme.danger-fg;
@@ -672,7 +804,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: Theme.space-2; alignment: end;
                                     Btn { label: "Cancel"; clicked => { root.show-full-warning = false; root.cancel-enable-full(); } }
-                                    Btn { label: "Enable Full mode"; danger: true; clicked => { root.show-full-warning = false; root.confirm-enable-full(); } }
+                                    Btn { label: "Enable Full mode"; danger: true; enabled-btn: root.full-switch-allowed; clicked => { root.show-full-warning = false; root.confirm-enable-full(); } }
                                 }
                             }
                         }
@@ -682,7 +814,8 @@ export component MainWindow inherits Window {
                 // Visible Slint attribution required by LicenseRef-Slint-Royalty-free-2.0
                 Text {
                     text: "Built with Slint (LicenseRef-Slint-Royalty-free-2.0) · Aries (MIT OR Apache-2.0)";
-                    color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px;
+                    color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap;
+                }
                 }
             }
         }

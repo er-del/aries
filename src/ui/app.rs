@@ -1,20 +1,24 @@
 //! Real desktop UI launcher for `aries.exe` (`Command::Ui`).
 //! Wires together:
-//! - Slint `MainWindow` (real `config/models.toml`, real `CredManStore`, real `action_log-*.jsonl`, real `ui_memory.json`)
-//! - Dedicated hidden-at-startup `AriesSurfaceWindow` (Orb/Pill/Panel) opened on `Ctrl+Alt+Space`
+//! - Frameless, per-pixel transparent, always-on-top `surface_win32` (Orb/Pill/Panel)
+//!   opened on `Ctrl+Alt+Space` with cursor focused in the text box
+//! - Real command executor (`executor.rs`) running instant commands (`"open Notepad"`,
+//!   `"scroll down"`, `"minimize this"`, etc.) through `evaluate_permission_gate`,
+//!   restoring previous foreground focus before acting, and logging to `telemetry/action_log-*.jsonl`
+//! - Global `Ctrl+Alt+S` stop hotkey + `Stop` button + Tray `Stop`/`Pause`/`Resume`/`Quit`
+//! - Slint `MainWindow` (hides to tray on close; Quit lives in tray)
 //! - Real `ConfirmPromptWindow` connected to `physical_gate` (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`)
 //! - First-run `SetupWizardWindow` auto-launched when setup hasn't completed or been skipped
 //! - Real Win32 system tray (`platform_tray()`) with Aries icon & `Switch to Ask` (never `Switch to Full`)
-//! - Authenticated `test_provider_key_live` probe (off UI thread, checks real API key!)
-//! - Settings mode switch strictly enforcing real physical input via `physical_gate`
 
 use std::{
     cell::RefCell,
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -26,22 +30,25 @@ use slint::{ComponentHandle, ModelRc, VecModel};
 use crate::{
     config::credman::CredManStore,
     control::{
-        Action, Update,
         permission::{
-            ActionSource, GateDecision, PermissionMode,
-            authorize_full_mode_from_ui, evaluate_permission_gate, load_authorized_mode,
+            ActionSource, PermissionMode, authorize_full_mode_from_ui, load_authorized_mode,
             store_ask_mode, store_full_mode_consent,
         },
         physical_gate::{PHYSICAL_INPUT_WINDOW_MS, is_hook_active, is_recent_physical_input},
     },
     overlay::{PanelAction, hud_snapshot::set_full_mode_indicator, panel::QuickPanel},
+    telemetry::ActionOutcome,
     tray::platform_tray,
 };
 
 use super::{
-    AriesSurfaceWindow, ConfirmPromptWindow, DEFAULT_COMMAND_BAR_HOTKEY, MainTab, MainWindow,
-    SetupWizardWindow, SurfaceForm, SurfaceState,
+    ConfirmPromptWindow, DEFAULT_COMMAND_BAR_HOTKEY, DEFAULT_STOP_HOTKEY, MainTab, MainWindow,
+    SetupWizardWindow, SurfaceState,
     confirm::{ConfirmationController, TargetFingerprint},
+    executor::{
+        CommandOutcome, execute_surface_command, find_latest_telemetry_action_log, log_action,
+        release_all_modifiers,
+    },
     explain_hotkey_conflict,
     keys_vm::{
         KeyOpResult, has_provider_key, remove_provider_key, save_provider_key,
@@ -54,6 +61,7 @@ use super::{
         set_hosted_screenshot_consent,
     },
     state::UiPreferences,
+    surface_win32::{SurfaceEvent, SurfaceInit, SurfaceRecent, spawn_surface},
 };
 
 /// Read the active provider's real base URL and credential name from `config/models.toml`.
@@ -74,26 +82,41 @@ pub fn test_provider_http(provider_id: &str, toml_text: &str) -> Result<String, 
     test_provider_key_live(provider_id, toml_text, &store)
 }
 
-/// Read the real foreground window title on Windows without sending any input.
-pub fn read_foreground_window_summary() -> String {
+/// Capture `(hwnd, title)` for the real foreground window, ignoring Aries's own windows.
+pub fn capture_external_foreground() -> (Option<isize>, String) {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
-            return "No foreground window".into();
+            return (None, "No foreground window".into());
+        }
+        let raw = hwnd as isize;
+        if crate::desktop::win32::is_own_window_id(&format!("0x{:x}", raw as usize)) {
+            return (None, String::new());
         }
         let mut buf = [0u16; 256];
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len > 0 {
+        let title = if len > 0 {
             String::from_utf16_lossy(&buf[..len as usize])
         } else {
             "Untitled window".into()
-        }
+        };
+        (Some(raw), title)
     }
     #[cfg(not(windows))]
     {
-        "Foreground window unavailable".into()
+        (None, String::new())
+    }
+}
+
+/// Read the real foreground window title on Windows without sending any input.
+pub fn read_foreground_window_summary() -> String {
+    let (_, title) = capture_external_foreground();
+    if title.is_empty() {
+        "Active window".into()
+    } else {
+        title
     }
 }
 
@@ -101,7 +124,6 @@ pub fn read_foreground_window_summary() -> String {
 /// `control::physical_gate` can attest real physical vs injected input.
 #[cfg(windows)]
 fn start_physical_input_hooks(stop_flag: Arc<AtomicBool>) -> bool {
-    use std::sync::mpsc;
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
@@ -179,45 +201,66 @@ fn start_physical_input_hooks(stop_flag: Arc<AtomicBool>) -> bool {
 }
 
 #[cfg(windows)]
-fn start_global_bar_hotkey(
+fn start_global_hotkeys(
     hotkey: &str,
     stop_flag: Arc<AtomicBool>,
-    on_trigger: impl Fn() + Send + 'static,
+    on_bar: impl Fn() + Send + 'static,
+    on_stop: impl Fn() + Send + 'static,
 ) -> Option<String> {
-    use std::sync::mpsc;
     use windows_sys::Win32::UI::{
         Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey, VK_SPACE},
         WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY},
     };
 
-    const HOTKEY_ID: i32 = 0xA21E;
+    const HOTKEY_BAR_ID: i32 = 0xA21E;
+    const HOTKEY_STOP_ID: i32 = 0xA21F;
     let label = hotkey.to_string();
     let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
     let _ = thread::Builder::new()
         .name("aries-hotkey".into())
         .spawn(move || unsafe {
-            let ok = RegisterHotKey(
+            let bar_ok = RegisterHotKey(
                 std::ptr::null_mut(),
-                HOTKEY_ID,
+                HOTKEY_BAR_ID,
                 MOD_CONTROL | MOD_ALT,
                 u32::from(VK_SPACE),
             );
-            if ok == 0 {
+            let stop_ok = RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_STOP_ID,
+                MOD_CONTROL | MOD_ALT,
+                b'S' as u32,
+            );
+            if bar_ok == 0 {
+                if stop_ok != 0 {
+                    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_STOP_ID);
+                }
                 let _ = tx.send(Err(explain_hotkey_conflict(&label)));
                 return;
             }
-            let _ = tx.send(Ok(()));
+            let _ = tx.send(if stop_ok == 0 {
+                Err(explain_hotkey_conflict(DEFAULT_STOP_HOTKEY))
+            } else {
+                Ok(())
+            });
             let mut msg = MSG::default();
             while !stop_flag.load(Ordering::Relaxed) {
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
-                        on_trigger();
+                    if msg.message == WM_HOTKEY {
+                        if msg.wParam as i32 == HOTKEY_BAR_ID {
+                            on_bar();
+                        } else if msg.wParam as i32 == HOTKEY_STOP_ID {
+                            on_stop();
+                        }
                     }
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(12));
             }
-            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_BAR_ID);
+            if stop_ok != 0 {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_STOP_ID);
+            }
         });
 
     match rx.recv_timeout(Duration::from_secs(2)) {
@@ -227,84 +270,395 @@ fn start_global_bar_hotkey(
     }
 }
 
-fn find_latest_action_log(data_dir: &std::path::Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(data_dir).ok()?;
-    let mut logs: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("action_log-") && n.ends_with(".jsonl"))
-        })
-        .collect();
-    logs.sort();
-    logs.pop()
-}
-
 fn load_models_toml() -> String {
     std::fs::read_to_string("config/models.toml")
         .unwrap_or_else(|_| include_str!("../../config/models.toml").to_string())
 }
 
-/// Launch the real Aries desktop app (`MainWindow`, hidden `AriesSurfaceWindow`,
-/// `ConfirmPromptWindow`, first-run `SetupWizardWindow`, tray, global hotkey, and physical-input hooks).
+fn load_recent_surface_items(data_dir: &std::path::Path) -> Vec<SurfaceRecent> {
+    let Some(path) = find_latest_telemetry_action_log(data_dir) else {
+        return Vec::new();
+    };
+    let (rows, _) = load_action_log_file(&path, 8);
+    rows.into_iter()
+        .take(4)
+        .map(|r| {
+            let calls = if r.model_calls == 0 {
+                "0 calls"
+            } else {
+                "1 call"
+            };
+            SurfaceRecent {
+                title: r.action.to_string(),
+                meta: format!("{} · {} · {}", r.time, calls, r.source),
+                zero_calls: r.model_calls == 0,
+            }
+        })
+        .collect()
+}
+
+fn system_prefers_dark() -> bool {
+    #[cfg(windows)]
+    {
+        !crate::desktop::Win32Desktop::system_uses_light_theme()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn provider_meta(toml_text: &str, provider_id: &str) -> (String, String, bool) {
+    let val = toml::from_str::<toml::Value>(toml_text).ok();
+    let entry = val
+        .as_ref()
+        .and_then(|v| v.get("providers"))
+        .and_then(|p| p.get(provider_id));
+    let name = entry
+        .and_then(|e| e.get("display_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(provider_id)
+        .to_string();
+    let model = entry
+        .and_then(|e| e.get("default_model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("—")
+        .to_string();
+    let is_local = entry
+        .and_then(|e| e.get("hosting"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| h.eq_ignore_ascii_case("local"));
+    (name, model, is_local)
+}
+
+fn consent_status_label(consent: Option<bool>) -> &'static str {
+    match consent {
+        Some(true) => "Allowed for hosted providers",
+        Some(false) => "Declined — UI Automation text-only mode",
+        None => "Not set yet — text-only until you consent",
+    }
+}
+
+fn theme_choice_label(override_dark: Option<bool>) -> &'static str {
+    match override_dark {
+        None => "System (follows Windows)",
+        Some(true) => "Dark (manual override)",
+        Some(false) => "Light (manual override)",
+    }
+}
+
+fn build_provider_rows(toml_text: &str, active_id: &str) -> Vec<super::ProviderRow> {
+    let store = CredManStore::default();
+    let mut providers = load_providers_from_toml(toml_text, active_id);
+    for p in &mut providers {
+        if !p.is_local
+            && let Some((_, Some(cred_name))) = provider_base_url(toml_text, p.id.as_str())
+        {
+            p.key_configured = has_provider_key(&store, &cred_name);
+        }
+    }
+    providers
+}
+
+fn filter_activity_rows(rows: &[super::ActivityRow], filter: &str) -> Vec<super::ActivityRow> {
+    rows.iter()
+        .filter(|r| match filter {
+            "Allowed" => !r.is_blocked,
+            "Blocked" => r.is_blocked,
+            "ZeroCalls" => r.model_calls == 0,
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_setup_wizard(
+    initial_dark: bool,
+    toml_text: String,
+    prefs: Arc<Mutex<UiPreferences>>,
+    prefs_path: PathBuf,
+    ui_w: slint::Weak<MainWindow>,
+    active_provider_id: Arc<Mutex<String>>,
+    has_provider_ready: Arc<AtomicBool>,
+    #[cfg(windows)] surf_h: Option<super::surface_win32::SurfaceHandle>,
+) -> Result<SetupWizardWindow, slint::PlatformError> {
+    let sw = SetupWizardWindow::new()?;
+    sw.set_dark_mode(initial_dark);
+    let local = detect_local_endpoints();
+    let local_text = if local.is_empty() {
+        "No Ollama (11434) or LM Studio (1234) detected right now.".to_string()
+    } else {
+        let names: Vec<String> = local.iter().map(|(n, a)| format!("{n} at {a}")).collect();
+        format!("Detected: {}", names.join(", "))
+    };
+    sw.set_local_detected(local_text.into());
+
+    let sc = Arc::new(Mutex::new(SetupWizardController::default()));
+    let picked_id = Arc::new(Mutex::new(active_provider_id.lock().unwrap().clone()));
+
+    let sw_w = sw.as_weak();
+    let sc_p = sc.clone();
+    let pid_p = picked_id.clone();
+    let toml_p = toml_text.clone();
+    let pr_p = prefs.clone();
+    let pp_p = prefs_path.clone();
+    let ap_p = active_provider_id.clone();
+    let ui_p = ui_w.clone();
+    #[cfg(windows)]
+    let surf_p = surf_h.clone();
+    sw.on_pick_provider(move |id, is_local| {
+        let id_s = id.to_string();
+        sc_p.lock().unwrap().pick_provider(&id_s, is_local);
+        *pid_p.lock().unwrap() = id_s.clone();
+        *ap_p.lock().unwrap() = id_s.clone();
+        {
+            let mut p = pr_p.lock().unwrap();
+            p.active_provider = Some(id_s.clone());
+            let _ = p.save_to(&pp_p);
+        }
+        let (pname, pmodel, plocal) = provider_meta(&toml_p, &id_s);
+        if let Some(ui) = ui_p.upgrade() {
+            ui.set_active_provider_id(id_s.as_str().into());
+            ui.set_active_provider(pname.as_str().into());
+            ui.set_active_model(pmodel.as_str().into());
+            ui.set_active_is_local(plocal);
+            ui.set_providers(ModelRc::new(VecModel::from(build_provider_rows(&toml_p, &id_s))));
+        }
+        #[cfg(windows)]
+        if let Some(ref s) = surf_p {
+            s.set_model(pname.clone(), plocal);
+        }
+        if let Some(w) = sw_w.upgrade() {
+            w.set_selected_provider(pname.into());
+            w.set_step_index(if is_local { 3 } else { 2 });
+        }
+    });
+
+    let sw_w = sw.as_weak();
+    let pid_k = picked_id.clone();
+    let toml_k = toml_text.clone();
+    let ui_k = ui_w.clone();
+    let hpr_k = has_provider_ready.clone();
+    sw.on_save_key(move |raw| {
+        let raw_s = raw.to_string();
+        let pid = pid_k.lock().unwrap().clone();
+        let tc = toml_k.clone();
+        let w = sw_w.clone();
+        let ui_k = ui_k.clone();
+        let hpr_k = hpr_k.clone();
+        thread::spawn(move || {
+            let cred_name = provider_base_url(&tc, &pid)
+                .and_then(|(_, c)| c)
+                .unwrap_or_else(|| format!("{}_API_KEY", pid.to_ascii_uppercase()));
+            let store = CredManStore::default();
+            let msg = match save_provider_key(&store, &pid, &cred_name, &raw_s) {
+                KeyOpResult::Saved { masked, .. } => format!("Saved: {masked}"),
+                KeyOpResult::Rejected(r) => r.to_string(),
+                KeyOpResult::Failed(e) => e,
+                KeyOpResult::Removed { .. } => "Removed".into(),
+            };
+            let rows = build_provider_rows(&tc, &pid);
+            let ready = rows.iter().any(|p| p.key_configured || p.is_local);
+            hpr_k.store(ready, Ordering::Release);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = w.upgrade() {
+                    w.set_key_status(msg.into());
+                }
+                if let Some(ui) = ui_k.upgrade() {
+                    ui.set_providers(ModelRc::new(VecModel::from(rows)));
+                    ui.set_needs_setup(!ready);
+                }
+            });
+        });
+    });
+
+    let sw_w = sw.as_weak();
+    let pid_t = picked_id.clone();
+    let toml_sw = toml_text.clone();
+    sw.on_test_connection(move || {
+        let tc = toml_sw.clone();
+        let pid = pid_t.lock().unwrap().clone();
+        let w = sw_w.clone();
+        thread::spawn(move || {
+            let msg = match test_provider_http(&pid, &tc) {
+                Ok(ok) => ok,
+                Err(e) => e,
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(w) = w.upgrade() {
+                    w.set_test_result(msg.into());
+                }
+            });
+        });
+    });
+
+    let sw_w = sw.as_weak();
+    sw.on_run_dry_run(move || {
+        let fg = read_foreground_window_summary();
+        if let Some(w) = sw_w.upgrade() {
+            w.set_dry_run_action(
+                format!("Would observe & plan for \"{fg}\" (dry run — 0 inputs sent)").into(),
+            );
+            w.set_dry_run_target(fg.into());
+        }
+    });
+
+    let sw_w = sw.as_weak();
+    let pr_c = prefs.clone();
+    let pp_c = prefs_path.clone();
+    let ui_c = ui_w.clone();
+    sw.on_set_screenshot_consent(move |allow| {
+        set_hosted_screenshot_consent(Some(allow));
+        {
+            let mut p = pr_c.lock().unwrap();
+            p.hosted_screenshot_consent = Some(allow);
+            let _ = p.save_to(&pp_c);
+        }
+        if let Some(ui) = ui_c.upgrade() {
+            ui.set_screenshot_consent_label(consent_status_label(Some(allow)).into());
+        }
+        if let Some(w) = sw_w.upgrade() {
+            w.set_consent_notice(
+                if allow {
+                    "Screenshots allowed for hosted provider."
+                } else {
+                    screenshot_decline_notice()
+                }
+                .into(),
+            );
+            w.set_step_index(6);
+        }
+    });
+
+    let sw_w = sw.as_weak();
+    let pr_s = prefs.clone();
+    let pp_s = prefs_path.clone();
+    sw.on_skip_setup(move || {
+        let mut p = pr_s.lock().unwrap();
+        p.setup_skipped = true;
+        let _ = p.save_to(&pp_s);
+        drop(p);
+        if let Some(w) = sw_w.upgrade() {
+            let _ = w.hide();
+        }
+    });
+
+    let sw_w = sw.as_weak();
+    let pr_f = prefs.clone();
+    let pp_f = prefs_path.clone();
+    sw.on_finish_setup(move || {
+        let mut p = pr_f.lock().unwrap();
+        p.setup_completed = true;
+        p.setup_skipped = false;
+        let _ = p.save_to(&pp_f);
+        drop(p);
+        if let Some(w) = sw_w.upgrade() {
+            let _ = w.hide();
+        }
+    });
+
+    let _ = sw.show();
+    Ok(sw)
+}
+
+/// Launch the real Aries desktop app (`surface_win32` Orb/Pill/Panel, `MainWindow`,
+/// `ConfirmPromptWindow`, first-run `SetupWizardWindow`, tray, global hotkeys, and physical-input hooks).
 pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let trace = std::env::var_os("ARIES_UI_TRACE").is_some();
+    let tlog = |msg: &str| {
+        if trace {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "[aries-ui] {msg}");
+            let _ = std::io::stderr().flush();
+        }
+    };
+    tlog("launch_desktop_ui start");
     let prefs_path = UiPreferences::default_path();
-    let prefs = Rc::new(RefCell::new(UiPreferences::load_from(&prefs_path)));
+    let prefs = Arc::new(Mutex::new(UiPreferences::load_from(&prefs_path)));
     let data_dir = prefs_path
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
     // Apply persisted hosted-screenshot consent immediately before any model call.
-    set_hosted_screenshot_consent(prefs.borrow().hosted_screenshot_consent);
+    set_hosted_screenshot_consent(prefs.lock().unwrap().hosted_screenshot_consent);
 
     let initial_full = load_authorized_mode() == PermissionMode::Full;
     set_full_mode_indicator(initial_full);
+    let initial_dark = prefs
+        .lock()
+        .unwrap()
+        .dark_mode_override
+        .unwrap_or_else(system_prefers_dark);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let task_stop_flag = Arc::new(AtomicBool::new(false));
+    tlog("starting physical input hooks");
     #[cfg(windows)]
     let hooks_live = start_physical_input_hooks(stop_flag.clone());
     #[cfg(not(windows))]
     let hooks_live = false;
+    tlog(&format!("hooks_live={hooks_live}"));
 
     let toml_text = load_models_toml();
-    let store = CredManStore::default();
-    let mut providers = load_providers_from_toml(&toml_text, "gemini");
-    for p in &mut providers {
-        if !p.is_local
-            && let Some((_, Some(cred_name))) = provider_base_url(&toml_text, p.id.as_str())
-        {
-            p.key_configured = has_provider_key(&store, &cred_name);
-        }
-    }
+    let initial_provider_id = prefs
+        .lock()
+        .unwrap()
+        .active_provider
+        .clone()
+        .unwrap_or_else(|| "gemini".into());
+    let active_provider_id = Arc::new(Mutex::new(initial_provider_id.clone()));
+    let (init_pname, init_pmodel, init_plocal) = provider_meta(&toml_text, &initial_provider_id);
+    let providers = build_provider_rows(&toml_text, &initial_provider_id);
+    let has_provider_ready = Arc::new(AtomicBool::new(
+        providers.iter().any(|p| p.key_configured || p.is_local),
+    ));
+    tlog(&format!("providers loaded: {}", providers.len()));
 
-    let (activity, skipped) = find_latest_action_log(&data_dir)
-        .map(|p| load_action_log_file(&p, 100))
+    let (raw_activity, skipped) = find_latest_telemetry_action_log(&data_dir)
+        .map(|p| load_action_log_file(&p, 200))
         .unwrap_or_default();
+    let all_activity = Arc::new(Mutex::new(raw_activity.clone()));
+    let current_activity_filter = Arc::new(Mutex::new("All".to_string()));
 
     let memory_path = MemoryViewModel::default_store_path();
-    let memory_vm = Rc::new(RefCell::new(MemoryViewModel::load_from_file(&memory_path)));
+    let mut mem_loaded = MemoryViewModel::load_from_file(&memory_path);
+    mem_loaded.load_markdown_notes(&data_dir.join("memory"));
+    let memory_vm = Rc::new(RefCell::new(mem_loaded));
 
     let hotkey_label = prefs
-        .borrow()
+        .lock()
+        .unwrap()
         .command_bar_hotkey
         .clone()
         .unwrap_or_else(|| DEFAULT_COMMAND_BAR_HOTKEY.into());
 
+    tlog("creating MainWindow");
     // Main window
     let ui = MainWindow::new()?;
-    ui.set_dark_mode(prefs.borrow().dark_mode_override.unwrap_or(false));
-    ui.set_high_contrast(prefs.borrow().high_contrast);
-    ui.set_reduce_motion(prefs.borrow().reduce_motion);
+    tlog("MainWindow created");
+    ui.set_dark_mode(initial_dark);
+    ui.set_theme_choice(theme_choice_label(prefs.lock().unwrap().dark_mode_override).into());
+    ui.set_screenshot_consent_label(
+        consent_status_label(prefs.lock().unwrap().hosted_screenshot_consent).into(),
+    );
+    ui.set_high_contrast(prefs.lock().unwrap().high_contrast);
+    ui.set_reduce_motion(prefs.lock().unwrap().reduce_motion);
     ui.set_full_mode_active(initial_full);
+    ui.set_full_switch_allowed(hooks_live);
     ui.set_active_tab(MainTab::Home);
+    ui.set_active_provider_id(initial_provider_id.as_str().into());
+    ui.set_active_provider(init_pname.as_str().into());
+    ui.set_active_model(init_pmodel.as_str().into());
+    ui.set_active_is_local(init_plocal);
     ui.set_bar_hotkey(hotkey_label.as_str().into());
+    ui.set_stop_hotkey(DEFAULT_STOP_HOTKEY.into());
     ui.set_data_dir(data_dir.display().to_string().into());
     ui.set_skipped_log_lines(skipped as i32);
-    ui.set_needs_setup(!providers.iter().any(|p| p.key_configured || p.is_local));
+    ui.set_needs_setup(!has_provider_ready.load(Ordering::Relaxed));
     ui.set_providers(ModelRc::new(VecModel::from(providers)));
-    ui.set_activity_rows(ModelRc::new(VecModel::from(activity)));
+    ui.set_activity_rows(ModelRc::new(VecModel::from(raw_activity)));
     ui.set_memory_rows(ModelRc::new(VecModel::from(memory_vm.borrow().visible_rows())));
     if !hooks_live {
         ui.set_key_feedback(
@@ -312,102 +666,337 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         );
     }
 
-    // Dedicated hidden-at-startup Orb/Pill/Panel window opened by Ctrl+Alt+Space.
-    let surface = AriesSurfaceWindow::new()?;
-    surface.set_dark_mode(prefs.borrow().dark_mode_override.unwrap_or(false));
-    surface.set_full_mode(initial_full);
-    surface.set_form(SurfaceForm::Pill);
-    surface.set_state(SurfaceState::Idle);
-    surface.set_model_label("Gemini".into());
-    surface.set_model_is_local(false);
-
-    // Confirmation prompt (Ask mode)
-    let confirm = ConfirmPromptWindow::new()?;
-    confirm.set_dark_mode(prefs.borrow().dark_mode_override.unwrap_or(false));
-    let active_confirm: Rc<RefCell<Option<ConfirmationController>>> = Rc::new(RefCell::new(None));
-
-    // Surface submit -> run through real permission gate & open Confirmation Prompt if needed.
-    let surf_w = surface.as_weak();
-    let conf_w = confirm.as_weak();
-    let ac = active_confirm.clone();
-    surface.on_submit(move |raw_text| {
-        let text = raw_text.to_string();
-        let mode = load_authorized_mode();
-        let target_title = read_foreground_window_summary();
-        let update = Update::Ready(Action::Text(text.clone()));
-        let decision = evaluate_permission_gate(mode, &update, None, false);
-        match decision {
-            GateDecision::HardBlock(reason) => {
-                if let Some(s) = surf_w.upgrade() {
-                    s.set_state(SurfaceState::Failed);
-                    s.set_status_title("Blocked by safety policy".into());
-                    s.set_status_detail(format!("{reason:?}").into());
-                }
-            }
-            GateDecision::Confirm(category) => {
-                let target = TargetFingerprint {
-                    app: "Active window".into(),
-                    window_title: target_title.clone(),
-                    window_id: 0,
-                };
-                let ctrl = ConfirmationController::new(
-                    text,
-                    target,
-                    category,
-                    ActionSource::Operator,
-                    false,
-                    false,
-                );
-                *ac.borrow_mut() = Some(ctrl.clone());
-                if let Some(s) = surf_w.upgrade() {
-                    s.set_state(SurfaceState::WaitingConfirmation);
-                    s.set_status_title("Waiting for confirmation".into());
-                    s.set_status_detail("Review the confirmation window (Deny is focused).".into());
-                }
-                if let Some(c) = conf_w.upgrade() {
-                    c.set_action_summary(ctrl.action_summary.as_str().into());
-                    c.set_target_app(ctrl.target.app.as_str().into());
-                    c.set_target_window(ctrl.target.window_title.as_str().into());
-                    c.set_category_label(format!("{:?}", ctrl.category).into());
-                    c.set_requested_by(ctrl.source_label().into());
-                    c.set_remaining_seconds(ctrl.remaining_seconds as i32);
-                    c.set_decision_notice("".into());
-                    let _ = c.show();
-                    c.invoke_focus_deny();
-                }
-            }
-            GateDecision::Allow => {
-                if let Some(s) = surf_w.upgrade() {
-                    s.set_state(SurfaceState::Planning);
-                    s.set_status_title("Allowed by permission gate".into());
-                    s.set_status_detail(format!("Ready to dispatch for: {target_title}").into());
-                }
-            }
+    // Closing MainWindow hides to tray so Orb/Pill/Panel, hotkeys, and Quit stay alive.
+    let ui_hide = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(w) = ui_hide.upgrade() {
+            let _ = w.hide();
         }
+        slint::CloseRequestResponse::KeepWindowShown
     });
 
-    // Confirmation Allow once -> strictly verified by physical_gate!
+    tlog("creating ConfirmPromptWindow");
+    // Confirmation prompt (Ask mode)
+    let confirm = ConfirmPromptWindow::new()?;
+    confirm.set_dark_mode(initial_dark);
+    tlog("ConfirmPromptWindow created");
+    #[derive(Clone)]
+    struct PendingAction {
+        command_text: String,
+        target_hwnd: Option<isize>,
+        target_title: String,
+        controller: ConfirmationController,
+    }
+    let active_confirm: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
+
+    tlog("creating single system tray");
+    // Real Win32 system tray (single instance shared across surface & main callbacks).
+    let tray = platform_tray();
+    let _ = tray.update(QuickPanel {
+        active_route: Some(init_pname.clone()),
+        ..Default::default()
+    });
+    tlog("tray created; spawning frameless surface");
+
+    // Real frameless, transparent, always-on-top Orb/Pill/Panel window.
+    #[cfg(windows)]
+    let (surf_ev_tx, surf_ev_rx) = mpsc::channel::<SurfaceEvent>();
+    #[cfg(windows)]
+    let (init_orb_x, init_orb_y) = {
+        let p = prefs.lock().unwrap();
+        (p.orb_x, p.orb_y)
+    };
+    #[cfg(windows)]
+    let surface = spawn_surface(
+        SurfaceInit {
+            dark: initial_dark,
+            full_mode: initial_full,
+            model_label: init_pname.clone(),
+            model_is_local: init_plocal,
+            orb_x: init_orb_x,
+            orb_y: init_orb_y,
+            recents: load_recent_surface_items(&data_dir),
+        },
+        surf_ev_tx,
+    );
+    #[cfg(windows)]
+    tlog(&format!("spawn_surface returned some={}", surface.is_some()));
+    #[cfg(windows)]
+    if surface.is_none() {
+        ui.set_key_feedback(
+            "Could not start the floating Orb/Pill window. Check ARIES_UI_TRACE=1 for details."
+                .into(),
+        );
+    }
+
+    // Helper closure to refresh Activity & Panel recents from telemetry/
+    let refresh_activity = {
+        let ui_w = ui.as_weak();
+        let dd = data_dir.clone();
+        let aa = all_activity.clone();
+        let af = current_activity_filter.clone();
+        #[cfg(windows)]
+        let surf_h = surface.clone();
+        move || {
+            // Also keep Home Recent activity showing the latest 5 rows cleanly; Activity tab shows all 200.
+            let (rows, skipped) = find_latest_telemetry_action_log(&dd)
+                .map(|p| load_action_log_file(&p, 200))
+                .unwrap_or_default();
+            let filtered = {
+                let mut all = aa.lock().unwrap();
+                *all = rows;
+                let flt = af.lock().unwrap().clone();
+                filter_activity_rows(&all, &flt)
+            };
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_activity_rows(ModelRc::new(VecModel::from(filtered)));
+                ui.set_skipped_log_lines(skipped as i32);
+            }
+            #[cfg(windows)]
+            if let Some(ref s) = surf_h {
+                s.set_recents(load_recent_surface_items(&dd));
+            }
+        }
+    };
+
+    // Real Stop handler (used by Ctrl+Alt+S, Stop button, and Tray Stop)
+    let trigger_stop = {
+        let tsf = task_stop_flag.clone();
+        let dd = data_dir.clone();
+        #[cfg(windows)]
+        let surf_h = surface.clone();
+        let ui_w = ui.as_weak();
+        let refresh = refresh_activity.clone();
+        Arc::new(move || {
+            tsf.store(true, Ordering::Release);
+            release_all_modifiers();
+            let mode = load_authorized_mode();
+            log_action(
+                &dd,
+                ActionSource::Operator,
+                mode,
+                "stop",
+                "Ctrl+Alt+S / Stop",
+                None,
+                ActionOutcome::Stopped,
+                Some("Stopped by user".into()),
+            );
+            #[cfg(windows)]
+            if let Some(ref s) = surf_h {
+                s.set_status(
+                    SurfaceState::Stopped,
+                    "Stopped",
+                    "Cancelled immediately. Held keys released.",
+                );
+            }
+            let w = ui_w.clone();
+            let ref_fn = refresh.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.set_status_label("Stopped".into());
+                }
+                ref_fn();
+            });
+        })
+    };
+
+    // Real command dispatch worker
+    #[cfg(windows)]
+    let dispatch_cmd = {
+        let surf_h = surface.clone();
+        let conf_w = confirm.as_weak();
+        let ac = active_confirm.clone();
+        let dd = data_dir.clone();
+        let hk = hotkey_label.clone();
+        let tsf = task_stop_flag.clone();
+        let hpr = has_provider_ready.clone();
+        let refresh = refresh_activity.clone();
+        move |text: String, target_hwnd: Option<isize>, target_title: String, approved_once: bool| {
+            tsf.store(false, Ordering::Release);
+            if let Some(ref s) = surf_h {
+                s.set_status(SurfaceState::Acting, "Working…", &text);
+            }
+            let s_bg = surf_h.clone();
+            let c_bg = conf_w.clone();
+            let ac_bg = ac.clone();
+            let dd_bg = dd.clone();
+            let hk_bg = hk.clone();
+            let tsf_bg = tsf.clone();
+            let ready = hpr.load(Ordering::Relaxed);
+            let ref_bg = refresh.clone();
+            thread::spawn(move || {
+                let outcome = execute_surface_command(
+                    &text,
+                    target_hwnd,
+                    &target_title,
+                    &hk_bg,
+                    DEFAULT_STOP_HOTKEY,
+                    &dd_bg,
+                    &tsf_bg,
+                    approved_once,
+                    ready,
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    match outcome {
+                        CommandOutcome::Done { title, detail, .. } => {
+                            if let Some(ref s) = s_bg {
+                                s.set_status(SurfaceState::Done, title, detail);
+                            }
+                        }
+                        CommandOutcome::Failed { title, detail } => {
+                            if let Some(ref s) = s_bg {
+                                s.set_status(SurfaceState::Failed, title, detail);
+                            }
+                        }
+                        CommandOutcome::Stopped { title, detail } => {
+                            if let Some(ref s) = s_bg {
+                                s.set_status(SurfaceState::Stopped, title, detail);
+                            }
+                        }
+                        CommandOutcome::NeedsConfirmation {
+                            command_text,
+                            action_summary,
+                            category,
+                            target_app,
+                            target_window,
+                            target_hwnd,
+                        } => {
+                            let target = TargetFingerprint {
+                                app: target_app,
+                                window_title: target_window.clone(),
+                                window_id: target_hwnd.unwrap_or(0) as u64,
+                            };
+                            let ctrl = ConfirmationController::new(
+                                action_summary,
+                                target,
+                                category,
+                                ActionSource::Operator,
+                                false,
+                                false,
+                            );
+                            *ac_bg.lock().unwrap() = Some(PendingAction {
+                                command_text,
+                                target_hwnd,
+                                target_title: target_window,
+                                controller: ctrl.clone(),
+                            });
+                            if let Some(ref s) = s_bg {
+                                s.set_status(
+                                    SurfaceState::WaitingConfirmation,
+                                    "Waiting for confirmation",
+                                    "Review the confirmation window (Deny is focused).",
+                                );
+                            }
+                            if let Some(c) = c_bg.upgrade() {
+                                c.set_action_summary(ctrl.action_summary.as_str().into());
+                                c.set_target_app(ctrl.target.app.as_str().into());
+                                c.set_target_window(ctrl.target.window_title.as_str().into());
+                                c.set_category_label(format!("{:?}", ctrl.category).into());
+                                c.set_requested_by(ctrl.source_label().into());
+                                c.set_remaining_seconds(ctrl.remaining_seconds as i32);
+                                c.set_decision_notice("".into());
+                                let _ = c.show();
+                                c.invoke_focus_deny();
+                            }
+                        }
+                    }
+                    ref_bg();
+                });
+            });
+        }
+    };
+
+    // Process events coming back from the native surface thread
+    #[cfg(windows)]
+    {
+        let stop_ev = stop_flag.clone();
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let tstop = trigger_stop.clone();
+        let disp = dispatch_cmd.clone();
+        let tray_ev = tray.clone();
+        let surf_h = surface.clone();
+        let _ = thread::Builder::new()
+            .name("aries-surface-events".into())
+            .spawn(move || {
+                while !stop_ev.load(Ordering::Relaxed) {
+                    let Ok(ev) = surf_ev_rx.recv_timeout(Duration::from_millis(120)) else {
+                        continue;
+                    };
+                    let ui_w = ui_w.clone();
+                    let pr = pr.clone();
+                    let pp = pp.clone();
+                    let tstop = tstop.clone();
+                    let disp = disp.clone();
+                    let tray_ev = tray_ev.clone();
+                    let surf_h = surf_h.clone();
+                    let _ = slint::invoke_from_event_loop(move || match ev {
+                        SurfaceEvent::Submit {
+                            text,
+                            target_hwnd,
+                            target_title,
+                        } => disp(text, target_hwnd, target_title, false),
+                        SurfaceEvent::Stop => tstop(),
+                        SurfaceEvent::Resume => {
+                            if let Some(ref s) = surf_h {
+                                s.set_status(SurfaceState::Idle, "Ready", "");
+                            }
+                        }
+                        SurfaceEvent::SwitchToAsk => {
+                            let _ = store_ask_mode();
+                            set_full_mode_indicator(false);
+                            let _ = tray_ev.update(QuickPanel::default());
+                            if let Some(ui) = ui_w.upgrade() {
+                                ui.set_full_mode_active(false);
+                            }
+                            if let Some(ref s) = surf_h {
+                                s.set_full(false);
+                            }
+                        }
+                        SurfaceEvent::ToggleDark(dark) => {
+                            if let Some(ui) = ui_w.upgrade() {
+                                ui.set_dark_mode(dark);
+                            }
+                            let mut p = pr.lock().unwrap();
+                            p.dark_mode_override = Some(dark);
+                            let _ = p.save_to(&pp);
+                        }
+                        SurfaceEvent::OrbMoved { x, y } => {
+                            let mut p = pr.lock().unwrap();
+                            p.orb_x = Some(x);
+                            p.orb_y = Some(y);
+                            let _ = p.save_to(&pp);
+                        }
+                    });
+                }
+            });
+    }
+
+    // Confirmation Allow once -> strictly verified by physical_gate, then dispatches approved action!
     let conf_w = confirm.as_weak();
-    let surf_w = surface.as_weak();
     let ac = active_confirm.clone();
+    #[cfg(windows)]
+    let disp_conf = dispatch_cmd.clone();
     confirm.on_allow_once_clicked(move || {
-        let mut slot = ac.borrow_mut();
-        if let Some(ctrl) = slot.as_mut() {
+        let mut slot = ac.lock().unwrap();
+        if let Some(pending) = slot.as_mut() {
             let current = TargetFingerprint {
                 app: "Active window".into(),
-                window_title: read_foreground_window_summary(),
-                window_id: 0,
+                window_title: pending.target_title.clone(),
+                window_id: pending.target_hwnd.unwrap_or(0) as u64,
             };
-            match ctrl.try_allow_once_with_physical_gate(&current) {
+            match pending.controller.try_allow_once_with_physical_gate(&current) {
                 Ok(()) => {
+                    let cmd = pending.command_text.clone();
+                    let hwnd = pending.target_hwnd;
+                    let title = pending.target_title.clone();
+                    *slot = None;
                     if let Some(c) = conf_w.upgrade() {
                         let _ = c.hide();
                     }
-                    if let Some(s) = surf_w.upgrade() {
-                        s.set_state(SurfaceState::Done);
-                        s.set_status_title("Approved once".into());
-                        s.set_status_detail("Physical input verified.".into());
-                    }
+                    #[cfg(windows)]
+                    disp_conf(cmd, hwnd, title, true);
                 }
                 Err(err) => {
                     if let Some(c) = conf_w.upgrade() {
@@ -419,72 +1008,55 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     });
 
     let conf_w = confirm.as_weak();
-    let surf_w = surface.as_weak();
     let ac = active_confirm.clone();
+    #[cfg(windows)]
+    let surf_deny = surface.clone();
     confirm.on_deny_clicked(move || {
-        if let Some(ctrl) = ac.borrow_mut().as_mut() {
-            ctrl.deny_via_escape();
+        {
+            let mut slot = ac.lock().unwrap();
+            if let Some(pending) = slot.as_mut() {
+                pending.controller.deny_via_escape();
+            }
+            *slot = None;
         }
         if let Some(c) = conf_w.upgrade() {
             let _ = c.hide();
         }
-        if let Some(s) = surf_w.upgrade() {
-            s.set_state(SurfaceState::Stopped);
-            s.set_status_title("Denied".into());
-            s.set_status_detail("Action was denied.".into());
+        #[cfg(windows)]
+        if let Some(ref s) = surf_deny {
+            s.set_status(SurfaceState::Stopped, "Denied", "Action was denied.");
         }
     });
 
-    // Surface step-back (Esc: Panel -> Pill -> hide back to resting).
-    let surf_w = surface.as_weak();
-    surface.on_step_back(move || {
-        if let Some(s) = surf_w.upgrade() {
-            if s.get_form() == SurfaceForm::Panel {
-                s.set_form(SurfaceForm::Pill);
-            } else {
-                let _ = s.hide();
-            }
-        }
-    });
-
-    let surf_w = surface.as_weak();
-    surface.on_form_requested(move |f| {
-        if let Some(s) = surf_w.upgrade() {
-            s.set_form(f);
-        }
-    });
-
-    // Main window button opens the Pill surface.
-    let surf_w = surface.as_weak();
-    ui.on_open_command_bar(move || {
-        if let Some(s) = surf_w.upgrade() {
-            s.set_form(SurfaceForm::Pill);
-            let _ = s.show();
-        }
-    });
-
-    // Real Win32 system tray.
-    let tray = platform_tray();
-    let _ = tray.update(QuickPanel {
-        active_route: Some("Google Gemini".into()),
-        ..Default::default()
-    });
-
-    // Global Ctrl+Alt+Space hotkey -> opens the dedicated Orb/Pill/Panel surface!
+    // Main window button opens the Pill surface with input focused.
     #[cfg(windows)]
     {
-        let surf_w = surface.as_weak();
-        if let Some(conflict) = start_global_bar_hotkey(
+        let surf_open = surface.clone();
+        ui.on_open_command_bar(move || {
+            let (hwnd, title) = capture_external_foreground();
+            if let Some(ref s) = surf_open {
+                s.open_from_hotkey(hwnd, title);
+            }
+        });
+    }
+
+    // Global Ctrl+Alt+Space (open centered Pill with caret focused) & Ctrl+Alt+S (stop)!
+    tlog("registering global hotkeys");
+    #[cfg(windows)]
+    {
+        let surf_hk = surface.clone();
+        let stop_hk = trigger_stop.clone();
+        if let Some(conflict) = start_global_hotkeys(
             &hotkey_label,
             stop_flag.clone(),
             move || {
-                let surf_w = surf_w.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(s) = surf_w.upgrade() {
-                        s.set_form(SurfaceForm::Pill);
-                        let _ = s.show();
-                    }
-                });
+                let (hwnd, title) = capture_external_foreground();
+                if let Some(ref s) = surf_hk {
+                    s.open_from_hotkey(hwnd, title);
+                }
+            },
+            move || {
+                stop_hk();
             },
         ) {
             ui.set_key_feedback(conflict.into());
@@ -494,8 +1066,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     // Tray event loop
     let tray_for_loop = tray.clone();
     let ui_w = ui.as_weak();
-    let surf_w = surface.as_weak();
+    #[cfg(windows)]
+    let surf_tray = surface.clone();
     let stop_tray = stop_flag.clone();
+    let tstop_tray = trigger_stop.clone();
     let _ = thread::Builder::new()
         .name("aries-tray-events".into())
         .spawn(move || {
@@ -518,31 +1092,47 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             });
                         }
                         PanelAction::TogglePanel => {
-                            let w = surf_w.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(s) = w.upgrade() {
-                                    s.set_form(SurfaceForm::Pill);
-                                    let _ = s.show();
-                                }
-                            });
+                            #[cfg(windows)]
+                            if let Some(ref s) = surf_tray {
+                                let (hwnd, title) = capture_external_foreground();
+                                s.open_from_hotkey(hwnd, title);
+                            }
+                        }
+                        PanelAction::Pause => {
+                            tstop_tray();
+                        }
+                        PanelAction::Resume => {
+                            #[cfg(windows)]
+                            if let Some(ref s) = surf_tray {
+                                s.set_status(SurfaceState::Idle, "Ready", "");
+                            }
+                        }
+                        PanelAction::Stop => {
+                            tstop_tray();
                         }
                         PanelAction::SwitchToAsk => {
                             let _ = store_ask_mode();
                             set_full_mode_indicator(false);
                             let _ = tray_for_loop.update(QuickPanel::default());
                             let w = ui_w.clone();
-                            let sw = surf_w.clone();
+                            #[cfg(windows)]
+                            let sw = surf_tray.clone();
                             let _ = slint::invoke_from_event_loop(move || {
                                 if let Some(ui) = w.upgrade() {
                                     ui.set_full_mode_active(false);
                                 }
-                                if let Some(s) = sw.upgrade() {
-                                    s.set_full_mode(false);
+                                #[cfg(windows)]
+                                if let Some(ref s) = sw {
+                                    s.set_full(false);
                                 }
                             });
                         }
                         PanelAction::Quit => {
                             stop_tray.store(true, Ordering::Relaxed);
+                            #[cfg(windows)]
+                            if let Some(ref s) = surf_tray {
+                                s.quit();
+                            }
                             let _ = slint::quit_event_loop();
                             break;
                         }
@@ -607,27 +1197,141 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
-    // Save/remove API key in real Windows Credential Manager (off UI thread).
+    // Activity filter buttons (All / Allowed / Blocked / 0 calls)
+    {
+        let aa = all_activity.clone();
+        let af = current_activity_filter.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_activity_filter(move |filter| {
+            let f = filter.to_string();
+            *af.lock().unwrap() = f.clone();
+            let filtered = filter_activity_rows(&aa.lock().unwrap(), &f);
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_activity_filter(filter);
+                ui.set_activity_rows(ModelRc::new(VecModel::from(filtered)));
+            }
+        });
+    }
+
+    // Memory Edit (inline edit bar -> clears verified=false and saves ui_memory.json)
+    {
+        let mem_e = memory_vm.clone();
+        let ui_w = ui.as_weak();
+        ui.on_edit_memory(move |id| {
+            let id_s = id.to_string();
+            if id_s.starts_with("md:") {
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.set_key_feedback(
+                        "Notes from memory/*.md are read-only here; edit them directly or save new UI entries."
+                            .into(),
+                    );
+                }
+                return;
+            }
+            if let Some((phrase, summary)) = mem_e.borrow().get_entry(&id_s)
+                && let Some(ui) = ui_w.upgrade()
+            {
+                ui.set_editing_memory_id(id);
+                ui.set_edit_phrase_draft(phrase.into());
+                ui.set_edit_summary_draft(summary.into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_cancel_edit_memory(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_editing_memory_id("".into());
+            }
+        });
+    }
+    {
+        let mem_se = memory_vm.clone();
+        let mp = memory_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_save_edit_memory(move |id, phrase, summary| {
+            let mut vm = mem_se.borrow_mut();
+            let res = vm.edit_entry(id.as_str(), phrase.as_str(), summary.as_str());
+            if let Some(ui) = ui_w.upgrade() {
+                match res {
+                    Ok(()) => {
+                        let _ = vm.save_to_file(&mp);
+                        ui.set_editing_memory_id("".into());
+                        ui.set_memory_rows(ModelRc::new(VecModel::from(vm.visible_rows())));
+                        ui.set_key_feedback(
+                            "Updated entry and cleared Verified status (must re-verify before reuse)."
+                                .into(),
+                        );
+                    }
+                    Err(msg) => ui.set_key_feedback(msg.into()),
+                }
+            }
+        });
+    }
+
+    // Select active provider (persisted in ui_state.json and synced to surface)
+    {
+        let toml_sel = toml_text.clone();
+        let ap_sel = active_provider_id.clone();
+        let pr_sel = prefs.clone();
+        let pp_sel = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        #[cfg(windows)]
+        let surf_sel = surface.clone();
+        ui.on_select_provider(move |provider_id| {
+            let id = provider_id.to_string();
+            *ap_sel.lock().unwrap() = id.clone();
+            {
+                let mut p = pr_sel.lock().unwrap();
+                p.active_provider = Some(id.clone());
+                let _ = p.save_to(&pp_sel);
+            }
+            let (pname, pmodel, plocal) = provider_meta(&toml_sel, &id);
+            let rows = build_provider_rows(&toml_sel, &id);
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_active_provider_id(id.as_str().into());
+                ui.set_active_provider(pname.as_str().into());
+                ui.set_active_model(pmodel.as_str().into());
+                ui.set_active_is_local(plocal);
+                ui.set_providers(ModelRc::new(VecModel::from(rows)));
+                ui.set_key_feedback(format!("Active provider switched to {pname}.").into());
+            }
+            #[cfg(windows)]
+            if let Some(ref s) = surf_sel {
+                s.set_model(pname, plocal);
+            }
+        });
+    }
+
+    // Save/remove API key in real Windows Credential Manager (off UI thread, dynamic provider!).
     let toml_save = toml_text.clone();
     let ui_w = ui.as_weak();
-    ui.on_save_provider_key(move |_provider, raw_key| {
+    let hpr_save = has_provider_ready.clone();
+    ui.on_save_provider_key(move |provider, raw_key| {
         let toml_c = toml_save.clone();
+        let pid = provider.to_string();
         let raw = raw_key.to_string();
         let w = ui_w.clone();
+        let hpr = hpr_save.clone();
         thread::spawn(move || {
-            let cred_name = provider_base_url(&toml_c, "gemini")
+            let cred_name = provider_base_url(&toml_c, &pid)
                 .and_then(|(_, c)| c)
-                .unwrap_or_else(|| "GEMINI_API_KEY".into());
+                .unwrap_or_else(|| format!("{}_API_KEY", pid.to_ascii_uppercase()));
             let store = CredManStore::default();
-            let msg = match save_provider_key(&store, "gemini", &cred_name, &raw) {
-                KeyOpResult::Saved { masked, .. } => format!("Saved: {masked}"),
+            let msg = match save_provider_key(&store, &pid, &cred_name, &raw) {
+                KeyOpResult::Saved { masked, .. } => format!("Saved for {pid}: {masked}"),
                 KeyOpResult::Rejected(r) => r.to_string(),
                 KeyOpResult::Failed(e) => e,
                 KeyOpResult::Removed { .. } => "Removed".into(),
             };
+            let rows = build_provider_rows(&toml_c, &pid);
+            let ready = rows.iter().any(|p| p.key_configured || p.is_local);
+            hpr.store(ready, Ordering::Release);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = w.upgrade() {
                     ui.set_key_feedback(msg.into());
+                    ui.set_providers(ModelRc::new(VecModel::from(rows)));
+                    ui.set_needs_setup(!ready);
                 }
             });
         });
@@ -635,22 +1339,32 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
 
     let toml_rm = toml_text.clone();
     let ui_w = ui.as_weak();
-    ui.on_remove_provider_key(move |_provider| {
+    let hpr_rm = has_provider_ready.clone();
+    ui.on_remove_provider_key(move |provider| {
         let toml_c = toml_rm.clone();
+        let pid = provider.to_string();
         let w = ui_w.clone();
+        let hpr = hpr_rm.clone();
         thread::spawn(move || {
-            let cred_name = provider_base_url(&toml_c, "gemini")
+            let cred_name = provider_base_url(&toml_c, &pid)
                 .and_then(|(_, c)| c)
-                .unwrap_or_else(|| "GEMINI_API_KEY".into());
+                .unwrap_or_else(|| format!("{}_API_KEY", pid.to_ascii_uppercase()));
             let store = CredManStore::default();
-            let msg = match remove_provider_key(&store, "gemini", &cred_name) {
-                KeyOpResult::Removed { .. } => "Removed key from Credential Manager.".into(),
+            let msg = match remove_provider_key(&store, &pid, &cred_name) {
+                KeyOpResult::Removed { .. } => {
+                    format!("Removed {pid} key from Credential Manager.")
+                }
                 KeyOpResult::Failed(e) => e,
                 _ => "Done.".into(),
             };
+            let rows = build_provider_rows(&toml_c, &pid);
+            let ready = rows.iter().any(|p| p.key_configured || p.is_local);
+            hpr.store(ready, Ordering::Release);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = w.upgrade() {
                     ui.set_key_feedback(msg.into());
+                    ui.set_providers(ModelRc::new(VecModel::from(rows)));
+                    ui.set_needs_setup(!ready);
                 }
             });
         });
@@ -676,26 +1390,51 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     });
 
-    // Theme toggle + persist.
+    // Theme toggle + persist (synced to floating surface).
     let ui_w = ui.as_weak();
-    let surf_w = surface.as_weak();
+    #[cfg(windows)]
+    let surf_th = surface.clone();
     let pr = prefs.clone();
     let pp = prefs_path.clone();
     ui.on_toggle_theme(move || {
         if let Some(ui) = ui_w.upgrade() {
             let dark = !ui.get_dark_mode();
             ui.set_dark_mode(dark);
-            if let Some(s) = surf_w.upgrade() {
-                s.set_dark_mode(dark);
+            ui.set_theme_choice(theme_choice_label(Some(dark)).into());
+            #[cfg(windows)]
+            if let Some(ref s) = surf_th {
+                s.set_dark(dark);
             }
-            pr.borrow_mut().dark_mode_override = Some(dark);
-            let _ = pr.borrow().save_to(&pp);
+            let mut p = pr.lock().unwrap();
+            p.dark_mode_override = Some(dark);
+            let _ = p.save_to(&pp);
         }
     });
 
+    // Hosted-screenshot consent toggle in Settings
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_screenshot_consent(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                let new_val = !p.hosted_screenshot_consent.unwrap_or(false);
+                p.hosted_screenshot_consent = Some(new_val);
+                let _ = p.save_to(&pp);
+                new_val
+            };
+            set_hosted_screenshot_consent(Some(next));
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_screenshot_consent_label(consent_status_label(Some(next)).into());
+            }
+        });
+    }
+
     // Switch back to Ask (always allowed).
     let ui_w = ui.as_weak();
-    let surf_w = surface.as_weak();
+    #[cfg(windows)]
+    let surf_ask = surface.clone();
     let tray_ask = tray.clone();
     ui.on_switch_to_ask(move || {
         let _ = store_ask_mode();
@@ -705,14 +1444,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             ui.set_full_mode_active(false);
             ui.set_key_feedback("Switched back to Ask mode.".into());
         }
-        if let Some(s) = surf_w.upgrade() {
-            s.set_full_mode(false);
+        #[cfg(windows)]
+        if let Some(ref s) = surf_ask {
+            s.set_full(false);
         }
     });
 
     // Enable Full mode — strictly gated by real physical-input attestation!
     let ui_w = ui.as_weak();
-    let surf_w = surface.as_weak();
+    #[cfg(windows)]
+    let surf_full = surface.clone();
     let tray_full = tray.clone();
     ui.on_confirm_enable_full(move || {
         let physical_ok = is_hook_active() && is_recent_physical_input(PHYSICAL_INPUT_WINDOW_MS);
@@ -738,8 +1479,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             .into(),
                     );
                 }
-                if let Some(s) = surf_w.upgrade() {
-                    s.set_full_mode(true);
+                #[cfg(windows)]
+                if let Some(ref s) = surf_full {
+                    s.set_full(true);
                 }
             }
             Err(e) => {
@@ -750,124 +1492,64 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
-    // Auto-launch SetupWizardWindow on first run.
-    let should_run_setup = !prefs.borrow().setup_completed && !prefs.borrow().setup_skipped;
-    let setup_win = if should_run_setup {
-        let sw = SetupWizardWindow::new()?;
-        sw.set_dark_mode(prefs.borrow().dark_mode_override.unwrap_or(false));
-        let local = detect_local_endpoints();
-        let local_text = if local.is_empty() {
-            "No Ollama (11434) or LM Studio (1234) detected right now.".to_string()
-        } else {
-            let names: Vec<String> = local.iter().map(|(n, a)| format!("{n} at {a}")).collect();
-            format!("Detected: {}", names.join(", "))
-        };
-        sw.set_local_detected(local_text.into());
-
-        let sc = Rc::new(RefCell::new(SetupWizardController::default()));
-        let sw_w = sw.as_weak();
-        let sc_p = sc.clone();
-        sw.on_pick_provider(move |id, is_local| {
-            sc_p.borrow_mut().pick_provider(id.as_str(), is_local);
-            if let Some(w) = sw_w.upgrade() {
-                w.set_selected_provider(if id == "gemini" { "Google Gemini" } else { "Local" }.into());
-                w.set_step_index(if is_local { 3 } else { 2 });
-            }
-        });
-
-        let sw_w = sw.as_weak();
-        sw.on_save_key(move |raw| {
-            let store = CredManStore::default();
-            let msg = match save_provider_key(&store, "gemini", "GEMINI_API_KEY", raw.as_str()) {
-                KeyOpResult::Saved { masked, .. } => format!("Saved: {masked}"),
-                KeyOpResult::Rejected(r) => r.to_string(),
-                KeyOpResult::Failed(e) => e,
-                KeyOpResult::Removed { .. } => "Removed".into(),
-            };
-            if let Some(w) = sw_w.upgrade() {
-                w.set_key_status(msg.into());
-            }
-        });
-
-        let sw_w = sw.as_weak();
-        let toml_sw = toml_text.clone();
-        sw.on_test_connection(move || {
-            let tc = toml_sw.clone();
-            let w = sw_w.clone();
-            thread::spawn(move || {
-                let msg = match test_provider_http("gemini", &tc) {
-                    Ok(ok) => ok,
-                    Err(e) => e,
-                };
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = w.upgrade() {
-                        w.set_test_result(msg.into());
-                    }
-                });
-            });
-        });
-
-        let sw_w = sw.as_weak();
-        sw.on_run_dry_run(move || {
-            let fg = read_foreground_window_summary();
-            if let Some(w) = sw_w.upgrade() {
-                w.set_dry_run_action("Dry run observed foreground window (0 inputs sent)".into());
-                w.set_dry_run_target(fg.into());
-            }
-        });
-
-        let sw_w = sw.as_weak();
-        let pr_c = prefs.clone();
-        let pp_c = prefs_path.clone();
-        sw.on_set_screenshot_consent(move |allow| {
-            set_hosted_screenshot_consent(Some(allow));
-            pr_c.borrow_mut().hosted_screenshot_consent = Some(allow);
-            let _ = pr_c.borrow().save_to(&pp_c);
-            if let Some(w) = sw_w.upgrade() {
-                w.set_consent_notice(
-                    if allow {
-                        "Screenshots allowed for hosted provider."
-                    } else {
-                        screenshot_decline_notice()
-                    }
-                    .into(),
-                );
-                w.set_step_index(6);
-            }
-        });
-
-        let sw_w = sw.as_weak();
-        let pr_s = prefs.clone();
-        let pp_s = prefs_path.clone();
-        sw.on_skip_setup(move || {
-            pr_s.borrow_mut().setup_skipped = true;
-            let _ = pr_s.borrow().save_to(&pp_s);
-            if let Some(w) = sw_w.upgrade() {
-                let _ = w.hide();
-            }
-        });
-
-        let sw_w = sw.as_weak();
-        let pr_f = prefs.clone();
-        let pp_f = prefs_path.clone();
-        sw.on_finish_setup(move || {
-            pr_f.borrow_mut().setup_completed = true;
-            pr_f.borrow_mut().setup_skipped = false;
-            let _ = pr_f.borrow().save_to(&pp_f);
-            if let Some(w) = sw_w.upgrade() {
-                let _ = w.hide();
-            }
-        });
-
-        let _ = sw.show();
-        Some(sw)
-    } else {
-        None
+    // Auto-launch SetupWizardWindow on first run, and allow re-opening from Settings.
+    let setup_slot: Rc<RefCell<Option<SetupWizardWindow>>> = Rc::new(RefCell::new(None));
+    let should_run_setup = {
+        let p = prefs.lock().unwrap();
+        !p.setup_completed && !p.setup_skipped
     };
+    if should_run_setup
+        && let Ok(sw) = spawn_setup_wizard(
+            initial_dark,
+            toml_text.clone(),
+            prefs.clone(),
+            prefs_path.clone(),
+            ui.as_weak(),
+            active_provider_id.clone(),
+            has_provider_ready.clone(),
+            #[cfg(windows)]
+            surface.clone(),
+        )
+    {
+        *setup_slot.borrow_mut() = Some(sw);
+    }
+    {
+        let slot = setup_slot.clone();
+        let tc = toml_text.clone();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        let ap = active_provider_id.clone();
+        let hpr = has_provider_ready.clone();
+        #[cfg(windows)]
+        let surf_sw = surface.clone();
+        ui.on_open_setup_wizard(move || {
+            let dark = ui_w.upgrade().is_some_and(|u| u.get_dark_mode());
+            if let Ok(sw) = spawn_setup_wizard(
+                dark,
+                tc.clone(),
+                pr.clone(),
+                pp.clone(),
+                ui_w.clone(),
+                ap.clone(),
+                hpr.clone(),
+                #[cfg(windows)]
+                surf_sw.clone(),
+            ) {
+                *slot.borrow_mut() = Some(sw);
+            }
+        });
+    }
 
-    let _keep_setup_alive = setup_win;
-    ui.run()?;
+    tlog("entering event loop (run_event_loop_until_quit)");
+    let _keep_setup_alive = setup_slot;
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
     stop_flag.store(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    if let Some(ref s) = surface {
+        s.quit();
+    }
     Ok(())
 }
 

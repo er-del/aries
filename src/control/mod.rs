@@ -18,7 +18,7 @@ mod hold;
 mod instant;
 mod lineage;
 mod motion;
-mod native;
+pub(crate) mod native;
 mod owner;
 pub mod permission;
 pub mod physical_gate;

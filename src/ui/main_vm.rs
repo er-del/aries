@@ -226,6 +226,7 @@ mod tests {
                 action_summary: "Direct wheel down on active tab".into(),
                 verified: true,
                 uses: 14,
+                read_only: false,
             },
             MemoryRow {
                 id: "m2".into(),
@@ -233,6 +234,7 @@ mod tests {
                 action_summary: "Click Export button (edited)".into(),
                 verified: false,
                 uses: 3,
+                read_only: false,
             },
         ];
 

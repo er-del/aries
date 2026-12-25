@@ -506,6 +506,28 @@ mod native {
         send(unicode_pairs(ch, &mut [INPUT::default(); 4]))
     }
 
+    pub(crate) fn release_all_modifiers() {
+        let inputs = [
+            keyboard(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+            keyboard(VK_MENU, 0, KEYEVENTF_KEYUP),
+            keyboard(VK_SHIFT, 0, KEYEVENTF_KEYUP),
+            keyboard(VK_LWIN, 0, KEYEVENTF_KEYUP),
+            keyboard(VK_RWIN, 0, KEYEVENTF_KEYUP),
+        ];
+        let _ = send(&inputs);
+    }
+
+    pub(crate) fn send_vk_chord(vks: &[u16]) -> Result<(), DesktopError> {
+        let mut inputs = Vec::with_capacity(vks.len() * 2);
+        for &vk in vks {
+            inputs.push(keyboard(vk, 0, 0));
+        }
+        for &vk in vks.iter().rev() {
+            inputs.push(keyboard(vk, 0, KEYEVENTF_KEYUP));
+        }
+        send(&inputs)
+    }
+
     fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
         let mut written = 0;
         for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
