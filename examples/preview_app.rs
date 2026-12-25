@@ -1,7 +1,8 @@
-//! Preview launcher for Phase 5 Step 3: Main Window, Confirmation Prompt, and Tray.
+//! Preview launcher for Phase 5 Steps 3 & 4: Main Window, Setup Wizard, Confirmation Prompt, and Tray.
 //!
 //! Usage:
 //!   cargo run --example preview_app -- main
+//!   cargo run --example preview_app -- setup
 //!   cargo run --example preview_app -- confirm
 //!   cargo run --example preview_app -- confirm --password-refused
 //!   cargo run --example preview_app -- tray
@@ -36,10 +37,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match mode.as_str() {
         "main" => run_main(dark, full),
+        "setup" => run_setup(dark),
         "confirm" => run_confirm(dark, pw_refused),
         "tray" => run_tray(full),
         other => {
-            eprintln!("Unknown preview '{other}'. Choose: main | confirm | tray");
+            eprintln!("Unknown preview '{other}'. Choose: main | setup | confirm | tray");
             std::process::exit(2);
         }
     }
@@ -105,6 +107,128 @@ fn run_main(dark: bool, full: bool) -> Result<(), Box<dyn std::error::Error>> {
         set_full_mode_indicator(false);
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_full_mode_active(false);
+        }
+    });
+
+    ui.run()?;
+    Ok(())
+}
+
+fn run_setup(dark: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use aries::{
+        config::credman::CredManStore,
+        desktop::FakeDesktop,
+        ui::{
+            SetupWizardWindow,
+            keys_vm::{KeyOpResult, save_provider_key},
+            setup::{
+                SetupWizardController, detect_local_endpoints, run_dry_run_on_fake,
+                screenshot_decline_notice,
+            },
+        },
+    };
+
+    let local = detect_local_endpoints();
+    let local_text = if local.is_empty() {
+        "No Ollama (11434) or LM Studio (1234) detected right now.".to_string()
+    } else {
+        let names: Vec<String> = local
+            .iter()
+            .map(|(n, a)| format!("{n} at {a}"))
+            .collect();
+        format!("Detected: {}", names.join(", "))
+    };
+    println!("First-run Setup Wizard preview:");
+    println!("  Local detection: {local_text}");
+    println!("  Keys save to real Windows Credential Manager (never printed or logged).");
+    println!("  Dry run uses FakeDesktop and guarantees 0 inputs sent.");
+
+    let ctrl = std::rc::Rc::new(std::cell::RefCell::new(SetupWizardController::default()));
+    let ui = SetupWizardWindow::new()?;
+    ui.set_dark_mode(dark);
+    ui.set_local_detected(local_text.into());
+
+    let ui_weak = ui.as_weak();
+    let ctrl_p = ctrl.clone();
+    ui.on_pick_provider(move |id, is_local| {
+        ctrl_p.borrow_mut().pick_provider(id.as_str(), is_local);
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_selected_provider(
+                if id == "gemini" {
+                    "Google Gemini"
+                } else {
+                    "Local (Ollama / LM Studio)"
+                }
+                .into(),
+            );
+            ui.set_step_index(if is_local { 3 } else { 2 });
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_save_key(move |raw| {
+        let store = CredManStore::default();
+        let msg = match save_provider_key(&store, "gemini", "GEMINI_API_KEY", raw.as_str()) {
+            KeyOpResult::Saved { masked, .. } => format!("Saved: {masked}"),
+            KeyOpResult::Rejected(r) => r.to_string(),
+            KeyOpResult::Failed(e) => e,
+            KeyOpResult::Removed { .. } => "Removed".into(),
+        };
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_key_status(msg.into());
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_test_connection(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_test_result(
+                "Offline preview: live provider ping connects in Step 5 daemon wiring.".into(),
+            );
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_run_dry_run(move || {
+        let desktop = FakeDesktop::new();
+        let plan = run_dry_run_on_fake(&desktop, "Open Notepad and draft a note");
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_dry_run_action(plan.intended_action.into());
+            ui.set_dry_run_target(plan.target_summary.into());
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_c = ctrl.clone();
+    ui.on_set_screenshot_consent(move |allow| {
+        ctrl_c.borrow_mut().set_screenshot_consent(allow);
+        if let Some(ui) = ui_weak.upgrade() {
+            if allow {
+                ui.set_consent_notice("Allowed screenshots for the selected hosted provider.".into());
+            } else {
+                ui.set_consent_notice(screenshot_decline_notice().into());
+            }
+            ui.set_step_index(6);
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_s = ctrl.clone();
+    ui.on_skip_setup(move || {
+        ctrl_s.borrow_mut().skip();
+        println!("Setup skipped — can resume from the same step later.");
+        if let Some(ui) = ui_weak.upgrade() {
+            let _ = ui.hide();
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let ctrl_f = ctrl.clone();
+    ui.on_finish_setup(move || {
+        ctrl_f.borrow_mut().finish();
+        println!("Setup finished.");
+        if let Some(ui) = ui_weak.upgrade() {
+            let _ = ui.hide();
         }
     });
 

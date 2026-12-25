@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=ui/aries_surface.slint");
     println!("cargo:rerun-if-changed=ui/main_window.slint");
     println!("cargo:rerun-if-changed=ui/confirm_prompt.slint");
+    println!("cargo:rerun-if-changed=ui/setup_wizard.slint");
     println!("cargo:rerun-if-changed=assets/aries.svg");
     println!("cargo:rerun-if-changed=assets/ui/icons");
     println!("cargo:rerun-if-changed=assets/ui/cursor");

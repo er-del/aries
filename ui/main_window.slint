@@ -166,6 +166,9 @@ export component MainWindow inherits Window {
     in-out property <bool> start-with-windows: false;
     in-out property <string> theme-choice: "System";
     in-out property <string> memory-search: "";
+    in-out property <string> api-key-draft: "";
+    in-out property <string> key-feedback: "";
+    in-out property <string> pending-delete-id: "";
     in-out property <string> activity-filter: "All";
     in-out property <int> skipped-log-lines: 0;
     in-out property <bool> show-full-warning: false;
@@ -178,8 +181,13 @@ export component MainWindow inherits Window {
     callback open-command-bar();
     callback test-provider(string);
     callback select-provider(string);
+    callback save-provider-key(string, string);
+    callback remove-provider-key(string);
     callback edit-memory(string);
     callback delete-memory(string);
+    callback confirm-delete-memory(string);
+    callback cancel-delete-memory();
+    callback memory-search-changed(string);
     callback export-memory();
     callback set-activity-filter(string);
     callback switch-to-ask();
@@ -360,6 +368,50 @@ export component MainWindow inherits Window {
                 Text { text: "Models & Providers"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
                 Text { text: "Loaded from config/models.toml. Keys are stored masked in Windows Credential Manager."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; }
 
+                // Masked API key entry for the active hosted provider
+                Rectangle {
+                    border-radius: Theme.radius-md;
+                    background: Theme.surface-subtle;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    HorizontalLayout {
+                        padding: Theme.space-3; spacing: Theme.space-2;
+                        Rectangle {
+                            horizontal-stretch: 1; height: 34px; border-radius: Theme.radius-sm;
+                            background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
+                            TextInput {
+                                x: 10px; width: parent.width - 20px; height: parent.height;
+                                text <=> root.api-key-draft;
+                                input-type: password;
+                                color: Theme.text-primary;
+                                font-family: Theme.font-family; font-size: Theme.font-xs;
+                                vertical-alignment: center;
+                                accessible-label: "API key for active provider";
+                            }
+                            if (root.api-key-draft == ""): Text {
+                                x: 10px; text: "Paste API key for active provider (masked, never logged)…";
+                                color: Theme.text-muted; font-size: Theme.font-xs;
+                                vertical-alignment: center; height: parent.height;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Btn {
+                                label: "Save key"; primary: true;
+                                clicked => {
+                                    root.save-provider-key(root.active-provider, root.api-key-draft);
+                                    root.api-key-draft = "";
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Btn { label: "Remove"; danger: true; clicked => { root.remove-provider-key(root.active-provider); } }
+                        }
+                    }
+                }
+                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; }
+
                 if (root.providers.length == 0): Text { text: "No providers loaded from config/models.toml."; color: Theme.text-muted; font-size: Theme.font-sm; }
 
                 for p in root.providers: Rectangle {
@@ -411,6 +463,39 @@ export component MainWindow inherits Window {
                         padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: 8px;
                         VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/lock.svg"); width: 14px; height: 14px; colorize: Theme.info-fg; } }
                         Text { text: "Password-field text and secrets are never saved in Memory."; color: Theme.info-fg; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
+                    }
+                }
+
+                // Search bar
+                Rectangle {
+                    height: 36px; border-radius: Theme.radius-sm;
+                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-strong;
+                    TextInput {
+                        x: 12px; width: parent.width - 24px; height: parent.height;
+                        text <=> root.memory-search;
+                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs;
+                        vertical-alignment: center;
+                        accessible-label: "Search saved memory";
+                        edited => { root.memory-search-changed(self.text); }
+                    }
+                    if (root.memory-search == ""): Text {
+                        x: 12px; text: "Search phrases or actions…";
+                        color: Theme.text-muted; font-size: Theme.font-xs;
+                        vertical-alignment: center; height: parent.height;
+                    }
+                }
+
+                // Confirm-before-delete bar
+                if (root.pending-delete-id != ""): Rectangle {
+                    border-radius: Theme.radius-sm; background: Theme.danger-bg; border-width: 1px; border-color: Theme.danger-fg;
+                    HorizontalLayout {
+                        padding: Theme.space-2; spacing: Theme.space-2; alignment: space-between;
+                        Text { text: "Delete this memory entry? This cannot be undone."; color: Theme.danger-fg; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
+                        HorizontalLayout {
+                            spacing: Theme.space-1;
+                            Btn { label: "Cancel"; clicked => { root.cancel-delete-memory(); } }
+                            Btn { label: "Confirm delete"; danger: true; clicked => { root.confirm-delete-memory(root.pending-delete-id); } }
+                        }
                     }
                 }
 

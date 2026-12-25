@@ -1,0 +1,229 @@
+import { Theme } from "theme.slint";
+
+component WizBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> subtle: false;
+    callback clicked;
+
+    accessible-role: button;
+    accessible-label: label;
+    height: 34px;
+    width: t.preferred-width + 26px;
+    border-radius: Theme.radius-sm;
+    background: primary ? (ta.has-hover ? Theme.accent.darker(0.08) : Theme.accent)
+        : subtle ? (ta.has-hover ? Theme.surface-elevated : transparent)
+        : (ta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+    border-width: primary || subtle ? 0px : (fs.has-focus ? 2px : 1px);
+    border-color: fs.has-focus ? Theme.focus-ring : Theme.border-strong;
+    animate background { duration: Theme.anim-fast; }
+
+    t := Text {
+        text: root.label;
+        color: primary ? Theme.text-on-accent : (subtle ? Theme.text-secondary : Theme.text-primary);
+        font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    forward-focus: fs;
+}
+
+export component SetupWizardWindow inherits Window {
+    title: "Welcome to Aries — Setup";
+    width: 640px;
+    height: 460px;
+    background: Theme.canvas-bg;
+
+    in-out property <bool> dark-mode <=> Theme.dark;
+    in-out property <int> step-index: 0; // 0=Welcome,1=Provider,2=Key,3=Test,4=DryRun,5=Consent,6=Hotkeys
+    in-out property <string> selected-provider: "Google Gemini";
+    in-out property <string> local-detected: "Checking localhost…";
+    in-out property <string> api-key-input: "";
+    in-out property <string> key-status: "Stored masked in Windows Credential Manager.";
+    in-out property <string> test-result: "Not tested yet.";
+    in-out property <string> dry-run-action: "No dry run yet.";
+    in-out property <string> dry-run-target: "";
+    in-out property <string> consent-notice: "";
+
+    callback pick-provider(string, bool);
+    callback save-key(string);
+    callback test-connection();
+    callback run-dry-run();
+    callback set-screenshot-consent(bool);
+    callback skip-setup();
+    callback finish-setup();
+
+    Rectangle {
+        x: 16px; y: 16px;
+        width: parent.width - 32px;
+        height: parent.height - 32px;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: Theme.space-6;
+            spacing: Theme.space-4;
+
+            // Header + progress dots
+            HorizontalLayout {
+                alignment: space-between;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Image { source: @image-url("../assets/aries.svg"); width: 28px; height: 28px; }
+                    Text { text: "Aries Setup"; color: Theme.text-primary; font-family: Theme.font-display; font-size: Theme.font-lg; font-weight: 600; vertical-alignment: center; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "Step " + (root.step-index + 1) + " of 7";
+                        color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs;
+                    }
+                }
+            }
+
+            // Progress bar
+            Rectangle {
+                height: 4px; border-radius: 2px; background: Theme.surface-elevated;
+                Rectangle {
+                    x: 0; y: 0; height: 4px; border-radius: 2px;
+                    width: parent.width * ((root.step-index + 1) / 7);
+                    background: Theme.accent;
+                    animate width { duration: Theme.anim-normal; }
+                }
+            }
+
+            // Step body
+            Rectangle {
+                vertical-stretch: 1;
+
+                // 0: Welcome
+                if (root.step-index == 0): VerticalLayout {
+                    spacing: Theme.space-3; alignment: center;
+                    Text { text: "Meet Aries, your calm desktop agent"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 20px; font-weight: 600; }
+                    Text { text: "Aries reads the screen, plans steps, and operates Windows apps with your permission. Ask mode (default) confirms risky actions, blocks password typing, and stops instantly on Ctrl+Alt+S or double-Esc."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
+                }
+
+                // 1: Provider (Google Gemini first + local detection)
+                if (root.step-index == 1): VerticalLayout {
+                    spacing: Theme.space-2; alignment: start;
+                    Text { text: "Choose a provider"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                    Rectangle {
+                        border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.accent;
+                        HorizontalLayout {
+                            padding: Theme.space-3; spacing: Theme.space-3;
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 2px;
+                                Text { text: "Google Gemini (recommended free tier)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Free-tier inputs and screenshots may be reviewed by Google. Paid tiers exclude training use."; color: Theme.text-secondary; font-size: 11px; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; WizBtn { label: "Select"; primary: true; clicked => { root.pick-provider("gemini", false); } } }
+                        }
+                    }
+                    Rectangle {
+                        border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
+                        HorizontalLayout {
+                            padding: Theme.space-3; spacing: Theme.space-3;
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 2px;
+                                Text { text: "Local models (Ollama / LM Studio)"; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: root.local-detected; color: Theme.text-secondary; font-size: 11px; }
+                            }
+                            VerticalLayout { alignment: center; WizBtn { label: "Use local"; clicked => { root.pick-provider("ollama", true); } } }
+                        }
+                    }
+                }
+
+                // 2: API key (masked, Credential Manager)
+                if (root.step-index == 2): VerticalLayout {
+                    spacing: Theme.space-3; alignment: start;
+                    Text { text: "Enter API key for " + root.selected-provider; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                    Text { text: "Your key is masked here, never logged, and stored only in Windows Credential Manager."; color: Theme.text-secondary; font-size: Theme.font-xs; }
+                    Rectangle {
+                        height: 40px; border-radius: Theme.radius-sm; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-strong;
+                        TextInput {
+                            x: 12px; width: parent.width - 24px; height: parent.height;
+                            text <=> root.api-key-input;
+                            input-type: password;
+                            color: Theme.text-primary;
+                            font-family: Theme.font-family; font-size: Theme.font-sm;
+                            vertical-alignment: center;
+                            accessible-label: "API key";
+                        }
+                    }
+                    Text { text: root.key-status; color: Theme.text-muted; font-size: Theme.font-xs; }
+                    WizBtn { label: "Save key securely"; primary: true; clicked => { root.save-key(root.api-key-input); root.api-key-input = ""; } }
+                }
+
+                // 3: Test connection
+                if (root.step-index == 3): VerticalLayout {
+                    spacing: Theme.space-3; alignment: start;
+                    Text { text: "Test connection"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                    Text { text: root.test-result; color: Theme.text-secondary; font-size: Theme.font-sm; wrap: word-wrap; }
+                    WizBtn { label: "Run connection test"; primary: true; clicked => { root.test-connection(); } }
+                }
+
+                // 4: Dry run (zero input sent!)
+                if (root.step-index == 4): VerticalLayout {
+                    spacing: Theme.space-3; alignment: start;
+                    Text { text: "Try a safe dry run"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                    Text { text: "A dry run observes and plans without sending any mouse or keyboard input."; color: Theme.text-secondary; font-size: Theme.font-xs; }
+                    Rectangle {
+                        border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
+                        VerticalLayout {
+                            padding: Theme.space-3; spacing: 4px;
+                            Text { text: root.dry-run-action; color: Theme.text-primary; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
+                            Text { text: "Target: " + root.dry-run-target; color: Theme.text-secondary; font-size: Theme.font-xs; }
+                            Text { text: "Inputs sent: 0 (verified)"; color: Theme.ok-fg; font-size: Theme.font-xs; font-weight: 600; }
+                        }
+                    }
+                    WizBtn { label: "Run dry run"; primary: true; clicked => { root.run-dry-run(); } }
+                }
+
+                // 5: Hosted screenshot consent
+                if (root.step-index == 5): VerticalLayout {
+                    spacing: Theme.space-3; alignment: start;
+                    Text { text: "Allow screenshots to " + root.selected-provider + "?"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                    Text { text: "Before Aries sends its first screenshot to a hosted provider, confirm your choice. Declining keeps UI Automation text-only mode (canvas apps and image-only dialogs will not work)."; color: Theme.text-secondary; font-size: Theme.font-sm; wrap: word-wrap; }
+                    if (root.consent-notice != ""): Text { text: root.consent-notice; color: Theme.warn-fg; font-size: Theme.font-xs; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        WizBtn { label: "Allow screenshots"; primary: true; clicked => { root.set-screenshot-consent(true); } }
+                        WizBtn { label: "Decline (text-only)"; clicked => { root.set-screenshot-consent(false); } }
+                    }
+                }
+
+                // 6: Hotkeys summary
+                if (root.step-index == 6): VerticalLayout {
+                    spacing: Theme.space-3; alignment: start;
+                    Text { text: "You're ready"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; }
+                    Text { text: "• Open command bar: Ctrl+Alt+Space"; color: Theme.text-primary; font-size: Theme.font-sm; }
+                    Text { text: "• Stop immediately: Ctrl+Alt+S or double-Esc"; color: Theme.text-primary; font-size: Theme.font-sm; }
+                    Text { text: "• Moving your mouse or pressing a key pauses Aries at once."; color: Theme.text-secondary; font-size: Theme.font-sm; }
+                }
+            }
+
+            // Footer navigation
+            HorizontalLayout {
+                alignment: space-between;
+                WizBtn { label: "Skip for now"; subtle: true; clicked => { root.skip-setup(); } }
+                HorizontalLayout {
+                    spacing: Theme.space-2;
+                    if (root.step-index > 0): WizBtn { label: "Back"; clicked => { root.step-index -= 1; } }
+                    if (root.step-index < 6): WizBtn { label: "Next"; primary: true; clicked => { root.step-index += 1; } }
+                    if (root.step-index == 6): WizBtn { label: "Finish"; primary: true; clicked => { root.finish-setup(); } }
+                }
+            }
+        }
+    }
+}

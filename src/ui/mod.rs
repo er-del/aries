@@ -12,8 +12,11 @@ slint::include_modules!();
 
 pub mod confirm;
 pub mod design_preview;
+pub mod keys_vm;
 pub mod main_vm;
+pub mod memory_vm;
 pub mod render;
+pub mod setup;
 pub mod state;
 pub mod surface_preview;
 

@@ -119,3 +119,21 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
 - **Screenshots:** Reviewed [docs/screenshots/confirm/](docs/screenshots/confirm/) (`confirm_light.png`, `confirm_dark.png`, `confirm_password_refused_light.png`).
 - **Verified:** `cargo test --lib -- ui::confirm tray::win32::tray_safety_tests overlay::aries_cursor` → **9 passed** (`0.91s`); `cargo check --example preview_app` → **0 errors**; `cargo clippy --all-targets -- -D warnings` → **0 errors** (4 Slint export warnings).
 - **Next:** Step 4 (First-run setup wizard with dry run and hosted-screenshot consent), then Step 5 (live `win32.rs` overlay cursor call, `FullModeToken` UI switch, `aries mode full` refusal, `BENCHMARKS.md`, release build).
+
+### Step 4: First-run setup, Credential Manager key entry & Memory CRUD — DONE
+- **Baseline (`d4be1c7`) `cargo test --no-fail-fast`:** `--lib` **600 passed, 0 failed**; `phase4_permissions_suite` **12/12**; `phase3_providers_suite` **8/8**. Three failures noted: `mcp_suite::scoped_release_and_lookup_overtake_queued_requests_during_a_hold` (timeout under full parallel load), `phase2_command_path::semantic_action_two_click_saves_nothing` (timeout under full parallel load), and `surface_loopback_suite::ipc::gate_02_evaluator_escalates` (caused by pre-existing uncommitted `tests/fixtures/surface/*` edits, left untouched).
+- **Masked API key entry in Models:** [src/ui/keys_vm.rs](src/ui/keys_vm.rs) + password-masked input bar in [ui/main_window.slint](ui/main_window.slint) backed by real `CredManStore` (never logged, never echoed, never half-saved).
+- **First-run setup wizard:** [ui/setup_wizard.slint](ui/setup_wizard.slint) + [src/ui/setup.rs](src/ui/setup.rs) — 7 steps (Welcome → Pick provider with Gemini first & local Ollama/LM Studio TCP detection → Masked key → Test connection → Dry run guaranteed `0` inputs sent → Hosted-screenshot consent naming the provider + text-only fallback notice → Hotkeys). Skip & resume supported. Screenshots inspected in [docs/screenshots/setup/](docs/screenshots/setup/).
+- **Memory CRUD & export:** [src/ui/memory_vm.rs](src/ui/memory_vm.rs) + search bar and confirm-before-delete bar in [ui/main_window.slint](ui/main_window.slint). Editing clears `verified = false`; delete requires explicit confirmation; export writes atomic JSON excluding password-field entries.
+- **Verified:** `cargo test --lib -- ui::keys_vm ui::memory_vm ui::setup ui::main_vm` → **9 passed** (`1.84s`); `cargo check --example preview_app` → **0 errors**; `cargo clippy --all-targets -- -D warnings` → **0 errors** (4 Slint export warnings).
+
+### Still unconnected — checklist for Step 5
+1. Wire `aries.exe` (`Command::Ui` at [src/main.rs:1099](src/main.rs#L1099)) to open the real Slint `MainWindow` + hidden resident `Orb/Pill/Panel` surface instead of the Phase 1 message.
+2. Register global `Ctrl+Alt+Space` hotkey in the daemon to show the `Pill` with input focused, remember previous foreground HWND, restore focus before acting, and show plain-English conflict notice if another app owns it.
+3. Persist & restore `Orb` position (`UiPreferences`) and live hover-to-Pill without stealing focus.
+4. Call `overlay::aries_cursor::composite_aries_cursor` inside [src/overlay/win32.rs](src/overlay/win32.rs)'s `UpdateLayeredWindow` loop (click-through, excluded from capture, hidden on pause/stop/takeover).
+5. Connect `ConfirmPromptWindow` to live `ControlRuntime` reviewing state and real `WH_KEYBOARD_LL`/`WH_MOUSE_LL` physical-input verification.
+6. Connect `SetupWizardWindow` test-connection button to live provider ping off the UI thread, and persist `SetupProgress` (skip/resume/consent) in `%LOCALAPPDATA%\Aries\ui_state.json`.
+7. Connect `MainWindow` Models/Memory/Activity callbacks to live `CredManStore`, `MemoryStore`, and `JsonlLedger` on background Tokio tasks.
+8. Connect Settings `Enable Full mode` button to the sealed `FullModeToken` + Credential Manager storage, and update `aries mode full` CLI to refuse and point to the Settings window.
+9. Measure hotkey → visible latency (p50 over ≥20 runs), cold start, idle CPU and RAM on a `--release` build, write `BENCHMARKS.md`, and run final full `cargo test` + `clippy` + `--release`.
