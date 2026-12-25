@@ -49,6 +49,8 @@ pub struct ProviderEntry {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
+    pub fallback_models: Vec<String>,
+    #[serde(default)]
     pub data_use_note: Option<String>,
     #[serde(default)]
     pub docs_url: Option<String>,

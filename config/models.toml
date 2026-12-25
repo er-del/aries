@@ -14,14 +14,15 @@ api_key_env = "GEMINI_API_KEY"
 credential_name = "GEMINI_API_KEY"
 hosting = "hosted"
 free_tier = true
-default_model = "gemini-3.8-flash"
+default_model = "gemini-3.5-flash-lite"
+fallback_models = ["gemini-3.5-flash", "gemini-3.8-flash"]
 data_use_note = "Free tier inputs and screenshots may be reviewed/used to improve Google products. Paid tiers exclude training use."
 docs_url = "https://ai.google.dev/gemini-api/docs/models"
-docs_verified = "2026-12-24"
+docs_verified = "2026-12-25"
 models = [
-  { id = "gemini-3.8-flash", vision = true, context_tokens = 1048576, rpm_free = 10, rpd_free = 1000, free = true },
+  { id = "gemini-3.5-flash-lite", vision = true, context_tokens = 1048576, rpm_free = 15, rpd_free = 1500, free = true, note = "Measured default: 3/3 ok, 3/3 hit, 3486 ms avg" },
   { id = "gemini-3.5-flash", vision = true, context_tokens = 1048576, rpm_free = 10, rpd_free = 1000, free = true },
-  { id = "gemini-3.5-flash-lite", vision = true, context_tokens = 1048576, rpm_free = 15, rpd_free = 1500, free = true },
+  { id = "gemini-3.8-flash", vision = true, context_tokens = 1048576, rpm_free = 10, rpd_free = 1000, free = true },
 ]
 
 [providers.openrouter]
@@ -33,11 +34,15 @@ credential_name = "OPENROUTER_API_KEY"
 hosting = "hosted"
 free_tier = true
 default_model = "openrouter/free"
+fallback_models = ["particle-ai/particle-1:free", "google/gemma-4-26b-a4b-it:free", "nvidia/nemotron-3.5-super-vl:free"]
 data_use_note = "Prompts and screenshots are routed to the selected upstream provider. Check each :free model's data policy in OpenRouter."
 docs_url = "https://openrouter.ai/docs/api-reference/limits"
-docs_verified = "2026-12-24"
+docs_verified = "2026-12-25"
 models = [
   { id = "openrouter/free", vision = true, context_tokens = 128000, rpm_free = 20, rpd_free = 50, free = true, note = "Auto-router; 1000 RPD after $10 credits" },
+  { id = "particle-ai/particle-1:free", vision = true, context_tokens = 128000, rpm_free = 20, rpd_free = 50, free = true },
+  { id = "google/gemma-4-26b-a4b-it:free", vision = true, context_tokens = 128000, rpm_free = 20, rpd_free = 50, free = true },
+  { id = "nvidia/nemotron-3.5-super-vl:free", vision = true, context_tokens = 128000, rpm_free = 20, rpd_free = 50, free = true },
 ]
 
 [providers.groq]
@@ -83,13 +88,14 @@ api_key_env = "NVIDIA_API_KEY"
 credential_name = "NVIDIA_API_KEY"
 hosting = "hosted"
 free_tier = true
-default_model = "qwen/qwen4-35b-a3b"
+default_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+fallback_models = ["qwen/qwen4-35b-a3b"]
 data_use_note = "Free hosted endpoints are for prototyping and personal evaluation (~40 RPM). Commercial use requires self-hosted NIM."
 docs_url = "https://build.nvidia.com/models"
-docs_verified = "2026-12-24"
+docs_verified = "2026-12-25"
 models = [
+  { id = "nvidia/nemotron-3.5-super-vl-120b-a12b", vision = true, context_tokens = 128000, rpm_free = 40, free = true, note = "Text verified 975 ms; vision returned transient 503 during benchmark" },
   { id = "qwen/qwen4-35b-a3b", vision = true, context_tokens = 128000, rpm_free = 40, free = true },
-  { id = "nvidia/nemotron-3.5-super-vl-120b-a12b", vision = true, context_tokens = 128000, rpm_free = 40, free = true },
 ]
 
 # --- Local providers (never fail over to hosted without explicit consent) ---
