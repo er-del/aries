@@ -1157,10 +1157,38 @@ impl Work {
                 grounded.then(|| receipt.started_at.saturating_duration_since(started_at));
             return Ok(executed(receipt, grounding));
         }
-        let after = match self.after(receipt).await {
+        let mut after = match self.after(receipt).await {
             Ok(frame) => frame,
             Err(failure) => return Ok(failure),
         };
+        // Real desktop apps often take 50-250 ms to repaint after a click; if the first
+        // post-action frame (~24 ms) shows no change in the target ROI, wait briefly and
+        // re-capture before passing the frames to verification (FakeDesktop tests stay instant).
+        if let Some(roi) = target_roi
+            && resolved_window_id.is_none()
+            && predicate.is_none()
+            && self
+                .desktop
+                .capabilities()
+                .intervention
+                .is_some_and(|i| i.source != InterventionSource::Fake)
+        {
+            for _ in 0..2 {
+                let cmp = crate::frame::FrameGate::default().compare_roi(&before, &after, roi);
+                if cmp != crate::frame::RoiComparison::Unchanged {
+                    break;
+                }
+                if self.ctx.cancellation_token.is_cancelled() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if let Ok(retried) = self.after(receipt).await {
+                    after = retried;
+                } else {
+                    break;
+                }
+            }
+        }
         let observation_id = after.observation_id;
         let check = Check {
             target_roi,
