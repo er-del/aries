@@ -12,7 +12,6 @@ slint::include_modules!();
 
 pub mod app;
 pub mod confirm;
-pub mod design_preview;
 pub mod executor;
 pub mod keys_vm;
 pub mod main_vm;
@@ -20,8 +19,37 @@ pub mod memory_vm;
 pub mod render;
 pub mod setup;
 pub mod state;
-pub mod surface_preview;
 pub mod surface_win32;
+
+/// Visual form of the floating Aries surface (`Orb -> Pill -> Panel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceForm {
+    Orb,
+    Pill,
+    Panel,
+}
+
+/// Visual state of the floating Aries surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceState {
+    Idle,
+    Typing,
+    Planning,
+    Acting,
+    WaitingConfirmation,
+    Paused,
+    Done,
+    Failed,
+    Stopped,
+}
+
+/// Recent request row shown inside the expanded Panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentRequestItem {
+    pub title: slint::SharedString,
+    pub meta: slint::SharedString,
+    pub zero_calls: bool,
+}
 
 /// Default configurable global hotkeys.
 pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Ctrl+Alt+Space";
