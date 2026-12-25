@@ -144,6 +144,29 @@ pub fn render_aries_cursor(snap: AriesCursorSnapshot) -> Option<Pixmap> {
     Some(pixmap)
 }
 
+/// Composite the Aries cursor onto a full-workspace overlay pixmap without touching
+/// the OS cursor. Coordinates are converted relative to `workspace`.
+pub fn composite_aries_cursor(
+    canvas: &mut Pixmap,
+    workspace: crate::desktop::Rect,
+    snap: AriesCursorSnapshot,
+) {
+    let Some(cursor) = render_aries_cursor(snap) else {
+        return;
+    };
+    let (ox, oy, _) = cursor_screen_origin(snap);
+    let dx = ox - workspace.x;
+    let dy = oy - workspace.y;
+    canvas.draw_pixmap(
+        dx,
+        dy,
+        cursor.as_ref(),
+        &tiny_skia::PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

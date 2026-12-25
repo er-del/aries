@@ -394,12 +394,14 @@ mod tests {
 
     #[test]
     fn target_overlap_temporarily_hides_surface() {
-        let mut c = SurfaceController::default();
-        c.surface_bounds = Rect {
-            x: 100,
-            y: 100,
-            width: 60,
-            height: 60,
+        let mut c = SurfaceController {
+            surface_bounds: Rect {
+                x: 100,
+                y: 100,
+                width: 60,
+                height: 60,
+            },
+            ..Default::default()
         };
         c.update_target_avoidance(Some(Rect {
             x: 120,

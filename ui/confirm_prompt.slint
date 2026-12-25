@@ -1,0 +1,236 @@
+import { Theme } from "theme.slint";
+
+component PromptBadge inherits Rectangle {
+    in property <string> label;
+    in property <color> bg: Theme.surface-elevated;
+    in property <color> fg: Theme.text-secondary;
+    in property <color> outline: Theme.border;
+
+    height: 22px;
+    border-radius: Theme.radius-pill;
+    background: bg;
+    border-width: 1px;
+    border-color: outline;
+    width: t.preferred-width + 14px;
+    t := Text {
+        text: root.label; color: root.fg;
+        font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+component PromptBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> enabled-btn: true;
+    callback clicked;
+    callback focused-changed(bool);
+
+    accessible-role: button;
+    accessible-label: label;
+    height: 34px;
+    width: t.preferred-width + 28px;
+    border-radius: Theme.radius-sm;
+    opacity: enabled-btn ? 1.0 : 0.5;
+    background: primary
+        ? (ta.has-hover && enabled-btn ? Theme.accent.darker(0.08) : Theme.accent)
+        : danger
+        ? (ta.has-hover && enabled-btn ? Theme.danger-bg.darker(0.06) : Theme.danger-bg)
+        : (ta.has-hover && enabled-btn ? Theme.surface-elevated : Theme.surface-bg);
+    border-width: fs.has-focus ? 2px : (primary ? 0px : 1px);
+    border-color: fs.has-focus ? Theme.focus-ring : (danger ? Theme.danger-fg : Theme.border-strong);
+    animate background { duration: Theme.anim-fast; }
+
+    public function take-focus() {
+        fs.focus();
+    }
+
+    t := Text {
+        text: root.label;
+        color: primary ? Theme.text-on-accent : (danger ? Theme.danger-fg : Theme.text-primary);
+        font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (root.enabled-btn && (e.text == Key.Return || e.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        changed has-focus => { root.focused-changed(self.has-focus); }
+    }
+    ta := TouchArea {
+        mouse-cursor: root.enabled-btn ? pointer : default;
+        clicked => {
+            if (root.enabled-btn) { root.clicked(); }
+        }
+    }
+
+    forward-focus: fs;
+}
+
+export component ConfirmPromptWindow inherits Window {
+    title: "Aries — Confirm action";
+    width: 520px;
+    height: password-refused ? 310px : 336px;
+    always-on-top: true;
+    background: Theme.canvas-bg;
+
+    in-out property <bool> dark-mode <=> Theme.dark;
+    in-out property <bool> high-contrast <=> Theme.high-contrast;
+    in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+
+    in-out property <string> action-summary: "Click Send button";
+    in-out property <string> target-app: "Outlook";
+    in-out property <string> target-window: "Compose — Invoice #1042";
+    in-out property <string> category-label: "Sending";
+    in-out property <string> requested-by: "model";
+    in-out property <bool> has-sensitive-text: false;
+    in-out property <bool> password-refused: false;
+    in-out property <int> remaining-seconds: 30;
+    in-out property <string> decision-notice: "";
+
+    callback allow-once-clicked();
+    callback deny-clicked();
+
+    // Focus always starts on Deny.
+    public function focus-deny() {
+        deny-btn.take-focus();
+    }
+
+    Rectangle {
+        x: 12px; y: 12px;
+        width: parent.width - 24px;
+        height: parent.height - 24px;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface-bg;
+        border-width: 1.5px;
+        border-color: root.password-refused ? Theme.danger-fg : Theme.warn-fg;
+
+        VerticalLayout {
+            padding: Theme.space-5;
+            spacing: Theme.space-3;
+
+            // Header row
+            HorizontalLayout {
+                spacing: Theme.space-3;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 34px; height: 34px; border-radius: 17px;
+                        background: root.password-refused ? Theme.danger-bg : Theme.warn-bg;
+                        Image {
+                            source: root.password-refused
+                                ? @image-url("../assets/ui/icons/lock.svg")
+                                : @image-url("../assets/ui/icons/shield-alert.svg");
+                            width: 18px; height: 18px;
+                            x: 8px; y: 8px;
+                            colorize: root.password-refused ? Theme.danger-fg : Theme.warn-fg;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1; alignment: center; spacing: 2px;
+                    Text {
+                        text: root.password-refused
+                            ? "Password field blocked in Ask mode"
+                            : "Confirm action before Aries proceeds";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-display;
+                        font-size: Theme.font-md;
+                        font-weight: 600;
+                    }
+                    Text {
+                        text: root.password-refused
+                            ? "Ask mode never types into password fields, even with confirmation."
+                            : "Ask mode requires your approval for this category.";
+                        color: Theme.text-secondary;
+                        font-family: Theme.font-family;
+                        font-size: Theme.font-xs;
+                    }
+                }
+            }
+
+            // Real action / target details card
+            Rectangle {
+                border-radius: Theme.radius-md;
+                background: Theme.surface-subtle;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                VerticalLayout {
+                    padding: Theme.space-3;
+                    spacing: Theme.space-2;
+
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        Text { text: "Action:"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 78px; vertical-alignment: center; }
+                        Text { text: root.action-summary; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        Text { text: "Target app:"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 78px; vertical-alignment: center; }
+                        Text { text: root.target-app + " — " + root.target-window; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; horizontal-stretch: 1; overflow: elide; }
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-2;
+                        Text { text: "Details:"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 78px; vertical-alignment: center; }
+                        VerticalLayout { alignment: center; PromptBadge { label: root.category-label; bg: root.password-refused ? Theme.danger-bg : Theme.warn-bg; fg: root.password-refused ? Theme.danger-fg : Theme.warn-fg; outline: root.password-refused ? Theme.danger-fg : Theme.warn-fg; } }
+                        VerticalLayout { alignment: center; PromptBadge { label: "Asked by: " + root.requested-by; bg: Theme.surface-bg; fg: Theme.text-secondary; } }
+                        if (root.has-sensitive-text || root.password-refused): VerticalLayout {
+                            alignment: center;
+                            PromptBadge { label: "Text hidden: ••••"; bg: Theme.info-bg; fg: Theme.info-fg; outline: Theme.border; }
+                        }
+                    }
+                }
+            }
+
+            if (root.password-refused): Text {
+                text: "Type the password yourself, or switch modes only from Settings if you intentionally accept the risk.";
+                color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+            }
+
+            if (!root.password-refused): Text {
+                text: "Denied automatically in " + root.remaining-seconds + " s · Esc denies. Remote or on-screen input may not be accepted for approvals.";
+                color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap;
+            }
+
+            if (root.decision-notice != ""): Text {
+                text: root.decision-notice;
+                color: Theme.danger-fg; font-family: Theme.font-family; font-size: 11px; font-weight: 600; wrap: word-wrap;
+            }
+
+            // Actions — Deny is default focus and rightmost primary action.
+            HorizontalLayout {
+                spacing: Theme.space-2;
+                alignment: end;
+
+                if (!root.password-refused): PromptBtn {
+                    label: "Allow once";
+                    clicked => { root.allow-once-clicked(); }
+                }
+
+                deny-btn := PromptBtn {
+                    label: root.password-refused ? "Close" : "Deny";
+                    primary: true;
+                    clicked => { root.deny-clicked(); }
+                }
+            }
+        }
+    }
+
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.deny-clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    forward-focus: deny-btn;
+}

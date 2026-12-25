@@ -668,6 +668,10 @@ impl DaemonServer {
             Pause => return self.request(IpcRequest::Pause).await,
             Resume => return self.request(IpcRequest::Resume).await,
             Stop => return self.request(IpcRequest::Stop).await,
+            SwitchToAsk => {
+                crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+                patch.mode = Some(crate::control::ExecutionMode::Standard);
+            }
             ResetSession => return self.request(IpcRequest::ResetSession).await,
             ReplayHistory {
                 session_id,

@@ -10,6 +10,7 @@ use crate::control::SessionState;
 
 slint::include_modules!();
 
+pub mod confirm;
 pub mod design_preview;
 pub mod main_vm;
 pub mod render;

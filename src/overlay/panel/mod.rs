@@ -17,6 +17,7 @@ pub enum PanelAction {
     Pause,
     Resume,
     Stop,
+    SwitchToAsk,
     ToggleMute,
     ResetSession,
     SelectSkin(SkinId),
@@ -79,6 +80,9 @@ impl QuickPanel {
     pub fn tray_tooltip(&self) -> String {
         let catalog = I18nCatalog::new(self.settings.locale);
         let mut parts = vec![self.status_label(), self.route()];
+        if crate::overlay::hud_snapshot::full_mode_active() {
+            parts.push("FULL MODE");
+        }
         if self.settings.muted {
             parts.push(catalog.text(MsgKey::StatusMicMuted));
         }

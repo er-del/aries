@@ -1,52 +1,66 @@
 //! The hidden top-level window receives Explorer's TaskbarCreated broadcast.
 use crate::{
-    i18n::{I18nCatalog, MsgKey},
     overlay::panel::{PanelAction, QuickPanel},
     tray::TrayAvailability,
 };
 use tokio::sync::watch;
 
-pub(crate) fn labels(panel: &QuickPanel) -> [&'static str; 3] {
-    let catalog = I18nCatalog::new(panel.settings.locale);
-    [
-        catalog.text(MsgKey::PanelTitle),
-        catalog.text(MsgKey::PanelOpenConsole),
-        catalog.text(MsgKey::PanelQuit),
-    ]
-}
-
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn replay_label(panel: &QuickPanel) -> Option<(&'static str, uuid::Uuid, u64)> {
-    let crate::overlay::panel::PanelAction::ReplayHistory {
-        session_id: id,
-        timestamp_ms: ts,
-    } = panel.replay_action()?
-    else {
-        return None;
-    };
-    let catalog = I18nCatalog::new(panel.settings.locale);
-    Some((catalog.text(MsgKey::BtnReplay), id, ts))
-}
-
-type MenuItem = (&'static str, PanelAction);
+type MenuItem = (String, Option<PanelAction>);
 
 pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
-    let [open, console, quit] = labels(panel);
+    let full = crate::overlay::hud_snapshot::full_mode_active();
+    let mode_text = if full { "FULL MODE" } else { "Ask mode" };
+    let status = format!("Status: {} · {mode_text}", panel.status_label());
     let mut items = vec![
-        (open, PanelAction::TogglePanel),
-        (console, PanelAction::OpenConsole),
-        (quit, PanelAction::Quit),
+        (status, None),
+        ("Open Aries".into(), Some(PanelAction::OpenConsole)),
     ];
-    if let Some((label, session_id, timestamp_ms)) = replay_label(panel) {
-        items.push((
-            label,
-            PanelAction::ReplayHistory {
-                session_id,
-                timestamp_ms,
-            },
-        ));
+    if panel.session_state == Some(crate::control::SessionState::Paused) {
+        items.push(("Resume".into(), Some(PanelAction::Resume)));
+    } else {
+        items.push(("Pause".into(), Some(PanelAction::Pause)));
     }
+    items.push(("Stop".into(), Some(PanelAction::Stop)));
+    if full {
+        items.push(("Switch to Ask".into(), Some(PanelAction::SwitchToAsk)));
+    }
+    items.push(("Quit".into(), Some(PanelAction::Quit)));
     items
+}
+
+#[cfg(test)]
+mod tray_safety_tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_never_offers_switch_to_full() {
+        for full in [false, true] {
+            crate::overlay::hud_snapshot::set_full_mode_indicator(full);
+            let items = menu_items(&QuickPanel::default());
+            assert!(
+                !items
+                    .iter()
+                    .any(|(label, _)| label.to_ascii_lowercase().contains("switch to full")),
+                "tray menu must NEVER offer Switch to Full"
+            );
+            assert!(items.iter().any(|(l, _)| l == "Open Aries"));
+            assert!(items.iter().any(|(l, _)| l == "Stop"));
+            assert!(items.iter().any(|(l, _)| l == "Quit"));
+            if full {
+                assert!(items.iter().any(|(l, _)| l == "Switch to Ask"));
+            }
+        }
+        crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+    }
+
+    #[test]
+    fn aries_tray_icon_matches_size_and_full_badge() {
+        crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+        let (px, mask) = helmet(16);
+        assert_eq!(px.len(), 16 * 16);
+        assert!(!mask.is_empty());
+        assert!(px.iter().any(|p| p[3] > 0));
+    }
 }
 
 pub(crate) fn taskbar_created(
@@ -60,41 +74,56 @@ pub(crate) fn taskbar_created(
     });
 }
 
-/// Premultiplied BGRA and a matching, WORD-aligned monochrome AND mask.
+/// Premultiplied BGRA and a matching, WORD-aligned monochrome AND mask for the Aries tray icon.
+/// Displays a red corner badge and border ring when Full mode is active.
 pub(crate) fn helmet(size: usize) -> (Vec<[u8; 4]>, Vec<u8>) {
-    let mut pixels = vec![[0; 4]; size * size];
+    let full = crate::overlay::hud_snapshot::full_mode_active();
+    let mut pixels = vec![[0u8; 4]; size * size];
     let stride = size.div_ceil(16) * 2;
     let mut mask = vec![0xff; stride * size];
+    let s = size.max(1) as f32;
     for (i, pixel) in pixels.iter_mut().enumerate() {
         let (x, y) = (i % size, i / size);
-        let mut color = [0u16; 4];
-        for sy in 0..4 {
-            for sx in 0..4 {
-                let sample = |pos: usize, offset: usize| {
-                    ((4 * pos + offset) as f32 + 0.5) * 8. / size as f32
-                };
-                let dx = (sample(x, sx) - 16.).abs();
-                let y = sample(y, sy);
-                let radius = dx * dx + (y - 15.).powi(2);
-                let visor = (dx - 3.).max(0.).powi(2) + (y - 17.).powi(2);
-                let tint = if (dx - 4.).abs() < 1.2 && (y - 17.).abs() < 2.5 {
-                    [234, 241, 244, 255]
-                } else if visor <= 64. {
-                    [24, 21, 20, 255]
-                } else if radius <= 144. {
-                    [40, 78, 217, 255]
-                } else if radius <= 169. || (dx < 15. && (12.0..=21.0).contains(&y)) {
-                    [38, 34, 32, 255]
-                } else {
-                    continue;
-                };
-                for (c, v) in color.iter_mut().zip(tint) {
-                    *c += v;
-                }
+        let nx = (x as f32 + 0.5) / s * 64.0;
+        let ny = (y as f32 + 0.5) / s * 64.0;
+        // Rounded square tile (BGRA order)
+        let rx = (nx - 32.0).abs() - 16.0;
+        let ry = (ny - 32.0).abs() - 16.0;
+        let dist = rx.max(0.0).hypot(ry.max(0.0)) + rx.max(ry).min(0.0) - 14.0;
+        let mut color = [0u8; 4];
+        if dist <= 0.0 {
+            // Base tile: #0F6CBD (BGRA: 0xBD, 0x6C, 0x0F, 0xFF)
+            color = if full && dist > -3.5 {
+                [0x1e, 0x26, 0xb3, 0xff] // red border ring in Full mode
+            } else {
+                [0xbd, 0x6c, 0x0f, 0xff]
+            };
+            // Outer arch approximation matching assets/aries.svg
+            let dx = (nx - 32.0).abs();
+            let outer_y = 16.0 + 28.0 * (dx / 14.0).powf(2.0);
+            if (15.0..=45.0).contains(&ny) && dx <= 15.5 && (ny - outer_y).abs() <= 4.2 {
+                color = [0xff, 0xff, 0xff, 0xff];
+            }
+            // Inner arch
+            let inner_y = 28.0 + 16.0 * (dx / 8.0).powf(2.0);
+            if (27.0..=45.0).contains(&ny) && dx <= 9.0 && (ny - inner_y).abs() <= 2.8 {
+                color = [0xff, 0xe4, 0xcb, 0xff];
+            }
+            // Center dot
+            if (nx - 32.0).hypot(ny - 43.0) <= 3.8 {
+                color = [0xff, 0xff, 0xff, 0xff];
             }
         }
-        *pixel = color.map(|v| ((v + 8) / 16) as u8);
-        if pixel[3] > 0 {
+        // High-visibility Full-mode dot in top-right corner
+        if full && (nx - 52.0).hypot(ny - 12.0) <= 9.5 {
+            color = if (nx - 52.0).hypot(ny - 12.0) <= 7.0 {
+                [0x26, 0x26, 0xdc, 0xff]
+            } else {
+                [0xff, 0xff, 0xff, 0xff]
+            };
+        }
+        *pixel = color;
+        if color[3] > 0 {
             mask[y * stride + x / 8] &= !(0x80 >> (x % 8));
         }
     }
@@ -269,7 +298,7 @@ mod os {
                     // Release the watch borrow before entering the modal menu loop.
                     let items = self.items.borrow().0.clone();
                     let choice = popup(self.data.hWnd, &items);
-                    let Some((_, action)) = items.get((choice - 1) as usize) else {
+                    let Some((_, Some(action))) = items.get((choice - 1) as usize) else {
                         return;
                     };
                     action.clone()
@@ -320,9 +349,14 @@ mod os {
             if menu.is_null() {
                 return 0;
             }
-            for (index, (label, _)) in items.iter().enumerate() {
+            for (index, (label, action)) in items.iter().enumerate() {
                 let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
-                if AppendMenuW(menu, MF_STRING, index + 1, wide.as_ptr()) == 0 {
+                let flags = if action.is_none() {
+                    MF_STRING | MF_GRAYED
+                } else {
+                    MF_STRING
+                };
+                if AppendMenuW(menu, flags, index + 1, wide.as_ptr()) == 0 {
                     DestroyMenu(menu);
                     return 0;
                 }

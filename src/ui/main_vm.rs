@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 
 use crate::telemetry::{ActionLogRecord, ActionOutcome};
 
-use super::{ActivityRow, MainTab, MainWindow, ProviderRow};
+use super::{ActivityRow, ProviderRow};
 
 /// Load provider rows directly from `config/models.toml` text.
 pub fn load_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<ProviderRow> {
@@ -139,7 +139,7 @@ pub fn load_action_log_file(path: &Path, max_rows: usize) -> (Vec<ActivityRow>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::MemoryRow;
+    use crate::ui::{MainTab, MainWindow, MemoryRow};
     use slint::{
         ComponentHandle, ModelRc, VecModel,
         platform::{

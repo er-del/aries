@@ -1073,6 +1073,10 @@ impl Owner {
             Stop | Quit => {
                 let _ = self.interrupt(Terminated).await;
             }
+            SwitchToAsk => {
+                self.config.permission_mode = PermissionMode::Ask;
+                crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+            }
             ToggleMute => {
                 self.set_muted(!self.muted).await;
             }
