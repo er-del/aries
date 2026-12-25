@@ -253,6 +253,7 @@ locale="en"
         let mem_dir = cli_temp_dir(dir.path());
         let cli = |prompt: &str| {
             aries_test_bin::tokio_command(&mem_dir)
+                .env(aries_test_bin::FAKE_DESKTOP_ENV, "1")
                 .args([
                     "--log",
                     "debug",

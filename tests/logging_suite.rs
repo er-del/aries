@@ -46,6 +46,7 @@ mod aries_test_bin;
 fn binary(home: &Path) -> Command {
     let mut cmd = isolated(BIN, home);
     aries_test_bin::apply_std_isolation(&mut cmd, &home.join("aries_mem"));
+    aries_test_bin::apply_fake_desktop(&mut cmd);
     cmd
 }
 

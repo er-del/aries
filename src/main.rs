@@ -300,7 +300,12 @@ async fn launch(
             linux_desktop(command, &app.control)?
         };
         #[cfg(not(target_os = "linux"))]
-        let native = desktop::platform_desktop()?;
+        let native: Arc<dyn DesktopBackend> =
+            if std::env::var_os("ARIES_TEST_FAKE_DESKTOP").is_some_and(|v| v == "1") {
+                Arc::new(desktop::FakeDesktop::new())
+            } else {
+                desktop::platform_desktop()?
+            };
         native
     };
     desktop.configure_exclusions(&app.privacy.excluded_apps)?;
