@@ -189,5 +189,10 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
   - Human-only tests: manual Orb drag persistence, eyeballing live `Orb/Pill/Panel` over your desktop (`WDA_EXCLUDEFROMCAPTURE` hides it from BitBlt), `Enable Full…` and `Allow once` physical-input checks, `Models` bottom scroll past `Groq` & `Activity` filter clicks, `Settings → Run setup wizard`, tray right-click menu (`Open Aries` / `Quit`), and 150% Windows scaling.
   - Note: raw external `ShowWindow` after `WM_CLOSE` leaves Slint software surface blank; re-open via Tray → **Open Aries**.
 
+### Codebase cleanup (`6a7239f`) — DONE
+- Removed dead mockups/previews (`ui/command_bar_designs.slint`, `ui/aries_surface.slint`, `src/ui/design_preview.rs`, `src/ui/surface_preview.rs`, `examples/{preview_bar,preview_surface,preview_app}.rs`), `docs/screenshots/{designs,liquid_glass}/` (108 PNGs), and 30 blank/duplicate untracked QA screenshots (`3,200` lines removed).
+- Moved `SurfaceForm`, `SurfaceState`, and `RecentRequestItem` into [src/ui/mod.rs](src/ui/mod.rs); cleaned [ui/command_bar.slint](ui/command_bar.slint) and [build.rs](build.rs).
+- Verified: `cargo test --lib -- ui::` → **31 passed** (`2.22s`); `cargo clippy --all-targets -- -D warnings` → **No issues found** (0 errors, 0 warnings).
+
 ### Next step
 Phase 5 is complete for this conversation. **Stop before Phase 6.**
