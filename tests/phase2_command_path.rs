@@ -15,6 +15,293 @@ use aries::{
 };
 use image::{Rgba, RgbaImage};
 
+mod repaint_support {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use aries::{
+        control::{Action, Envelope, Update},
+        desktop::{
+            Capabilities, CaptureRequest, DesktopBackend, DesktopError, FakeDesktop, InputEvent,
+            InterventionCapability, InterventionSource, MouseButton, NormPoint, Observation,
+            Primitive, Receipt, Rect, TargetBinding, TextEntryEvidence, WindowInfo,
+            WindowIdentity, WindowGeometry,
+        },
+        models::{
+            Brain, BrainEvent, BrainInput, Ctx, Input, Output, Target,
+        },
+    };
+    use futures::{
+        StreamExt,
+        future::BoxFuture,
+        stream::{self, BoxStream},
+    };
+    use image::RgbaImage;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone, Copy)]
+    pub enum Mode {
+        ImmediateChanged,
+        ChangedOnRetry,
+        AlwaysUnchanged,
+    }
+
+    struct State {
+        clicks: usize,
+        post_click_observes: usize,
+        mode: Mode,
+    }
+
+    /// Wraps FakeDesktop with a real-desktop-like intervention source and
+    /// scripted post-click frames. Before a click it always serves `before`.
+    #[derive(Clone)]
+    pub struct ScriptedDesktop {
+        inner: FakeDesktop,
+        before: RgbaImage,
+        changed: RgbaImage,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl ScriptedDesktop {
+        pub fn new(mode: Mode, before: RgbaImage, changed: RgbaImage) -> Self {
+            let inner = FakeDesktop::new();
+            inner.set_frame(before.clone()).unwrap();
+            Self {
+                inner,
+                before,
+                changed,
+                state: Arc::new(Mutex::new(State {
+                    clicks: 0,
+                    post_click_observes: 0,
+                    mode,
+                })),
+            }
+        }
+
+        pub fn set_active_window(&self, window: Option<WindowInfo>) {
+            self.inner.set_active_window(window);
+        }
+
+        pub fn clicks(&self) -> usize {
+            self.state.lock().unwrap().clicks
+        }
+
+        pub fn post_click_observes(&self) -> usize {
+            self.state.lock().unwrap().post_click_observes
+        }
+
+        fn next_observe_frame(&self) -> RgbaImage {
+            let mut state = self.state.lock().unwrap();
+            if state.clicks == 0 {
+                return self.before.clone();
+            }
+            let index = state.post_click_observes;
+            state.post_click_observes += 1;
+            match state.mode {
+                Mode::ImmediateChanged => self.changed.clone(),
+                Mode::ChangedOnRetry if index > 0 => self.changed.clone(),
+                Mode::ChangedOnRetry | Mode::AlwaysUnchanged => self.before.clone(),
+            }
+        }
+
+        fn mark_click(&self, primitive: &Primitive) {
+            if matches!(primitive, Primitive::Click { .. }) {
+                self.state.lock().unwrap().clicks += 1;
+            }
+        }
+    }
+
+    impl DesktopBackend for ScriptedDesktop {
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            let frame = self.next_observe_frame();
+            self.inner.set_frame(frame).unwrap();
+            let inner = self.inner.clone();
+            Box::pin(async move { inner.observe(request).await })
+        }
+
+        fn apply(
+            &self,
+            observation_id: u64,
+            primitive: Primitive,
+            cancellation_token: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.mark_click(&primitive);
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                inner
+                    .apply(observation_id, primitive, cancellation_token)
+                    .await
+            })
+        }
+
+        fn apply_paced(
+            &self,
+            observation_id: u64,
+            primitive: Primitive,
+            pacing: aries::control::ActionPacing,
+            cancellation_token: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.mark_click(&primitive);
+            let inner = self.inner.clone();
+            Box::pin(async move {
+                inner
+                    .apply_paced(observation_id, primitive, pacing, cancellation_token)
+                    .await
+            })
+        }
+
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.inner.events()
+        }
+
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.inner.release_all_inputs()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.inner.capabilities();
+            caps.intervention = Some(InterventionCapability {
+                source: InterventionSource::Win32LowLevelHook,
+                relinquishment_bound: Duration::from_millis(50),
+            });
+            caps
+        }
+
+        fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, aries::desktop::CheckResult> {
+            self.inner.preflight(target)
+        }
+
+        fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
+            self.inner.window_identity(frame)
+        }
+
+        fn hit_window(
+            &self,
+            anchor: (i32, i32),
+            foreground: &WindowIdentity,
+        ) -> Option<WindowIdentity> {
+            self.inner.hit_window(anchor, foreground)
+        }
+
+        fn window_geometry(&self, observation_id: u64) -> Option<WindowGeometry> {
+            self.inner.window_geometry(observation_id)
+        }
+
+        fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+            self.inner.text_entry_evidence()
+        }
+
+        fn supports_hold(&self) -> bool {
+            self.inner.supports_hold()
+        }
+    }
+
+    pub struct OnePointClickBrain;
+
+    impl Brain for OnePointClickBrain {
+        fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            Box::pin(stream::unfold(
+                (input, ctx, false),
+                |(mut input, ctx, sent)| async move {
+                    if sent {
+                        return None;
+                    }
+                    let mut saw_text = false;
+                    let mut oid = None;
+                    while let Some(ev) = input.next().await {
+                        match ev {
+                            BrainInput::Text(_) => saw_text = true,
+                            BrainInput::Observation { observation, .. } => {
+                                oid = Some(observation.observation_id)
+                            }
+                            _ => {}
+                        }
+                        if saw_text && let Some(obs_id) = oid {
+                            return Some((
+                                Ok(BrainEvent::Update {
+                                    envelope: Envelope {
+                                        session_id: ctx.session_id.clone(),
+                                        generation_id: ctx.generation_id,
+                                        seq: 1,
+                                        command_id: "repaint-1".into(),
+                                        observation_id: Some(obs_id),
+                                        scene_revision: 1,
+                                    },
+                                    update: Update::Ready(Action::Click {
+                                        target: Target::Point(NormPoint {
+                                            x: 450.0 / 1280.0,
+                                            y: 340.0 / 720.0,
+                                        }),
+                                        button: MouseButton::Left,
+                                        count: 1,
+                                    }),
+                                }),
+                                (input, ctx, true),
+                            ));
+                        }
+                    }
+                    None
+                },
+            ))
+        }
+    }
+
+    pub fn os_verify() -> Arc<dyn aries::models::Verify> {
+        aries::models::verify::build(
+            &aries::models::ProfileConfig {
+                adapter: "os".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+    }
+
+    pub fn window() -> WindowInfo {
+        WindowInfo {
+            id: "fake".into(),
+            title: "Editor".into(),
+            app: Some("Editor.exe".into()),
+            editable: None,
+            bounds: Some(Rect {
+                x: 100,
+                y: 80,
+                width: 400,
+                height: 300,
+            }),
+        }
+    }
+
+    pub fn control(
+        desktop: Arc<ScriptedDesktop>,
+        verify: Arc<dyn aries::models::Verify>,
+    ) -> impl std::future::Future<
+        Output = Result<aries::control::ControlHandle, aries::control::ControlError>,
+    > {
+        let mut models: aries::models::ModelBundle =
+            aries::models::routing::build_models(&aries::models::RoutingConfig::default()).unwrap();
+        models.brain = Arc::new(OnePointClickBrain);
+        models.verify = verify;
+        aries::control::start_control(
+            aries::control::ControlConfig {
+                execution_mode: aries::control::ExecutionMode::Standard,
+                ui_memory_enabled: true,
+                ..aries::control::ControlConfig::default()
+            },
+            desktop,
+            Arc::new(aries::overlay::NoopOverlay::new()),
+            None,
+            models,
+        )
+    }
+}
+
+
 fn make_marker_frame(width: u32, height: u32, marker_xy: (u32, u32), color: [u8; 4]) -> RgbaImage {
     let mut img = RgbaImage::from_pixel(width, height, Rgba([235, 235, 235, 255]));
     for dy in 0..24 {
@@ -375,6 +662,129 @@ async fn verified_model_click_saves_to_memory_and_repeat_uses_zero_model_calls()
             .any(|r| r.step == ResolutionStep::SavedPosition && r.model_calls == 0),
         "expected SavedPosition 0-model-call log entry, got {log:?}"
     );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn repaint_retry_confirms_second_frame_and_saves_click() {
+    use aries::control::{CommandOrigin, CommandOutcome};
+
+    let Some(home) = isolated_home("repaint_retry_confirms_second_frame_and_saves_click") else {
+        return;
+    };
+    let before = make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]);
+    let changed = make_marker_frame(1280, 720, (450, 340), [30, 200, 60, 255]);
+    let desktop = Arc::new(repaint_support::ScriptedDesktop::new(
+        repaint_support::Mode::ChangedOnRetry,
+        before,
+        changed,
+    ));
+    desktop.set_active_window(Some(repaint_support::window()));
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let control = repaint_support::control(desktop.clone(), repaint_support::os_verify())
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("retried click timed out")
+    .unwrap();
+    assert_eq!(outcome, CommandOutcome::Completed);
+    assert_eq!(desktop.clicks(), 1);
+    assert_eq!(
+        desktop.post_click_observes(),
+        2,
+        "one retry must recapture once after the unchanged first frame"
+    );
+    let mem = store.load().unwrap();
+    assert_eq!(mem.entries.len(), 1);
+    assert_eq!(mem.entries[0].phrase, "click save button");
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn two_unchanged_repaint_retries_are_uncertain_and_save_nothing() {
+    use aries::control::CommandOrigin;
+
+    let Some(home) = isolated_home("two_unchanged_repaint_retries_are_uncertain_and_save_nothing")
+    else {
+        return;
+    };
+    let before = make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]);
+    let changed = make_marker_frame(1280, 720, (450, 340), [30, 200, 60, 255]);
+    let desktop = Arc::new(repaint_support::ScriptedDesktop::new(
+        repaint_support::Mode::AlwaysUnchanged,
+        before,
+        changed,
+    ));
+    desktop.set_active_window(Some(repaint_support::window()));
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let control = repaint_support::control(desktop.clone(), repaint_support::os_verify())
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("unchanged retries timed out")
+    .unwrap();
+    assert_eq!(
+        outcome,
+        aries::control::CommandOutcome::AppliedUnverified,
+        "unchanged ROI after both retries must settle as Uncertain"
+    );
+    assert_eq!(desktop.clicks(), 1);
+    assert_eq!(
+        desktop.post_click_observes(),
+        3,
+        "initial frame plus the two bounded retry recaptures"
+    );
+    assert!(
+        store.load().unwrap().entries.is_empty(),
+        "Uncertain verification must not save a click"
+    );
+    assert!(!home.join("Aries").join("ui_memory.json").exists());
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn changed_first_after_frame_skips_repaint_retry_and_saves() {
+    use aries::control::{CommandOrigin, CommandOutcome};
+
+    let Some(home) = isolated_home("changed_first_after_frame_skips_repaint_retry_and_saves")
+    else {
+        return;
+    };
+    let before = make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]);
+    let changed = make_marker_frame(1280, 720, (450, 340), [30, 200, 60, 255]);
+    let desktop = Arc::new(repaint_support::ScriptedDesktop::new(
+        repaint_support::Mode::ImmediateChanged,
+        before,
+        changed,
+    ));
+    desktop.set_active_window(Some(repaint_support::window()));
+    let store = UiMemoryStore::new(home.join("Aries"));
+    let control = repaint_support::control(desktop.clone(), repaint_support::os_verify())
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        control.command_with_origin(CommandOrigin::LocalText, "click save button".into()),
+    )
+    .await
+    .expect("changed click timed out")
+    .unwrap();
+    assert_eq!(outcome, CommandOutcome::Completed);
+    assert_eq!(desktop.clicks(), 1);
+    assert_eq!(
+        desktop.post_click_observes(),
+        1,
+        "a changed first frame must not trigger another capture"
+    );
+    assert_eq!(store.load().unwrap().entries.len(), 1);
     control.stop().await.unwrap();
 }
 

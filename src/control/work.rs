@@ -1,6 +1,7 @@
 //! One in-flight operation. Only the owner polls this future, so cancellation
 //! never leaves a detached task able to inject input into a later generation.
 use std::future::Future;
+use futures::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
@@ -1173,21 +1174,22 @@ impl Work {
                 .intervention
                 .is_some_and(|i| i.source != InterventionSource::Fake)
         {
-            for _ in 0..2 {
-                let cmp = crate::frame::FrameGate::default().compare_roi(&before, &after, roi);
-                if cmp != crate::frame::RoiComparison::Unchanged {
-                    break;
-                }
-                if self.ctx.cancellation_token.is_cancelled() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                if let Ok(retried) = self.after(receipt).await {
-                    after = retried;
-                } else {
-                    break;
-                }
-            }
+            let cancellation = self.ctx.cancellation_token.clone();
+            let settle = RepaintSettle {
+                cancellation: &cancellation,
+                deadline: self.ctx.deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            };
+            after = settle_repaint(
+                &before,
+                after,
+                roi,
+                settle,
+                self,
+                |work| Box::pin(work.after(receipt)),
+            )
+            .await;
         }
         let observation_id = after.observation_id;
         let check = Check {
@@ -1233,5 +1235,341 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
             execution: receipt.completed_at.duration_since(receipt.started_at),
         },
         receipt,
+    }
+}
+
+const REPAINT_SETTLE_RETRIES: usize = 2;
+const REPAINT_SETTLE_DELAY: Duration = Duration::from_millis(150);
+
+/// Re-capture after a real-desktop action when the first post-action frame is
+/// unchanged inside the target ROI. The loop is bounded, stops immediately on
+/// cancellation or deadline expiry, and never alters a changed/inconclusive
+/// first frame. Any recapture failure keeps the last good frame for verification
+/// rather than turning an executed action into an automatic success.
+struct RepaintSettle<'a> {
+    cancellation: &'a CancellationToken,
+    deadline: Instant,
+    retries: usize,
+    delay: Duration,
+}
+
+async fn settle_repaint<C, F>(
+    before: &Observation,
+    mut after: Observation,
+    roi: Rect,
+    settle: RepaintSettle<'_>,
+    context: &mut C,
+    mut recapture: F,
+) -> Observation
+where
+    F: for<'a> FnMut(&'a mut C) -> BoxFuture<'a, Result<Observation, ResultMsg>>,
+{
+    let gate = crate::frame::FrameGate::default();
+    for _ in 0..settle.retries {
+        if settle.cancellation.is_cancelled()
+            || Instant::now() >= settle.deadline
+            || gate.compare_roi(before, &after, roi) != crate::frame::RoiComparison::Unchanged
+        {
+            break;
+        }
+        let wake = (Instant::now() + settle.delay).min(settle.deadline);
+        tokio::select! {
+            biased;
+            _ = settle.cancellation.cancelled() => break,
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+        if settle.cancellation.is_cancelled() || Instant::now() >= settle.deadline {
+            break;
+        }
+        match recapture(context).await {
+            Ok(frame) => after = frame,
+            Err(_) => break,
+        }
+    }
+    after
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    use futures::future::BoxFuture;
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+    use crate::desktop::Observation;
+    use crate::frame::{FrameGate, RoiComparison};
+
+    const ROI: Rect = Rect {
+        x: 50,
+        y: 40,
+        width: 80,
+        height: 60,
+    };
+
+    fn observation(id: u64, frame: RgbaImage) -> Observation {
+        Observation {
+            observation_id: id,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 150,
+            },
+            frame: Arc::new(frame),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        }
+    }
+
+    fn unchanged_frame() -> RgbaImage {
+        RgbaImage::from_pixel(200, 150, Rgba([20, 20, 20, 255]))
+    }
+
+    fn changed_frame() -> RgbaImage {
+        let mut frame = unchanged_frame();
+        for y in 50..70 {
+            for x in 60..80 {
+                frame.put_pixel(x, y, Rgba([230, 230, 230, 255]));
+            }
+        }
+        frame
+    }
+
+    struct Script {
+        frames: VecDeque<Result<Observation, ResultMsg>>,
+        calls: usize,
+    }
+
+    impl Script {
+        fn new(frames: impl IntoIterator<Item = Result<Observation, ResultMsg>>) -> Self {
+            Self {
+                frames: frames.into_iter().collect(),
+                calls: 0,
+            }
+        }
+    }
+
+    fn recapture(script: &mut Script) -> BoxFuture<'_, Result<Observation, ResultMsg>> {
+        script.calls += 1;
+        let next = script
+            .frames
+            .pop_front()
+            .unwrap_or_else(|| Err(ResultMsg::Failed("unexpected recapture".into())));
+        Box::pin(async move { next })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repaint_retry_returns_a_changed_second_frame() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, unchanged_frame());
+        let changed = observation(3, changed_frame());
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut script = Script::new([Ok(changed.clone())]);
+        let result = settle_repaint(
+            &before,
+            first_after,
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(script.calls, 1);
+        assert_eq!(result.observation_id, changed.observation_id);
+        assert_eq!(
+            FrameGate::default().compare_roi(&before, &result, ROI),
+            RoiComparison::MeaningfulChange
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repaint_retry_is_bounded_to_two_recaptures() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, unchanged_frame());
+        let retried = observation(3, unchanged_frame());
+        let last = observation(4, unchanged_frame());
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut script = Script::new([Ok(retried), Ok(last.clone())]);
+        let result = settle_repaint(
+            &before,
+            first_after,
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(
+            script.calls, 2,
+            "only the two bounded retries may recapture"
+        );
+        assert_eq!(result.observation_id, last.observation_id);
+        assert_eq!(
+            FrameGate::default().compare_roi(&before, &result, ROI),
+            RoiComparison::Unchanged
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changed_first_frame_is_not_recaptured() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, changed_frame());
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        let mut script = Script::new([]);
+        let result = settle_repaint(
+            &before,
+            first_after.clone(),
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(script.calls, 0);
+        assert_eq!(result.observation_id, first_after.observation_id);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_before_waiting_when_already_cancelled() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, unchanged_frame());
+        let token = CancellationToken::new();
+        token.cancel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        let mut script = Script::new([]);
+        let result = settle_repaint(
+            &before,
+            first_after.clone(),
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(script.calls, 0);
+        assert_eq!(result.observation_id, first_after.observation_id);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_mid_wait_when_cancelled() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, unchanged_frame());
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        let mut script = Script::new([]);
+        let result = settle_repaint(
+            &before,
+            first_after.clone(),
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(script.calls, 0);
+        assert_eq!(result.observation_id, first_after.observation_id);
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_stops_at_the_deadline_instead_of_waiting_the_full_delay() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, unchanged_frame());
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_millis(40);
+        let started = Instant::now();
+        let mut script = Script::new([]);
+        let result = settle_repaint(
+            &before,
+            first_after.clone(),
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(script.calls, 0);
+        assert_eq!(result.observation_id, first_after.observation_id);
+        assert_eq!(started.elapsed(), Duration::from_millis(40));
+        assert!(started.elapsed() < REPAINT_SETTLE_DELAY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recapture_failure_keeps_the_last_frame() {
+        let before = observation(1, unchanged_frame());
+        let first_after = observation(2, unchanged_frame());
+        let token = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut script = Script::new([Err(ResultMsg::AppliedUnverified {
+            receipt: Receipt {
+                observation_id: 1,
+                started_at: Instant::now(),
+                completed_at: Instant::now(),
+            },
+            reason: "capture failed".into(),
+        })]);
+        let result = settle_repaint(
+            &before,
+            first_after.clone(),
+            ROI,
+            RepaintSettle {
+                cancellation: &token,
+                deadline,
+                retries: REPAINT_SETTLE_RETRIES,
+                delay: REPAINT_SETTLE_DELAY,
+            },
+            &mut script,
+            recapture,
+        )
+        .await;
+        assert_eq!(script.calls, 1);
+        assert_eq!(result.observation_id, first_after.observation_id);
     }
 }
