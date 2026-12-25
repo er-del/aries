@@ -29,12 +29,20 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 - Real desktop live `SendInput` test for `Ctrl+Alt+S` (unit-tested in `KeyEdges`, integration-tested via `FakeDesktop`).
 
 ### How each item was verified
-- `cargo test --test phase4_permissions_suite` → **9/9 passed** (all 7 risky categories in Ask & Full, download-pipe hard block vs plain PowerShell, non-TTY `aries.exe mode full` refusal, config/model/MCP escalation blocks, own-window block, `Ctrl+Alt+S` + 650 ms double-Esc + mouse/key takeover releasing inputs, source-level input-layer invariant scan, JSONL action log redaction).
+- `cargo test --test phase4_permissions_suite` → **11/11 passed** (all 7 risky categories in Ask & Full, download-pipe hard block vs plain PowerShell, non-TTY `aries.exe mode full` refusal, config/model/MCP escalation blocks, **single & split `aries mode full` and `ENABLE FULL` into `WindowsTerminal.exe` blocked across Model, Instant, and MCP in both modes**, **`double_escape_window` shipped default asserted `1000 ms`**, own-window block, `Ctrl+Alt+S` + 650 ms double-Esc + mouse/key takeover releasing inputs, source-level input-layer invariant scan, JSONL action log redaction).
 - `cargo test --lib -- control::permission telemetry::action_log desktop::win32::focus desktop::win32::input control::policy` → **35 passed, 1 ignored** (including real Win32 own-window refusal and `KeyEdges` `Ctrl+Alt+S`).
-- `cargo test --lib` → **573 passed, 0 failed, 5 ignored**.
-- `safety_v04_suite` → **32/32 passed**; `control_suite` → **203/203 passed**; `mcp_suite` → **46/46 passed**; `phase2_command_path` → **13/13 passed**; `phase3_providers_suite` → **8/8 passed**.
+- `cargo test --no-fail-fast` (`dc29968`) → **all suites passed except `surface_loopback_suite::ipc::gate_02_evaluator_escalates` (102/103)** (`--lib` 575/575, `authority_suite` 37/37, `logging_suite` 25/25 on `FakeDesktop`, `control_suite` 203/203, `mcp_suite` 46/46, `safety_v04_suite` 32/32, `phase2_command_path` 13/13, `phase3_providers_suite` 8/8, `phase4_permissions_suite` 11/11).
+- Clean git worktree (`HEAD` = `dc29968`, without the uncommitted `tests/fixtures/surface/*` `evaluator.cmd` edits): `gate_02_evaluator_escalates` → **2/2 passed** (`local::` and `ipc::`, `0.20s`).
+- `ARIES_TEST_FAKE_DESKTOP` gated to `#[cfg(debug_assertions)]` in [src/main.rs](src/main.rs): `binary_contains_ARIES_TEST_FAKE_DESKTOP=False` in `target\release\aries.exe`, and `self-check --json` passed (`capture_excluded=true`, `captured=true`, `hud_visible=true`, `monitor_healthy=true`).
+- Live stop tests on temporary WinForms window `Aries Live Stop Test` (`HWND=0x57064C`, user-pressed inputs, `HELD=none` after every trial):
+  - **Ask mode**: `Ctrl+Alt+S` / keyboard takeover stopped at `145 chars` (`7.32s`, `pause=1`; `Ctrl` down triggered immediate keyboard takeover before `Alt+S` completed); `double-Esc` stopped at `42 chars` (`1.27s`, `pause=1`); mouse move/click stopped at `66 chars` (`0.95s`, `pause=1`).
+  - **Full mode** (switched by user via `aries mode full`): `Ctrl+Alt+S` / keyboard takeover stopped at `153 chars` (`2.89s`, `pause=1`); `double-Esc` stopped at `178 chars` (`1.01s`, `pause=1`); mouse takeover stopped at `198 chars` (`0.88s`, `pause=1`); keyboard takeover stopped at `732 chars` (`16.06s`, `pause=1`).
 - `cargo clippy --all-targets -- -D warnings` → **0 issues**.
-- `cargo build --release` → exit `0` (`4m 23s`).
+- `cargo build --release` → exit `0` (`3m 16s`).
+
+### Not done
+- Visual Aries window & Full-mode badge UI (Phase 5 Slint interface will wire into `set_full_mode_indicator` / `FullModeToken`).
+- Note: `aries mode` is currently left in **`full`** from your live test; run `.\target\release\aries.exe mode ask` when you want to return to the default `ask` mode.
 
 ### What Full mode cannot protect against
 - Prompt injection from web pages/docs/screen text that causes risky actions within allowed categories (since Full skips all confirmation prompts).
