@@ -525,7 +525,9 @@ pub(in crate::models) fn checked(
             Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
             Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
         };
-        let update = parse(name, &args).and_then(validated)?;
+        let mut normalized = args.clone();
+        normalize_action_targets(name, &mut normalized, true)?;
+        let update = parse(name, &normalized).and_then(validated)?;
         check_fields(name, &args, chat)?;
         Ok((update, finish))
     };
@@ -686,6 +688,10 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
 }
 
 // Serde expects tagged targets. Only tool calls also accept bare query strings.
+// Model arguments sometimes express screen coordinates in thousandths (0..=1000),
+// so convert both axes only when neither is already a valid [0,1] fraction and
+// both are finite thousandths; mixed, negative, or out-of-range values remain
+// untouched for strict validation to reject.
 fn normalize_action_targets(
     name: &str,
     args: &mut Value,
@@ -697,13 +703,40 @@ fn normalize_action_targets(
         _ => return Ok(()),
     };
     for &field in fields {
-        if let Some(raw) = args.get_mut(field)
-            && (is_flat_point(raw) || (allow_strings && raw.is_string()))
-        {
+        let Some(raw) = args.get_mut(field) else {
+            continue;
+        };
+        if is_flat_point(raw) {
+            normalize_point_scale(raw);
+            *raw = json!(target(raw, field)?);
+        } else if let Some(point) = raw.get_mut("point").filter(|p| is_flat_point(p)) {
+            normalize_point_scale(point);
+        } else if allow_strings && raw.is_string() {
             *raw = json!(target(raw, field)?);
         }
     }
     Ok(())
+}
+
+fn normalize_point_scale(point: &mut Value) {
+    let Some(fields) = point.as_object_mut() else {
+        return;
+    };
+    let Some(x) = fields.get("x").and_then(Value::as_f64) else {
+        return;
+    };
+    let Some(y) = fields.get("y").and_then(Value::as_f64) else {
+        return;
+    };
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let fractions = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+    let thousandths = (1.0..=1000.0).contains(&x) && (1.0..=1000.0).contains(&y);
+    if !fractions && thousandths {
+        fields.insert("x".into(), json!(x / 1000.0));
+        fields.insert("y".into(), json!(y / 1000.0));
+    }
 }
 
 fn normalize_block_targets(steps: &mut Value, allow_strings: bool) -> Result<(), ModelError> {
@@ -1002,6 +1035,179 @@ mod tests {
         assert!(
             err.to_string().contains("shapes[0]") && !err.to_string().contains("PRIVATE"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn fractional_tool_points_are_left_untouched() {
+        for (args, expected) in [
+            (
+                json!({"target":{"point":{"x":0.75,"y":0.25}}}),
+                NormPoint { x: 0.75, y: 0.25 },
+            ),
+            (
+                json!({"target":{"x":0.0,"y":1.0}}),
+                NormPoint { x: 0.0, y: 1.0 },
+            ),
+            (
+                json!({"target":{"point":{"x":1.0,"y":1.0}}}),
+                NormPoint { x: 1.0, y: 1.0 },
+            ),
+        ] {
+            let Update::Ready(Action::Click {
+                target: Target::Point(point),
+                ..
+            }) = update("click", args.clone())
+                .unwrap_or_else(|e| panic!("{args} failed: {e}"))
+            else {
+                panic!("{args} did not parse as a point click")
+            };
+            assert_eq!(point, expected, "{args}");
+        }
+    }
+
+    #[test]
+    fn thousand_scale_tool_points_are_normalized() {
+        let cases = [
+            (
+                "move",
+                json!({"target":{"point":{"x":750,"y":250}}}),
+                NormPoint { x: 0.75, y: 0.25 },
+            ),
+            (
+                "click",
+                json!({"target":{"x":640,"y":360}}),
+                NormPoint { x: 0.64, y: 0.36 },
+            ),
+            (
+                "scroll",
+                json!({"target":{"point":{"x":1000,"y":1}},"delta":3}),
+                NormPoint { x: 1.0, y: 0.001 },
+            ),
+        ];
+        for (name, args, expected) in cases {
+            let update = update(name, args.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let target = match update {
+                Update::Ready(
+                    Action::Move { target }
+                    | Action::Click { target, .. }
+                    | Action::Scroll { target, .. },
+                ) => target,
+                other => panic!("{name} parsed as {other:?}"),
+            };
+            assert_eq!(
+                target,
+                Target::Point(expected),
+                "{name} did not normalize its point"
+            );
+            assert!(valid_point(expected));
+        }
+
+        let Update::Ready(Action::Drag {
+            from: Target::Point(from),
+            to: Target::Point(to),
+        }) = update(
+            "drag",
+            json!({
+                "from":{"point":{"x":100,"y":200}},
+                "to":{"x":1000,"y":1000}
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("drag must normalize both endpoints")
+        };
+        assert_eq!(from, NormPoint { x: 0.1, y: 0.2 });
+        assert_eq!(to, NormPoint { x: 1.0, y: 1.0 });
+    }
+
+    #[test]
+    fn action_block_targets_are_normalized() {
+        let Update::Block(block) = update(
+            "action_block",
+            json!({"steps":[
+                {"move":{"target":{"point":{"x":500,"y":250}}}},
+                {"click":{"target":{"x":1000,"y":1000}}},
+                {"scroll":{"target":{"point":{"x":100,"y":200}},"delta":-3}}
+            ]}),
+        )
+        .unwrap()
+        else {
+            panic!("action_block must parse")
+        };
+        assert!(matches!(
+            &block.steps()[0],
+            crate::control::ActionBlockStep::Move {
+                target: Target::Point(NormPoint { x: 0.5, y: 0.25 })
+            }
+        ));
+        assert!(matches!(
+            &block.steps()[1],
+            crate::control::ActionBlockStep::Click {
+                target: Target::Point(NormPoint { x: 1.0, y: 1.0 }),
+                button: MouseButton::Left,
+                count: 1,
+            }
+        ));
+        assert!(matches!(
+            &block.steps()[2],
+            crate::control::ActionBlockStep::Scroll {
+                target: Target::Point(NormPoint { x: 0.1, y: 0.2 }),
+                delta: -3,
+            }
+        ));
+
+        let Update::Ready(Action::Click {
+            target: Target::Point(point),
+            ..
+        }) = gateway_update(
+            super::super::MotorMode::Direct,
+            json!({"ready":{"click":{"target":{"point":{"x":640,"y":360}},"button":"left","count":1}}}),
+        )
+        .map_err(|e| e.error.to_string())
+        .unwrap()
+        else {
+            panic!("gateway click must normalize")
+        };
+        assert_eq!(point, NormPoint { x: 0.64, y: 0.36 });
+    }
+
+    #[test]
+    fn mixed_or_out_of_range_coordinates_are_rejected() {
+        for bad in [
+            json!({"target":{"point":{"x":0.5,"y":500}}}),
+            json!({"target":{"point":{"x":500,"y":0.5}}}),
+            json!({"target":{"point":{"x":-100,"y":500}}}),
+            json!({"target":{"point":{"x":500,"y":-100}}}),
+            json!({"target":{"point":{"x":-0.5,"y":0.5}}}),
+            json!({"target":{"point":{"x":1001,"y":1000}}}),
+            json!({"target":{"point":{"x":1000,"y":1001}}}),
+            json!({"target":{"point":{"x":"500","y":250}}}),
+            json!({"target":{"point":{"x":500,"y":null}}}),
+            json!({"target":{"point":{"x":true,"y":250}}}),
+        ] {
+            assert!(
+                update("click", bad.clone()).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        for bad in [
+            json!({"steps":[{"click":{"target":{"point":{"x":0.5,"y":500}}}}]}),
+            json!({"steps":[{"move":{"target":{"point":{"x":-10,"y":10}}}}]}),
+            json!({"steps":[{"scroll":{"target":{"point":{"x":2000,"y":10}},"delta":1}}]}),
+        ] {
+            assert!(
+                update("action_block", bad.clone()).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        assert!(
+            gateway_update(
+                super::super::MotorMode::Direct,
+                json!({"ready":{"drag":{"from":{"point":{"x":0.25,"y":250}},
+                    "to":{"point":{"x":500,"y":500}}}}}),
+            )
+            .is_err()
         );
     }
 

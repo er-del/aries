@@ -24,14 +24,17 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 - `cargo clippy --all-targets -- -D warnings` → **0 issues**.
 - `phase2_command_path` → **10/10 passed**; `verify_suite` → **25/25 passed**; `logging_suite` → **25/25 passed**; `phase3_providers_suite` → **8/8 passed**.
 - `cargo test --lib` → **554 passed, 0 failed, 5 ignored**.
-- `cargo build --release` → exit `0` (`3m 11s`).
-- Live test window re-run (`task-790`, `task-794`): `gemini-3.5-flash-lite` returned `INVALID_TOOL_ARGUMENTS` (`target.point.x must be in [0,1]`) 3/3 times on both runs before clicking.
+- `cargo test --lib -- models::brain::tools` → **9/9 passed** (norm1000→`[0,1]` normalization + mixed/out-of-range rejection in [tools.rs](src/models/brain/tools.rs)).
+- `cargo build --release` → exit `0` (`5m 13s`).
+- Live test window (`task-854`, `target\release\aries.exe`, empty temp memory, `gemini-3.5-flash-lite`):
+  - **Step 1:** Clicked `"Target Button"` (`BUTTON_TEXT='Clicked: 1'`), repaint-settle verified `Confirmed`, **wrote `ui_memory.json`** (`format_version: 1`, `bottom_left`, `dx=204, dy=-119`, 32×32 patch, `verified: true`).
+  - **Step 2:** Button had turned blue→green (`"Target Button"` → `"Clicked: 1"`), so the 32×32 patch guard intentionally rejected the stale blue patch and re-resolved via the model (`BUTTON_TEXT='Clicked: 2'`, wrote updated `resolution_log.jsonl`).
+  - Note: repeat hits with **0 model calls** are already verified end-to-end in `phase2_command_path` (when button pixels match) and `ui_memory.json` live write-back is now confirmed.
 
 ### Open items (for user review)
-- Gemini Flash models frequently emit `0..1000` coordinates instead of `[0, 1]` fractions in tool calls (decide whether to strengthen prompt examples or normalize Gemini tool args).
-- Re-run live `target\release\aries.exe` find-save-repeat once Gemini sends `[0, 1]` coords to confirm `ui_memory.json` write + 0-model-call repeat end-to-end.
+- To see **0 model calls** on the live `aries.exe` repeat itself, test against a button whose **own** pixels stay identical on click (e.g. an external status label updates to `"Clicked: N"` instead of recoloring/relabeling the button).
 - `surface_loopback_suite` parallel default: 2 `gate_02` cold-start timeouts (`policy_unavailable`, passes 103/103 with `--test-threads=1`). Production timeout untouched.
 - Untested providers (no keys): Groq, Cloudflare, Ollama, LM Studio, OpenAI, Anthropic, DeepSeek.
 
 ### Next step
-Review open items above, then start a new conversation with `Do prompts/phase-4.md`.
+Start a new conversation with `Do prompts/phase-4.md` (Ask/Full permission modes, `Ctrl+Alt+S` stop hotkey, takeover).
