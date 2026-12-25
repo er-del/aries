@@ -1001,6 +1001,53 @@ export component AriesMorphSurface inherits Rectangle {
     }
 }
 
+// Standalone borderless floating Orb/Pill/Panel window for the live Aries app.
+// Created hidden at startup so Ctrl+Alt+Space reveals it immediately.
+export component AriesSurfaceWindow inherits Window {
+    title: "Aries Command Surface";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    width: surface.width + 28px;
+    height: surface.height + 28px;
+
+    in-out property <SurfaceForm> form <=> surface.form;
+    in-out property <SurfaceState> state <=> surface.state;
+    in-out property <bool> full-mode <=> surface.full-mode;
+    in-out property <bool> model-is-local <=> surface.model-is-local;
+    in-out property <string> model-label <=> surface.model-label;
+    in-out property <string> prompt-text <=> surface.prompt-text;
+    in-out property <string> status-title <=> surface.status-title;
+    in-out property <string> status-detail <=> surface.status-detail;
+    in-out property <bool> dark-mode <=> Theme.dark;
+    in-out property <bool> high-contrast <=> Theme.high-contrast;
+    in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+    in-out property <[RecentRequestItem]> recents <=> surface.recents;
+
+    callback submit(string);
+    callback stop-requested();
+    callback resume-requested();
+    callback allow-once();
+    callback deny-requested();
+    callback switch-to-ask();
+    callback form-requested(SurfaceForm);
+    callback step-back();
+
+    surface := AriesMorphSurface {
+        x: 14px;
+        y: 12px;
+        show-voice-preview: false;
+        submit(t) => { root.submit(t); }
+        stop-requested => { root.stop-requested(); }
+        resume-requested => { root.resume-requested(); }
+        allow-once => { root.allow-once(); }
+        deny-requested => { root.deny-requested(); }
+        switch-to-ask => { root.switch-to-ask(); }
+        form-requested(f) => { root.form-requested(f); }
+        step-back => { root.step-back(); }
+    }
+}
+
 // Interactive desktop preview window (sample data only — controls nothing).
 export component AriesSurfacePreviewWindow inherits Window {
     title: "Aries Liquid Glass Preview (Sample Data Only)";

@@ -161,6 +161,23 @@ impl ConfirmationController {
         Ok(())
     }
 
+    /// Attempt to approve once using the live Win32 `WH_KEYBOARD_LL`/`WH_MOUSE_LL`
+    /// physical-input attestation gate. Refuses injected clicks, synthetic keys,
+    /// and UI Automation invocation from any process.
+    pub fn try_allow_once_with_physical_gate(
+        &mut self,
+        current_target: &TargetFingerprint,
+    ) -> Result<(), ApprovalError> {
+        let origin = if crate::control::physical_gate::is_recent_physical_input(
+            crate::control::physical_gate::PHYSICAL_INPUT_WINDOW_MS,
+        ) {
+            ConfirmationInputOrigin::PhysicalMouse
+        } else {
+            ConfirmationInputOrigin::ExternalInjected
+        };
+        self.try_allow_once(origin, current_target)
+    }
+
     /// Consume a previously granted one-time approval, re-verifying target identity.
     pub fn consume_approval(&mut self, current_target: &TargetFingerprint) -> Result<(), ApprovalError> {
         if self.outcome != ConfirmationOutcome::ApprovedOnce {

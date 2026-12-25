@@ -5,8 +5,29 @@
 //! - Supports skipping & resuming without ever leaving a half-saved key or provider.
 
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicI8, Ordering};
 
 use crate::desktop::FakeDesktop;
+
+/// Process-wide hosted screenshot consent flag:
+/// -1 = not yet decided (blocks hosted screenshots until user chooses),
+///  0 = declined (UI Automation text-only mode),
+///  1 = explicitly allowed by user.
+static HOSTED_SCREENSHOT_CONSENT: AtomicI8 = AtomicI8::new(-1);
+
+pub fn set_hosted_screenshot_consent(consent: Option<bool>) {
+    let val = match consent {
+        None => -1,
+        Some(false) => 0,
+        Some(true) => 1,
+    };
+    HOSTED_SCREENSHOT_CONSENT.store(val, Ordering::Release);
+}
+
+/// Returns true ONLY when the user has explicitly allowed screenshots to hosted providers.
+pub fn hosted_screenshots_allowed() -> bool {
+    HOSTED_SCREENSHOT_CONSENT.load(Ordering::Acquire) == 1
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SetupStep {

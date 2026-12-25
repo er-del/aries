@@ -617,6 +617,13 @@ mod native {
                 server_time_ms: None,
                 kind,
             };
+            if origin == InputSource::Physical {
+                if matches!(sample.kind, InputKind::Button { pressed: true, .. }) {
+                    crate::control::physical_gate::record_physical_press();
+                }
+            } else if matches!(sample.kind, InputKind::Button { pressed: true, .. }) {
+                crate::control::physical_gate::record_injected_event();
+            }
             // CardScroll handles only vertical wheel messages.
             if message == WM_MOUSEWHEEL && origin == InputSource::Physical {
                 self.record_scroll(&sample, event);
@@ -629,6 +636,13 @@ mod native {
                 self.keys
                     .decode(event.vkCode, event.flags, event.dwExtraInfo, Instant::now())
             {
+                if sample.source == InputSource::Physical {
+                    if matches!(sample.kind, InputKind::Key { pressed: true, .. }) {
+                        crate::control::physical_gate::record_physical_press();
+                    }
+                } else if matches!(sample.kind, InputKind::Key { pressed: true, .. }) {
+                    crate::control::physical_gate::record_injected_event();
+                }
                 let _ = self.tx.send(Ok(sample));
             }
         }

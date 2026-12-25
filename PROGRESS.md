@@ -162,5 +162,13 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
 - Interactive desktop benchmarks (hotkey→visible p50, idle CPU/RAM) and 150% Windows display-scaling visual check were not run automatically (no mouse/keyboard taken).
 - `surface_loopback_suite::ipc::gate_02_evaluator_escalates` was previously verified passing on clean `HEAD` without the uncommitted `tests/fixtures/surface/*` edits (left untouched).
 
+### Phase 5 hardening pass (physical-input gate, surface window, auth probe, memory store, setup auto-launch) — DONE
+- **Physical-input attestation gate (`src/control/physical_gate.rs`):** Lock-free `WH_KEYBOARD_LL`/`WH_MOUSE_LL` tracker wired in both [src/desktop/win32/input.rs](src/desktop/win32/input.rs) and [src/ui/app.rs](src/ui/app.rs). Strictly refuses **Enable Full** and **Allow once** when hook is inactive, press is stale (`> 500 ms`), or an injected/synthetic/UIA event occurred at or after the physical press.
+- **Dedicated `AriesSurfaceWindow` (`Orb/Pill/Panel`):** Added in [ui/aries_surface.slint](ui/aries_surface.slint), created hidden at startup in [src/ui/app.rs](src/ui/app.rs), opened by `Ctrl+Alt+Space`, evaluating submits through `evaluate_permission_gate` and opening `ConfirmPromptWindow` when Ask mode requires confirmation.
+- **Setup auto-launch & screenshot consent:** `SetupWizardWindow` launches on first run (`!setup_completed && !setup_skipped`); hosted-screenshot consent is persisted in `ui_state.json` and exposed via `ui::setup::hosted_screenshots_allowed()`.
+- **Persistent Memory store & authenticated key test:** `MainWindow` Memory tab loads/searches/confirms-delete/exports real `%LOCALAPPDATA%\Aries\ui_memory.json`. `Test` runs `test_provider_key_live` in [src/ui/keys_vm.rs](src/ui/keys_vm.rs) (authenticates via `x-goog-api-key`, `Authorization: Bearer`, `x-api-key`, or local Ollama `/api/tags`).
+- **Verified:** `cargo test --lib -- control::physical_gate ui::confirm ui::keys_vm ui::memory_vm ui::setup ui::app tray::win32::tray_safety_tests overlay::aries_cursor` → **20 passed** (`0.55s`); `cargo clippy --all-targets -- -D warnings` → **0 errors** (4 Slint export warnings).
+- **Still remaining for live runtime execution:** Routing accepted `AriesSurfaceWindow` commands into a live `ControlRuntime` session worker, enforcing `hosted_screenshots_allowed()` directly inside `src/models/brain/*`, and measuring live hotkey→visible p50 / idle CPU / idle RAM interactively on the user's desktop.
+
 ### Next step
 Phase 5 is complete for this conversation. **Stop before Phase 6.**

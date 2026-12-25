@@ -21,6 +21,7 @@ mod motion;
 mod native;
 mod owner;
 pub mod permission;
+pub mod physical_gate;
 pub mod policy;
 pub mod validation;
 mod work;

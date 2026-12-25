@@ -102,6 +102,28 @@ impl MemoryViewModel {
         self.entries.len() < before
     }
 
+    /// Default persistent JSON store path for the Memory tab UI.
+    pub fn default_store_path() -> std::path::PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        base.join("Aries").join("ui_memory.json")
+    }
+
+    /// Load entries from disk, filtering out any password-field items.
+    pub fn load_from_file(path: &Path) -> Self {
+        let entries: Vec<EditableMemoryEntry> = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self::new(entries)
+    }
+
+    /// Save current non-password entries atomically back to disk.
+    pub fn save_to_file(&self, path: &Path) -> std::io::Result<usize> {
+        self.export_json(path)
+    }
+
     /// Export non-password entries as pretty JSON (atomic write).
     pub fn export_json(&self, path: &Path) -> std::io::Result<usize> {
         let safe: Vec<&EditableMemoryEntry> = self

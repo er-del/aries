@@ -32,6 +32,12 @@ pub struct UiPreferences {
     pub high_contrast: bool,
     #[serde(default)]
     pub command_bar_hotkey: Option<String>,
+    #[serde(default)]
+    pub setup_completed: bool,
+    #[serde(default)]
+    pub setup_skipped: bool,
+    #[serde(default)]
+    pub hosted_screenshot_consent: Option<bool>,
 }
 
 impl UiPreferences {
