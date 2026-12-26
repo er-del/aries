@@ -366,3 +366,36 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
     - `surface_loopback_suite` (6, left untouched as requested): `gate_04_takeover_with_gap_and_pause_bracket`, `gate_18_stalled_subscriber_isolation`, `gate_30_blocked_semantic_snapshot_does_not_delay_release` (both `ipc::` and `local::`)
 - **Untested live (waiting for user `"go"`):** toggling `Mouse also pauses` and `Keyboard also pauses` live in Settings on both Pill and `aries run` (moving mouse, typing, pressing `Esc`, and clicking `Resume`).
 - **Note:** Committed icons/cursor under `assets/` unchanged; left `tests/fixtures/surface/*` and `tests/surface_loopback_suite.rs` uncommitted and untouched.
+
+
+## Phase 6: MCP, skill and doctor — DONE
+
+### Done
+- **`aries mcp --print-config`** ([src/main.rs](src/main.rs)): stripped the Windows `\\?\` verbatim prefix from `current_exe().canonicalize()` so generated stdio configs use plain `C:\...` paths.
+- **`aries doctor`** ([src/doctor.rs](src/doctor.rs)):
+  - Removed leftover `"legacy DeskDive HUD removed"` capture-exclusion text.
+  - Updated `key_fix` on Windows to point to **Windows Credential Manager** (`aries ui -> Models` or `aries credential set <name> --stdin`).
+  - Added `probe_fix` distinguishing auth errors (`401`/`403` -> Credential Manager), local servers (Ollama / LM Studio), DNS, TCP/firewall, and TLS failures.
+  - Wired `explain_elevated_or_uac_error` into `desktop_error_fix` and added an `Elevated windows & UAC` check explaining that Aries runs unelevated and reports UIPI/UAC blocks plainly without retrying.
+  - Added 3 unit tests covering missing-key, unreachable-provider, and elevated/UAC fixes.
+- **Aries skill** ([skills/aries/SKILL.md](skills/aries/SKILL.md)): adapted for Windows 11 Aries (`doctor --json`, `mcp --print-config`, non-destructive `aries connect`, 6 MCP tools, Ask/Full/hard-block/stop rules, Credential Manager storage, untrusted screen content).
+- Did **not** modify `~/.gemini/config/mcp_config.json` (config provided in chat for manual approval).
+
+### Not done
+- Connecting Aries into Antigravity's live `~/.gemini/config/mcp_config.json` (waiting for user confirmation).
+- Phase 7 (Voice) not started.
+
+### How each item was verified
+- `rtk cargo test --bin aries doctor::tests` → **6 passed**.
+- `rtk cargo test --lib -- mcp::tests` → **6 passed**.
+- `rtk cargo test --test config_v04_suite -- doctor` → **10 passed**.
+- `rtk cargo test --test phase4_permissions_suite` → **12 passed**.
+- `rtk cargo clippy --all-targets -- -D warnings` → **No issues found**.
+- `rtk cargo build --release` → **0 errors** (`4m 08s`).
+- Live `.\target\release\aries.exe`:
+  - `mcp --print-config` → plain `C:\Users\Lenovo\Desktop\Aries\target\release\aries.exe` (no `\\?\`).
+  - `doctor --json` → `status: "ok"` with clean Aries capture-exclusion text and `Elevated windows & UAC` check.
+  - Stdio MCP JSON-RPC session (`mcp --headless`) → `EXIT=0`, `initialize` (`2025-06-18`), silent `notifications/initialized`, `tools/list` (6 tools), `session_status` (`confirmation: false`), `desktop_act` with fake `confirm: true` rejected (`-32602`), `session_resume` rejected while terminated (`-32001`), `session_stop` terminated with `permission_mode: "ask"`.
+
+### Next step
+Phase 7: Voice (push-to-talk with hosted or local speech-to-text).

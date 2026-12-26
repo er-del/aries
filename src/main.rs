@@ -1437,8 +1437,20 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
                     .into(),
             );
         }
+        let exe = std::env::current_exe()?.canonicalize()?;
+        let exe_display = {
+            let s = exe.to_string_lossy();
+            #[cfg(windows)]
+            {
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+            }
+            #[cfg(not(windows))]
+            {
+                s.into_owned()
+            }
+        };
         let mut command = vec![
-            std::env::current_exe()?.canonicalize()?,
+            PathBuf::from(exe_display),
             PathBuf::from("mcp"),
         ];
         if headless {

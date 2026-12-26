@@ -289,9 +289,9 @@ async fn display(
     }
     let clean = desktop.observe(request).await?;
     let mode = if caps.capture_exclusion {
-        "OS capture exclusion available (legacy DeskDive HUD removed)".to_owned()
+        "OS capture exclusion available".to_owned()
     } else {
-        "Legacy DeskDive HUD removed; desktop capture verified".to_owned()
+        "Desktop capture verified".to_owned()
     };
     let exclusion_ok = clean.bounds == obs.bounds && !clean.frame.is_empty();
     let _ = hud;
@@ -302,7 +302,7 @@ async fn display(
 fn key_fix(key: &str) -> String {
     if cfg!(windows) {
         format!(
-            "$env:{key} = [System.Net.NetworkCredential]::new('', (Read-Host '{key}' -AsSecureString)).Password"
+            "Open 'aries ui' -> Models to save {key} in Windows Credential Manager, or pipe it via: aries credential set <name> --stdin"
         )
     } else {
         format!("read -rs -p '{key} ' {key} && export {key}")
@@ -450,29 +450,57 @@ pub(crate) async fn models(
     }
     let probes = endpoints.into_iter().map(|url| async move {
         let result = probe(&url).await;
-        (url.origin().ascii_serialization(), result)
+        (url, result)
     });
-    for (origin, result) in futures::future::join_all(probes).await {
+    for (url, result) in futures::future::join_all(probes).await {
+        let origin = url.origin().ascii_serialization();
         match result {
             Ok(()) => report.check(origin, true, DoctorDetailConnected, ""),
             Err(error) => report.check(
                 origin,
                 false,
                 probe_detail(&error),
-                match error {
-                    ProbeFailure::Status(401 | 403) | ProbeFailure::WebSocketStatus(401 | 403) => {
-                        "Check provider authentication"
-                    }
-                    _ => "Check the configured provider endpoint and network",
-                },
+                probe_fix(&url, &error),
             ),
         }
     }
     Ok(())
 }
 
-fn desktop_error_fix(_message: &str) -> &'static str {
-    DISPLAY_FIX
+fn probe_fix(url: &Url, error: &ProbeFailure) -> &'static str {
+    match error {
+        ProbeFailure::Status(401 | 403) | ProbeFailure::WebSocketStatus(401 | 403) => {
+            "Authentication failed. Update the API key in 'aries ui' -> Models (Windows Credential Manager)."
+        }
+        _ if local(url) => {
+            "Local provider is unreachable. Start your local server (for example Ollama or LM Studio) and verify the endpoint URL."
+        }
+        ProbeFailure::Dns => {
+            "Could not resolve provider host. Check your internet connection, DNS settings, and the configured endpoint URL."
+        }
+        ProbeFailure::Tcp => {
+            "Could not connect to provider endpoint. Check your firewall/proxy and confirm the server is reachable."
+        }
+        ProbeFailure::Tls => {
+            "TLS certificate check failed. Check your system clock, VPN/proxy certificates, and the configured endpoint URL."
+        }
+        _ => {
+            "Provider is unreachable. Check your network connection, firewall, and the configured endpoint URL."
+        }
+    }
+}
+
+fn desktop_error_fix(message: &str) -> &'static str {
+    aries::control::permission::explain_elevated_or_uac_error(message).unwrap_or(DISPLAY_FIX)
+}
+
+fn elevation_note(report: &mut Report) {
+    report.check(
+        "Elevated windows & UAC",
+        true,
+        "Aries runs without administrator rights; elevated/admin windows and UAC prompts are blocked by Windows UIPI and reported plainly without retrying.",
+        "",
+    );
 }
 
 pub async fn run_with_options(
@@ -494,6 +522,7 @@ pub async fn run_with_options(
         let fix = desktop_error_fix(&message);
         report.check(DoctorCheckDesktop, false, message, fix);
     }
+    elevation_note(&mut report);
     models(&mut report, config, store, all_routes).await?;
     report.print(json, locale)?;
     Ok(())
@@ -605,6 +634,34 @@ mod tests {
                 "{endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn key_fix_guides_user_to_credential_manager() {
+        let fix = super::key_fix("GEMINI_API_KEY");
+        if cfg!(windows) {
+            assert!(fix.contains("Windows Credential Manager"), "{fix}");
+            assert!(fix.contains("GEMINI_API_KEY"), "{fix}");
+        }
+    }
+
+    #[test]
+    fn probe_fix_distinguishes_local_remote_and_auth_failures() {
+        let local_url = Url::parse("http://127.0.0.1:11434/api/tags").unwrap();
+        let remote_url = Url::parse("https://generativelanguage.googleapis.com/v1beta/models").unwrap();
+        let local_fix = super::probe_fix(&local_url, &super::ProbeFailure::Tcp);
+        assert!(local_fix.contains("Ollama") && local_fix.contains("LM Studio"), "{local_fix}");
+        let auth_fix = super::probe_fix(&remote_url, &super::ProbeFailure::Status(401));
+        assert!(auth_fix.contains("Credential Manager"), "{auth_fix}");
+        let dns_fix = super::probe_fix(&remote_url, &super::ProbeFailure::Dns);
+        assert!(dns_fix.contains("resolve") && dns_fix.contains("internet"), "{dns_fix}");
+    }
+
+    #[test]
+    fn desktop_error_fix_explains_elevated_or_uac_blocking() {
+        let fix = super::desktop_error_fix("SendInput (0/1): Access is denied. (os error 5)");
+        assert!(fix.contains("administrator") && fix.contains("UAC"), "{fix}");
+        assert_eq!(super::desktop_error_fix("unrelated error"), super::DISPLAY_FIX);
     }
 
 }
