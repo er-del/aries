@@ -223,3 +223,14 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
 - **Settings toggle:** Added `"Pause when I use mouse or keyboard"` (`pause_on_user_input`, default `false`, persisted in `ui_state.json`) in [ui/main_window.slint](ui/main_window.slint), [src/ui/state.rs](src/ui/state.rs), and [src/ui/app.rs](src/ui/app.rs).
 - **Verified:** `cargo test --lib -- ui:: overlay::aries_cursor` → **33 passed**; `cargo test --test phase4_permissions_suite` → **12 passed**; `cargo clippy --all-targets -- -D warnings` → **No issues found**; `cargo build --release` → **0 errors, 0 warnings** (`6m 56s`). Visually inspected `home_light.png` & `settings_full_dark.png`.
 - **Next (waiting for user `"go"`):** Back up `%LOCALAPPDATA%\Aries`, run live Ask-mode test of `target\release\aries.exe` (Orb click/morph/drag, Pill `"open Notepad"`, cursor visibility, Settings toggle, every tab, Confirmation, Stop, Gemini Live with screenshot consent once user enters key), update `docs/QA.md`, then restore backup. No Phase 6 or voice work.
+
+### Live QA pass completed (`aad6525`, Ask mode, backup restored)
+- Backed up `%LOCALAPPDATA%\Aries` (`15` files) and restored it cleanly afterwards (`15` files). App was in `full` mode before backup; switched to `ask` for testing and left in **`ask`**.
+- **Verified live on `target\release\aries.exe ui`:** `33.98 MB` RAM, **`0.00%`** idle CPU, click-through (`on_orb=True`, `empty_passes_through=True`), hover-glow only (`1_HOVER_OPENED_PILL=False`), click Orb→Pill (`2_CLICK_OPENED_PILL=True FOCUSED=True`), expand inward (`win_x=1437`), Pill `"open Notepad"` (`0 -> 1`) + `"scroll down"` + `"minimize this"` (`NOTEPAD_MINIMIZED=True`), Panel with real live recents (`0 calls`, `Ask mode (safe)`), `Ctrl+Alt+S` stop, drag persistence (`(1827,81) -> (1727,141)`), `Aries.Cursor` hidden/click-through (`EX=0x080800A8`, `AFF=17`).
+- **Verified live on `target\release\aries.exe run` (`gemini-live-1`, Ask mode):** `doctor` `[ok]` (`legacy DeskDive HUD removed`, WS connected), opened Notepad (`*Untitled - Notepad`, typed `"Aries Test"`), replied `"I've opened Notepad and typed Aries Test inside it for you."`, reached `event=finished` → `Ready` (`10,588` text in, `126` out, `micro_usd: 9116`).
+- **Open issues logged in [docs/QA.md](docs/QA.md):**
+  1. `hosted_screenshots_allowed()` ignores saved `ui_state.json` in CLI `aries run` (so `image_input_tokens: 0` even when consent is `true`).
+  2. Pill displays `"Google Gemini..."` instead of concise `"gemini-live-1"`.
+  3. Panel `Dark` button text slightly left-aligned.
+  4. Multi-step Gemini Live loop not yet wired into floating Pill; Settings `"Pause when I use mouse or keyboard"` toggle not yet synced to live `ControlConfig`.
+  5. Human-only visual/physical checks listed in `docs/QA.md`.
