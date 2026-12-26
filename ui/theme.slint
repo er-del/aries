@@ -6,34 +6,34 @@ export global Theme {
     in-out property <bool> dark: false;
     in-out property <bool> high-contrast: false;
     in-out property <bool> reduce-motion: false;
-    // Single accent color (Windows 11 blue by default)
-    in-out property <color> accent: dark ? #4cc2ff : #0f6cbd;
+    // Single restrained accent color (slate-neutral UI; accent reserved for focal actions & focus rings)
+    in-out property <color> accent: dark ? #a3c9ff : #0f6cbd;
 
-    // Surface palette (clean, calm Windows 11 layered surfaces)
+    // Calm translucent slate-glass surface palette (from user-tweaked Stitch workspace)
     out property <color> canvas-bg: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #141414 : #e9ecf0);
+        : (dark ? #11151c : #f2f4f8);
     out property <color> surface-bg: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #242424 : #ffffff);
+        : (dark ? #232831 : #ffffff);
     out property <color> surface-elevated: high-contrast
         ? (dark ? #0a0a0a : #f5f5f5)
-        : (dark ? #2c2c2c : #f7f8fa);
+        : (dark ? #2f3642 : #f8f9fc);
     out property <color> surface-subtle: high-contrast
         ? (dark ? #111111 : #f0f0f0)
-        : (dark ? #1d1d1d : #f3f5f8);
+        : (dark ? #2a303b : #f3f5f9);
     out property <color> border: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #383838 : #dfe3e8);
+        : (dark ? #e2e8f028 : #94a3b838);
     out property <color> border-subtle: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #2f2f2f : #eaedf1);
+        : (dark ? #e2e8f01f : #94a3b82b);
     out property <color> border-strong: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #555555 : #c4cbd4);
+        : (dark ? #e2e8f042 : #94a3b859);
     out property <color> hairline-highlight: high-contrast
         ? transparent
-        : (dark ? #ffffff12 : #ffffffcc);
+        : (dark ? #ffffff24 : #fffffff0);
 
     // Simulated soft multi-layer shadow colors (works in Slint software renderer)
     out property <color> shadow-1: high-contrast ? transparent : (dark ? #00000055 : #0f172a14);
@@ -116,27 +116,27 @@ export global Theme {
     out property <duration> anim-normal: reduce-motion ? 0ms : 180ms;
     out property <duration> anim-slow: reduce-motion ? 0ms : 260ms;
 
-    // Liquid glass simulation tokens (works in Slint software renderer)
+    // Calm frosted slate-glass simulation tokens (works in Slint software renderer)
     out property <color> glass-top: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #2d3138e8 : #fffffff0);
+        : (dark ? #343b47e6 : #ffffffea);
     out property <color> glass-bottom: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #1b1e24e6 : #eef3f9eb);
+        : (dark ? #232831e4 : #f4f6fae6);
     out property <color> glass-sheen: high-contrast
         ? transparent
-        : (dark ? #ffffff22 : #ffffffbb);
+        : (dark ? #ffffff1c : #ffffffd4);
     out property <color> glass-rim: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #ffffff36 : #ffffffe6);
+        : (dark ? #e2e8f042 : #ffffffeb);
     out property <color> glass-edge: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #4b556380 : #cbd5e1b0);
-    out property <color> glow-idle: high-contrast ? transparent : (dark ? #38bdf822 : #0f6cbd18);
-    out property <color> glow-active: high-contrast ? transparent : (dark ? #38bdf858 : #0f6cbd34);
-    out property <color> glow-warn: high-contrast ? transparent : (dark ? #fbbf2448 : #d977062e);
-    out property <color> glow-ok: high-contrast ? transparent : (dark ? #4ade8044 : #16a34a28);
-    out property <color> glow-danger: high-contrast ? transparent : (dark ? #f8717155 : #dc262632);
+        : (dark ? #e2e8f033 : #94a3b84a);
+    out property <color> glow-idle: high-contrast ? transparent : (dark ? #e2e8f01a : #64748b18);
+    out property <color> glow-active: high-contrast ? transparent : (dark ? #a3c9ff44 : #0f6cbd28);
+    out property <color> glow-warn: high-contrast ? transparent : (dark ? #fbbf2440 : #d9770626);
+    out property <color> glow-ok: high-contrast ? transparent : (dark ? #4ade803b : #16a34a22);
+    out property <color> glow-danger: high-contrast ? transparent : (dark ? #f8717148 : #dc26262a);
     out property <color> stage-top: dark ? #10151f : #dfe8f4;
     out property <color> stage-bottom: dark ? #181c24 : #eef2f7;
     out property <color> stage-window: dark ? #1e232ce0 : #ffffffcc;

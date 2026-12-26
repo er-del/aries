@@ -645,6 +645,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     );
     ui.set_high_contrast(prefs.lock().unwrap().high_contrast);
     ui.set_reduce_motion(prefs.lock().unwrap().reduce_motion);
+    ui.set_pause_on_user_input(prefs.lock().unwrap().pause_on_user_input);
     ui.set_full_mode_active(initial_full);
     ui.set_full_switch_allowed(hooks_live);
     ui.set_active_tab(MainTab::Home);
@@ -1450,6 +1451,24 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
+    // Wire "Pause when I use mouse or keyboard" Settings toggle (persisted in ui_state.json).
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_pause_on_input(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                p.pause_on_user_input = !p.pause_on_user_input;
+                let _ = p.save_to(&pp);
+                p.pause_on_user_input
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_pause_on_user_input(next);
+            }
+        });
+    }
+
     // Enable Full mode — strictly gated by real physical-input attestation!
     let ui_w = ui.as_weak();
     #[cfg(windows)]
@@ -1541,10 +1560,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
 
+    let cursor_overlay = crate::ui::cursor_win32::spawn_cursor_overlay();
     tlog("entering event loop (run_event_loop_until_quit)");
     let _keep_setup_alive = setup_slot;
     ui.show()?;
     slint::run_event_loop_until_quit()?;
+    cursor_overlay.quit();
     stop_flag.store(true, Ordering::Relaxed);
     #[cfg(windows)]
     if let Some(ref s) = surface {

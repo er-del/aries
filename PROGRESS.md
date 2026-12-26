@@ -196,3 +196,30 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
 
 ### Next step
 Phase 5 is complete for this conversation. **Stop before Phase 6.**
+
+## Phase 5.1: UI Redesign (Smaller, Translucent, Single Morph Surface, Live Gemini Test) — IN PROGRESS
+- **Committed baseline:** `9634a75` (`gemini-live-1` default, DeskDive legacy HUD removed, `pause_on_user_input = false` default, Stitch tilted cursor SVG + `aries_cursor.rs`, valid 7-size `assets/aries.ico`, 30 new Lucide/`rust-ui/ui` icons wired in `ui/main_window.slint`). Uncommitted `tests/fixtures/surface/*` and `tests/surface_loopback_suite.rs` left untouched.
+- **Root causes documented in [docs/QA.md](docs/QA.md):**
+  - Orb↔Pill jump/jitter caused by instant `58→620` resize, teleporting Pill to top-center instead of expanding from Orb, recreating DIB every repaint, hover-expand timer (`180 ms`), and missing Pill drag/Collapse button.
+  - Standalone click-through `WDA_EXCLUDEFROMCAPTURE` cursor window needed after removing `src/overlay/win32.rs`.
+  - `"Pause when I use mouse or keyboard"` toggle missing from Settings UI (`pause_on_user_input` exists in core).
+  - Multi-step Gemini Live loop not yet wired into floating Pill (`aries run` handles full model loop; earlier CLI run was blind due to `hosted_screenshot_omitted_no_consent`).
+- **Stitch mockups queued** in project `13961557311326598236` (`Orb & Cursor AI Workspace`, conversation `8812123477450406489`):
+  - `node_12829781484725830429` (Morph Sheet Light)
+  - `node_6965827904206106029` (Morph Sheet Dark)
+  - `node_3792651489172109854` (Confirmation Prompt Light & Dark)
+  - `node_15037340323411485984` (Main Window Light)
+  - `node_8960014065656085428` (Main Window Dark)
+  - `node_13464797622524623791` (First-Run Setup Wizard Light & Dark)
+- **Exact resume point:** Show Stitch mockups inline (`project_preview`) → **STOP for user design approval** AND wait for **"go"** before backing up `%LOCALAPPDATA%\Aries` and running live mouse/keyboard tests (`"open Notepad"` in Pill, full Gemini Live QA). Do not start Phase 6 or voice work.
+
+### Rebuild implemented (from user-tweaked Stitch workspace — `Orb & Cursor AI Workspace`)
+- Applied user's Stitch tweaks: **transparent stacked-depth Aries logo** (no blue background tile in Orb/Pill) and **calm translucent slate-glass palette** (neutral slate surfaces instead of all-blue) in [ui/theme.slint](ui/theme.slint) and [src/ui/surface_win32.rs](src/ui/surface_win32.rs). Honored Stitch canvas comment: ignored old UI above `y = -1654`. **Did not modify any `.ico` or `.svg` in `assets/`.**
+- **Single-surface morphing Orb / Pill / Panel** ([src/ui/surface_win32.rs](src/ui/surface_win32.rs)):
+  - ONE fixed-size `UpdateLayeredWindow(ULW_ALPHA)` canvas (`456×424 px` logical incl. glow margin) + persistent cached `CreateDIBSection` (zero resize flicker/teleport/GDI churn; empty `alpha == 0` pixels pass clicks through).
+  - Exact sizes: `48×48` Orb, `420×52` Pill (with Collapse button, Expand button, Stop when active, model label, focused input + caret), `420×320` Panel (real `telemetry/` recents, Light/Dark toggle, `Ask mode (safe)` / `Switch to Ask` — never `Switch to Full`).
+  - Smooth `200 ms` eased cubic morph expanding **inward** away from screen edges; hover adds **only a soft glow** (never opens on hover); click or drag on **both** Orb and Pill (`> 4 px` = drag, persists `orb_x`/`orb_y`); respects Windows `SPI_GETCLIENTAREAANIMATION`; zero animation while idle; `WDA_EXCLUDEFROMCAPTURE`.
+- **Standalone click-through Aries cursor overlay** ([src/ui/cursor_win32.rs](src/ui/cursor_win32.rs)): `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, `WDA_EXCLUDEFROMCAPTURE`, rendering tilted Stitch cursor from `overlay::aries_cursor::render_aries_cursor`, sleeping at ~0% CPU when idle.
+- **Settings toggle:** Added `"Pause when I use mouse or keyboard"` (`pause_on_user_input`, default `false`, persisted in `ui_state.json`) in [ui/main_window.slint](ui/main_window.slint), [src/ui/state.rs](src/ui/state.rs), and [src/ui/app.rs](src/ui/app.rs).
+- **Verified:** `cargo test --lib -- ui:: overlay::aries_cursor` → **33 passed**; `cargo test --test phase4_permissions_suite` → **12 passed**; `cargo clippy --all-targets -- -D warnings` → **No issues found**; `cargo build --release` → **0 errors, 0 warnings** (`6m 56s`). Visually inspected `home_light.png` & `settings_full_dark.png`.
+- **Next (waiting for user `"go"`):** Back up `%LOCALAPPDATA%\Aries`, run live Ask-mode test of `target\release\aries.exe` (Orb click/morph/drag, Pill `"open Notepad"`, cursor visibility, Settings toggle, every tab, Confirmation, Stop, Gemini Live with screenshot consent once user enters key), update `docs/QA.md`, then restore backup. No Phase 6 or voice work.

@@ -12,6 +12,7 @@ slint::include_modules!();
 
 pub mod app;
 pub mod confirm;
+pub mod cursor_win32;
 pub mod executor;
 pub mod keys_vm;
 pub mod main_vm;

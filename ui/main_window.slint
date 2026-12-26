@@ -175,6 +175,7 @@ export component MainWindow inherits Window {
     in-out property <string> stop-hotkey: "Ctrl+Alt+S / double-Esc";
     in-out property <string> data-dir: "%LOCALAPPDATA%\\Aries";
     in-out property <bool> start-with-windows: false;
+    in-out property <bool> pause-on-user-input: false;
     in-out property <string> theme-choice: "System";
     in-out property <string> screenshot-consent-label: "Not set (text-only)";
     in-out property <string> memory-search: "";
@@ -195,6 +196,7 @@ export component MainWindow inherits Window {
 
     callback open-command-bar();
     callback open-setup-wizard();
+    callback toggle-pause-on-input();
     callback toggle-screenshot-consent();
     callback test-provider(string);
     callback select-provider(string);
@@ -748,6 +750,28 @@ export component MainWindow inherits Window {
                                 Text { text: "Stop hotkey: " + root.stop-hotkey + " · Hotkey rebinding is not configurable yet."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
                             }
                             VerticalLayout { alignment: center; SmallPill { label: root.bar-hotkey; bg: Theme.surface-bg; fg: Theme.text-primary; } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Pause when I use mouse or keyboard"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text {
+                                    text: root.pause-on-user-input
+                                        ? "On: moving your mouse or typing pauses Aries immediately."
+                                        : "Off (continuous): only Stop and " + root.stop-hotkey + " stop Aries. Inputs may collide.";
+                                    color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    label: root.pause-on-user-input ? "On" : "Off";
+                                    primary: root.pause-on-user-input;
+                                    clicked => { root.toggle-pause-on-input(); }
+                                }
+                            }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
                         HorizontalLayout {

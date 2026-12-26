@@ -40,6 +40,8 @@ pub struct UiPreferences {
     pub hosted_screenshot_consent: Option<bool>,
     #[serde(default)]
     pub active_provider: Option<String>,
+    #[serde(default)]
+    pub pause_on_user_input: bool,
 }
 
 impl UiPreferences {
