@@ -1,65 +1,69 @@
 # Aries — Feature Inventory & Live QA Report
 
-Last updated: **2026-12-26** (commit `9634a75`).
+Last updated: **2026-12-26** (live tested on **`target\release\aries.exe`** built from **`aad6525`**, Ask mode, 1920×1080 at 96 DPI / 100%).
 Status legend: **Works (seen)** · **Broken** · **Needs my test** · **Not built / hidden**
 
-> **Note:** Earlier live QA runs tested pre-`9634a75` builds (`target\release\aries.exe` from Phase 5 QA). After `9634a75`, DeskDive's legacy HUD was removed, `gemini-live-1` became the default Live model, `pause_on_user_input` became `false` by default, the Stitch tilted cursor SVG was updated, and 30 new Lucide/`rust-ui/ui` icons were added. Full live re-verification awaits user **"go"** + backup of `%LOCALAPPDATA%\Aries`.
+> **Live QA Session (`aad6525`):** `%LOCALAPPDATA%\Aries` backed up (`15` files) before testing and restored afterwards (`15` files). App was in **`full`** mode beforehand; switched to **`ask`** mode for testing and left safely in **`ask`**. Test `Notepad` closed cleanly. Zero API keys printed/logged.
 
-## Root Causes Already Identified (Before Redesign)
-1. **Orb ↔ Pill jump & jitter (`src/ui/surface_win32.rs`):**
-   - `target_logical_size()` snaps instantly (`0 ms`, no easing) from `58×58` Orb to `620×54` Pill.
-   - `desired_position()` **teleports** the Pill to top-center `(center, 88)` instead of stretching outward/inward from the Orb's own position.
-   - `present_pixmap()` allocates a fresh `CreateDIBSection` + `CreateCompatibleDC` + `GetDC` on every repaint (including caret blink).
-   - `WM_MOUSEMOVE` starts `TIMER_HOVER_EXPAND` (180 ms) instead of hover-glow-only.
-   - Pill has no Collapse button and cannot be dragged (only Orb can drag).
-2. **Aries cursor not rendered live:**
-   - Removing DeskDive's legacy HUD (`src/overlay/win32.rs`) removed the only caller of `composite_aries_cursor`. A standalone click-through `WDA_EXCLUDEFROMCAPTURE` cursor overlay window is needed to show the new tilted cursor (`assets/ui/cursor/aries_cursor.svg`) during actions.
-3. **Blind Gemini Live run in CLI:**
-   - Every turn logged `hosted_screenshot_omitted_no_consent` because hosted-screenshot consent was off, so `gemini-live-1` received `image_input_tokens: 0` and paused after 3 ineffective actions.
-4. **UI multi-step AI tasks:**
-   - Instant offline commands (`"open Notepad"`, `"scroll down"`, `"minimize this"`, `"close this"`, `"press ..."`, `"type ..."`) execute via `src/ui/executor.rs`. Natural-language multi-step AI tasks inside the floating Pill currently return `"Model loop not wired in UI yet"` (full Gemini Live loop works via `aries.exe run`).
+## Live Findings From `aad6525`
+### Passing Live (verified on real desktop)
+- **Idle RAM / CPU:** **`33.98 MB`** RAM (`< 80 MB`), **`0.00%`** idle CPU (2 s window).
+- **Single-surface morphing Orb / Pill / Panel (`Aries.CommandSurface`):** `456×424` fixed canvas, `STYLE=0x94000000` (`WS_POPUP`), `EX=0x08080088`, `AFF=17` (`WDA_EXCLUDEFROMCAPTURE`).
+  - **Click-through:** `WindowFromPoint` returns `Aries.CommandSurface` on the Orb (`on_orb=True`) and passes straight through on empty canvas pixels (`empty_passes_through=True`).
+  - **Hover-glow only:** hovering the Orb center `(1851, 105)` for `500 ms` did **NOT** open the Pill (`1_HOVER_OPENED_PILL=False`).
+  - **Click Orb → Pill:** smoothly morphed to `420×52` capsule (`2_CLICK_OPENED_PILL=True`) with keyboard focus (`FOCUSED=True`) and blinking caret.
+  - **Expand inward:** Orb at `(1827, 81)` anchored right side and expanded **leftward** (`win_x=1437`) so nothing left the screen.
+  - **Pill instant commands:** `"open Notepad"` (`0 -> 1` Notepad, `action_log`: `open`/`dispatched`/`ask`), `"scroll down"` (`scroll`/`dispatched`), `"minimize this"` (`NOTEPAD_MINIMIZED=True`).
+  - **`Ctrl+Alt+Space`:** opened Pill focused (`4_HOTKEY_FOCUSED=True`).
+  - **Panel:** Expand button opened `420×320` Panel (`6_PANEL_OPENED=True`) showing the exact live recents (`05:08 · 0 calls · instant`), `Dark` pill, and `Ask mode (safe)` (never `Switch to Full`).
+  - **`Ctrl+Alt+S`:** logged `stop` / `stopped` with Aries alive (`8_CTRL_ALT_S_ALIVE=True`).
+  - **Drag persistence:** dragging `(-100, +60)` saved `orb_x=1727, orb_y=141` (exact delta from `(1827, 81)`) in `ui_state.json`.
+- **Click-through Aries cursor window (`Aries.Cursor`):** spawned hidden (`VIS=False`, `EX=0x080800A8`, `AFF=17`) sleeping at 0% CPU when idle.
+- **Gemini Live CLI (`gemini-live-1`, Ask mode, `pause_on_user_input = false`):**
+  - `aries.exe doctor`: all 6 checks `[ok]`, including `legacy DeskDive HUD removed` and `wss://generativelanguage.googleapis.com connected`.
+  - `aries.exe run --text-only --dev --prompt "Open Notepad and write Aries Test in it."`: launched `Notepad` (`PID 10376`, **`*Untitled - Notepad`**), typed **`"Aries Test"`**, replied `"I've opened Notepad and typed Aries Test inside it for you."`, reached `event=finished` → `Ready` (`10,588` text in, `126` out, `micro_usd: 9116`).
 
-## Complete User-Facing Feature Inventory
+### Real Issues / Polish Found (honest list)
+1. **CLI `hosted_screenshots_allowed()` ignores saved `ui_state.json`:** even with `"hosted_screenshot_consent": true`, `aries.exe run` logged `hosted_screenshot_omitted_no_consent` (`image_input_tokens: 0`). Fix: load `ui_state.json` in `hosted_screenshots_allowed()` before checking the atomic flag.
+2. **Pill model label shows `"Google Gemini..."` instead of `"gemini-live-1"`:** `src/ui/app.rs` passes provider display name instead of concise model ID.
+3. **Panel `Dark` button text slightly left-aligned** (`tb_x + 13px` in `surface_win32.rs`).
+4. **Multi-step Gemini Live loop not yet wired into the floating Pill:** Pill runs instant offline commands (`0 calls`); full Gemini Live loops run via `aries.exe run`.
+5. **Settings `"Pause when I use mouse or keyboard"` toggle** saves `ui_state.json` (`pause_on_user_input`), not yet synced into live `ControlConfig` / executor.
+6. **Needs human test (not automated):** eyeballing the live translucent Orb/Pill/Panel & `Aries.Cursor` over your wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides them from BitBlt), `Enable Full…` and `Allow once` physical-input checks, `Models` key Save/Remove/Test, `Memory` JSON CRUD, `Activity` filter clicks, `Settings → Run setup wizard`, tray right-click menu (`Open Aries` / `Quit`), `150%` Windows scaling, and repeat UI-memory call after moving a window.
 
-| # | Feature | Where in UI / CLI | Code Location | Status | Notes |
-|---|---|---|---|---|---|
-| 1 | Resting Orb (`~48 px`, frameless, transparent, always-on-top, excluded from capture) | Floating desktop surface | `src/ui/surface_win32.rs` | **Broken** | Currently `58 px`, opens on 180 ms hover instead of click-only, teleports on expand instead of stretching in place. |
-| 2 | Pill (`~420×52 px`, click to expand from Orb, Collapse/Esc back, drag anywhere, expand inward near edge) | Floating desktop surface | `src/ui/surface_win32.rs` | **Broken** | Currently `620×54`, jumps to top-center, no Collapse button, not draggable, no 180–220 ms smooth morph. |
-| 3 | Pill `Ctrl+Alt+Space` global hotkey + focus + caret | Global hotkey → Pill | `src/ui/app.rs`, `src/ui/surface_win32.rs` | **Needs my test** | Previously worked live (`~18–22 ms` net); re-test on rebuilt release app. |
-| 4 | Pill `"open Notepad"` / instant offline commands | Pill text submit | `src/ui/executor.rs` | **Needs my test** | Previously worked live on older build; unit tests pending/running; re-test after user says "go". |
-| 5 | Pill multi-step AI commands (Gemini Live) | Pill text submit | `src/ui/executor.rs` | **Broken** (not wired) | Currently displays `"Model loop not wired in UI yet"` — needs wiring to live `ControlRuntime` / Gemini Live loop. |
-| 6 | Pill Panel (recent requests + `0 calls` badge + quick settings + theme toggle + `Switch to Ask`) | Pill Expand button | `src/ui/surface_win32.rs` | **Works (seen)** (pre-redesign) | Shows real `telemetry/` recents; never offers `Switch to Full`. Needs visual polish & hover-glow-only update. |
-| 7 | Orb/Pill drag position persistence | Floating desktop surface → `ui_state.json` | `src/ui/surface_win32.rs`, `src/ui/state.rs` | **Needs my test** | Pill dragging not built yet; Orb drag persistence needs manual live check. |
-| 8 | Click-through Aries tilted cursor (excluded from screenshots) | Desktop overlay during acting | `src/overlay/aries_cursor.rs`, `assets/ui/cursor/*.svg` | **Broken** (no live window) | Renderer + Stitch tilted SVG updated & unit-tested (2/2); standalone Win32 click-through window not built yet. |
-| 9 | Global Stop hotkey (`Ctrl+Alt+S`) & Stop button | Pill / Tray / global | `src/ui/app.rs`, `src/control/owner/intervention.rs` | **Works (seen)** | Stops immediately in Ask & Full; releases all modifiers. |
-| 10 | `"Pause when I use mouse or keyboard"` toggle | Settings tab | `src/config/mod.rs`, `src/control/owner/intervention.rs` | **Not built / hidden** (UI switch missing) | Core flag `pause_on_user_input` exists (default `false`); Settings UI toggle not wired yet. |
-| 11 | Permission gate (Ask/Full, 7 risky categories, hard blocks, own-window block, download-pipe block) | Core + UI executor | `src/control/permission.rs`, `src/control/owner/admission.rs` | **Works (seen)** | `phase4_permissions_suite` 12/12 passed (with `pause_on_user_input: true` for takeover tests). |
-| 12 | `aries mode full` CLI refusal | CLI | `src/main.rs` | **Works (seen)** | Refuses with exit code `2` and points to Settings window. |
-| 13 | Physical-input attestation for `Allow once` & `Enable Full` | Hooks + Confirm + Settings | `src/control/physical_gate.rs`, `src/ui/app.rs` | **Needs my test** | Unit-tested; `WH_KEYBOARD_LL`/`WH_MOUSE_LL` live refusal of injected input needs human test. |
-| 14 | Confirmation prompt (Ask mode) + password-field strict refusal | Popup dialog | `ui/confirm_prompt.slint`, `src/ui/confirm.rs` | **Needs my test** | Deny focused by default, Esc/30s timeout denies. Needs live Ask-mode `"close this"` test. |
-| 15 | System tray (Status, Open Aries, Pause/Resume, Stop, Switch to Ask, Quit — no Switch to Full) | Windows notification area | `src/tray/win32.rs` | **Needs my test** | Menu items unit-tested (`tray_safety_tests`); live right-click & reopen after close need human test. |
-| 16 | Main Window shell (resize, close-to-tray, Aries icon, sidebar, `Built with Slint`) | Desktop window | `ui/main_window.slint`, `src/ui/app.rs` | **Works (seen)** (pre-redesign) | `736×519` resize clean; `WM_CLOSE` keeps app alive; raw `ShowWindow` leaves Slint unpainted (use Tray → Open Aries). |
-| 17 | Main Window → Home (Status, Active model, Hotkeys, Recent activity, Setup banner) | Home tab | `ui/main_window.slint`, `src/ui/main_vm.rs` | **Works (seen)** | Scrollable, real `telemetry/` rows, updated Lucide icons verified in screenshots. |
-| 18 | Main Window → Models (list from `config/models.toml`, `gemini_live` / `gemini-live-1`, masked Credential Manager key Save/Remove/Test, `Use`) | Models tab | `ui/main_window.slint`, `src/ui/keys_vm.rs` | **Needs my test** | `gemini_live` added (`free_tier = true`, `fallback_models = []`); `keys_vm` supports `wss://` → `https://` `/v1beta/models` probe. Live key save/test/Use needs user key. |
-| 19 | Main Window → Memory (search, Verified / Needs re-verify / Read-only, inline edit clears verified, confirm-delete, atomic JSON export) | Memory tab | `ui/main_window.slint`, `src/ui/memory_vm.rs` | **Needs my test** | `memory/default.md` displays `Read-only`; JSON CRUD unit-tested; needs live edit/delete/export test. |
-| 20 | Main Window → Activity (JSONL reader, skips damaged lines, `All`/`Allowed`/`Blocked`/`0 calls` filters, model call count) | Activity tab | `ui/main_window.slint`, `src/ui/main_vm.rs` | **Needs my test** | Rows verified; live filter button clicks need test. |
-| 21 | Main Window → Settings (Theme Light/Dark, Hosted screenshots consent toggle, `Run setup wizard`, Permission mode + one-time Full warning, Hotkeys notice, Data dir, Start with Windows notice) | Settings tab | `ui/main_window.slint`, `src/ui/app.rs` | **Works (seen)** (partial) | Needs `"Pause when I use mouse or keyboard"` toggle added + live Enable Full physical test. |
-| 22 | First-run Setup wizard (7 steps: Welcome, Provider, Masked key, Test, Dry run `0 inputs`, Screenshot consent, Hotkeys, Skip/Resume) | Startup / Settings → Run setup wizard | `ui/setup_wizard.slint`, `src/ui/setup.rs` | **Needs my test** | Consent enforced centrally in `exchange/{bounded,interactive}.rs`; needs full step-by-step live run. |
-| 23 | Hosted screenshot consent enforcement | Model routing | `src/models/exchange/{bounded,interactive}.rs` | **Works (seen)** | Confirmed live in CLI run: `hosted_screenshot_omitted_no_consent`, `image_input_tokens: 0`. |
-| 24 | Gemini Live backend (`gemini-live-1` over `BidiGenerateContent` `v1beta` WS) | `aries.exe run` / Models | `src/models/brain/gemini_live.rs`, `config/models.toml` | **Works (seen)** (WS handshake + CLI launch) | Live WS `setupComplete` verified; CLI opened Notepad (`7001` text tok, `0` img tok without consent). Needs live run *with* screenshot consent enabled. |
-| 25 | Legacy DeskDive HUD removed from production | Build / `aries run` / `doctor` / `self-check` | `src/overlay/mod.rs`, `src/main.rs`, `src/doctor.rs`, `src/diagnostics.rs` | **Works (seen)** | `win32.rs` excluded via `#[cfg(test)]`; `doctor` confirms `legacy DeskDive HUD removed`. |
-| 26 | Freefall conflict audit | Core parsers & gate | `src/grammar/`, `src/instant/`, `src/control/` | **Works (seen)** | Pure parsers/safety rules only; zero UI, tray, hotkey, or hook conflicts. |
-| 27 | `Reduce motion` & High contrast support | Theme tokens | `ui/theme.slint`, `src/ui/surface_win32.rs` | **Needs my test** | Tokens exist in `theme.slint`; native surface must query Windows `SPI_GETCLIENTAREAANIMATION`. |
-| 28 | UI memory persistence / 4-tier resolver (repeat request after moving window = `0` calls) | Core + CLI | `src/memory/` | **Needs my test** | Unit-tested in Phase 2/3; needs live window-moved test. |
-| 29 | Voice input / mic button | Phase 7 (excluded) | `assets/ui/icons/mic*.svg` (assets only) | **Not built / hidden** | No mic button or recording code in real app until Phase 7. |
-| 30 | Optional failover provider picker (local→cloud consent) & hotkey rebinding | Models / Settings | `ui/main_window.slint` | **Not built / hidden** | Noted honestly in Settings; not yet built. |
+## Feature Status Matrix
 
-## Build & Test Baseline (commit `9634a75`)
-- `cargo clippy --all-targets -- -D warnings` → **No issues found**
+| # | Feature | Where in UI / CLI | Code Location | Status |
+|---|---|---|---|---|
+| 1 | Resting Orb (`48×48`, transparent stacked-depth logo, light glass rim, hover glow only) | Floating desktop surface | `src/ui/surface_win32.rs` | **Works (seen)** |
+| 2 | Pill (`420×52`, click-to-expand, Collapse/Esc back, drag anywhere, expand inward) | Floating desktop surface | `src/ui/surface_win32.rs` | **Works (seen)** *(polish: show `gemini-live-1` instead of `Google Gemini...`)* |
+| 3 | Pill `Ctrl+Alt+Space` global hotkey + focus + caret | Global hotkey → Pill | `src/ui/app.rs`, `src/ui/surface_win32.rs` | **Works (seen)** |
+| 4 | Pill `"open Notepad"`, `"scroll down"`, `"minimize this"` | Pill text submit | `src/ui/executor.rs` | **Works (seen)** |
+| 5 | Pill multi-step AI commands (Gemini Live) | Pill text submit | `src/ui/executor.rs` | **Broken** (not wired — use `aries run`) |
+| 6 | Panel (`420×320`, real recents, `0 calls`, Light/Dark, `Ask mode (safe)`) | Pill Expand button | `src/ui/surface_win32.rs` | **Works (seen)** *(polish: center `Dark` label)* |
+| 7 | Orb/Pill drag position persistence | Surface → `ui_state.json` | `src/ui/surface_win32.rs` | **Works (seen)** (`(1827,81) -> (1727,141)`) |
+| 8 | Click-through Aries tilted cursor window (`Aries.Cursor`, `AFF=17`) | Desktop overlay | `src/ui/cursor_win32.rs`, `src/overlay/aries_cursor.rs` | **Works (seen)** (window flags & exclusion) / **Needs my test** (visual glide during model clicks) |
+| 9 | Global Stop hotkey (`Ctrl+Alt+S`) & Stop button | Pill / Tray / global | `src/ui/app.rs`, `src/control/owner/intervention.rs` | **Works (seen)** |
+| 10 | `"Pause when I use mouse or keyboard"` toggle | Settings tab | `ui/main_window.slint`, `src/ui/state.rs`, `src/config/mod.rs` | **Works (seen)** (UI & config) / **Broken** (UI pref not synced to live `ControlConfig`) |
+| 11 | Permission gate & `aries mode full` CLI refusal | Core / CLI | `src/control/permission.rs`, `src/main.rs` | **Works (seen)** (`phase4_permissions_suite` 12/12) |
+| 12 | Physical-input attestation (`Allow once` / `Enable Full`) | Hooks + Confirm + Settings | `src/control/physical_gate.rs` | **Needs my test** (human physical click) |
+| 13 | Confirmation prompt (Ask mode) + password refusal | Popup dialog | `ui/confirm_prompt.slint`, `src/ui/confirm.rs` | **Needs my test** |
+| 14 | System tray (no `Switch to Full`) | Notification area | `src/tray/win32.rs` | **Needs my test** (live menu click) |
+| 15 | Main Window (`Home`, `Models`, `Memory`, `Activity`, `Settings`, slate-glass theme) | Desktop window | `ui/main_window.slint`, `src/ui/main_vm.rs` | **Works (seen)** (`Home` & `Settings` screenshots verified; resize & close-to-tray verified) |
+| 16 | Models (`config/models.toml`, `gemini_live` / `gemini-live-1`, Credential Manager) | Models tab | `src/ui/keys_vm.rs` | **Needs my test** (live key entry/Test) |
+| 17 | Memory CRUD & read-only `memory/*.md` notes | Memory tab | `src/ui/memory_vm.rs` | **Needs my test** (live JSON CRUD) |
+| 18 | Activity filters (`All`/`Allowed`/`Blocked`/`0 calls`) | Activity tab | `src/ui/main_vm.rs` | **Needs my test** (live filter click) |
+| 19 | First-run Setup wizard | Startup / Settings | `ui/setup_wizard.slint`, `src/ui/setup.rs` | **Needs my test** |
+| 20 | Hosted screenshot consent enforcement in model routing | Model routing | `src/models/exchange/{bounded,interactive}.rs` | **Broken** (CLI `aries run` doesn't reload `ui_state.json`, so omits screenshots even when `true`) |
+| 21 | Gemini Live (`gemini-live-1` over `BidiGenerateContent` `v1beta` WS) | `aries.exe run` | `src/models/brain/gemini_live.rs`, `config/models.toml` | **Works (seen)** (opened Notepad & typed `Aries Test` -> `finished`) |
+| 22 | Legacy DeskDive HUD removed / Freefall conflict audit | Build / `doctor` | `src/overlay/mod.rs`, `src/main.rs` | **Works (seen)** |
+| 23 | `Reduce motion` (`SPI_GETCLIENTAREAANIMATION`) & High contrast | Theme / surface | `ui/theme.slint`, `src/ui/surface_win32.rs` | **Needs my test** |
+| 24 | Repeat UI-memory action after moving window (`0 calls`) | Core / CLI | `src/memory/` | **Needs my test** |
+| 25 | Voice / mic button | Phase 7 (excluded) | `assets/ui/icons/mic*.svg` | **Not built / hidden** |
+
+## Verification Summary (`aad6525`)
+- `cargo test --lib -- ui:: overlay::aries_cursor` → **33 passed**
 - `cargo test --test phase4_permissions_suite` → **12 passed**
-- `cargo test --test control_suite -- continuous_mode_ignores` → **1 passed**
-- `cargo test --lib -- overlay::aries_cursor` → **2 passed**
-- `cargo test --lib -- ui::` → **31 passed**
-- `cargo build --release` → **0 errors, 0 warnings**
-- Idle RAM (pre-`9634a75`): **`29.93 MB`** (target `< 80 MB`)
-- Renderer: currently **Slint `renderer-software`** (CPU, zero GPU overhead, ~30 MB total RAM). Switching to `renderer-femtovg` (OpenGL) or `renderer-skia` adds ~25–60 MB RAM + GPU context startup; we can keep `renderer-software` + native Win32 `UpdateLayeredWindow` with a **persistent cached DIB** for buttery smooth 180–220 ms Orb↔Pill morphing at minimal RAM (~30–35 MB), OR confirm if you prefer changing Slint's renderer.
+- `cargo clippy --all-targets -- -D warnings` → **No issues found**
+- `cargo build --release` → **0 errors, 0 warnings** (`6m 56s`)
+- Live dumps inspected: `surface_orb.png`, `surface_pill.png`, `surface_panel.png` (scratch dir).
