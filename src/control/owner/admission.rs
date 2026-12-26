@@ -140,16 +140,11 @@ impl SafetyAdmission {
             || risk_cat == Some(crate::control::RiskCategory::Credentials);
         match &base {
             AdmissionDecision::Allow => {
-                // Record clipboard_paste payloads here because Work::apply sees the
-                // resolved Ctrl+V key chord rather than the pasted text.
-                if matches!(
-                    update,
-                    Update::SemanticAction { intent, .. }
-                        if intent.eq_ignore_ascii_case("clipboard_paste")
-                            || intent.eq_ignore_ascii_case("paste")
-                ) {
-                    work.typed_input.lock().unwrap().record(update);
-                }
+                // `Work::apply_edge` records the resolved `Primitive::Text` /
+                // `Primitive::Key` stream exactly once for both `Action::Text`
+                // and `clipboard_paste`. Recording `clipboard_paste` here too
+                // doubled each chunk (turning `"ENABLE " + "FU" + "LL"` into
+                // `"ENABLE ENABLE FUFULL"` and bypassing `TypedInputGuard`).
                 log_decision(
                     work,
                     risk_cat,
