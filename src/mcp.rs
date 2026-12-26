@@ -561,8 +561,45 @@ fn tools() -> Value {
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing request ID for take_command, shared with correlated actions."}
             },"additionalProperties":false}},
         {"name":"session_resume","description":"Check whether local control has resumed. This read-only check cannot clear a pause, stop, edit or pending review.","inputSchema":empty},
-        {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
+        {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty},
+        {"name":"consult_host_agent","description":"Delegate a command to the connected host AI model with compact context, optional reused frame handle or inline screenshot, generation fencing, fast-path routing hint, and strict deadline_ms. Supply `response` (`action_plan`, `answer`, or `clarify`) to execute through Aries's guarded runtime (all permission gates, hard blocks, stale-frame checks, and local confirmations remain enforced).","inputSchema":{
+            "type":"object","required":["command"],"additionalProperties":false,"properties":{
+                "command":{"type":"string","minLength":1,"description":"Command to delegate or summarize."},
+                "envelope":envelope,
+                "turn_id":{"type":"string","minLength":1},
+                "generation_id":number,
+                "frame_ref":{"type":"object","required":["observation_id"],"additionalProperties":false,"properties":{"observation_id":number,"surface_id":{"type":"string"}}},
+                "include_screenshot":{"type":"boolean","default":false,"description":"Attach a HUD-free JPEG when the host needs vision and has no cached frame."},
+                "deadline_ms":{"type":"integer","minimum":100,"maximum":60000,"default":15000},
+                "fast_path":{"type":"boolean","default":false,"description":"Skip multi-agent fan-out for straightforward commands."},
+                "hints":{"type":"object","additionalProperties":false,"properties":{"needs_vision":{"type":"boolean"},"needs_ui_grounding":{"type":"boolean"},"allow_subagents":{"type":"boolean"}}},
+                "response":{"type":"object","required":["kind"],"description":"Structured reply: {kind:'action_plan', steps:[...], summary?, used_agents?} | {kind:'answer', text, used_agents?} | {kind:'clarify', question, reason?, used_agents?}. Unknown fields such as confirm or permission_mode are rejected.","properties":{"kind":{"type":"string","enum":["action_plan","answer","clarify"]},"steps":{"type":"array","items":{"type":"object"}},"summary":{"type":"string"},"text":{"type":"string"},"question":{"type":"string"},"reason":{"type":"string"},"used_agents":{"type":"array","items":{"type":"string"}}},"additionalProperties":false}
+            }}}
     ])
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsultHostAgentArgs {
+    command: String,
+    #[serde(default)]
+    envelope: Option<Envelope>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    generation_id: Option<u64>,
+    #[serde(default)]
+    frame_ref: Option<crate::delegation::FrameRef>,
+    #[serde(default)]
+    include_screenshot: bool,
+    #[serde(default)]
+    deadline_ms: Option<u64>,
+    #[serde(default)]
+    fast_path: bool,
+    #[serde(default)]
+    hints: crate::delegation::RoutingHints,
+    #[serde(default)]
+    response: Option<crate::delegation::DelegationResponse>,
 }
 
 #[derive(Deserialize)]
@@ -809,6 +846,7 @@ impl Dispatcher<'_> {
             "desktop_observe" => self.observe(capture_params(args)?).await,
             "desktop_act" => self.act(params(args)?).await,
             "overlay_annotate" => self.annotate(params(args)?).await,
+            "consult_host_agent" => self.consult_host_agent(params(args)?).await,
             _ => Err(error(-32602, "Unknown tool")),
         }
     }
@@ -1058,6 +1096,400 @@ impl ClientSession<'_> {
 }
 
 impl Dispatcher<'_> {
+    async fn consult_host_agent(&self, args: ConsultHostAgentArgs) -> Result<Value, Value> {
+        use crate::delegation::{
+            DelegationErrorCode, DelegationResponse, MAX_PLAN_STEPS, delegation_error_payload,
+            plan_routing, validate_deadline_ms,
+        };
+        use std::time::Duration;
+
+        if args.command.trim().is_empty() {
+            return Ok(tool_result(
+                delegation_error_payload(
+                    DelegationErrorCode::InvalidRequest,
+                    "command must not be empty",
+                ),
+                true,
+            ));
+        }
+        let deadline_ms = match validate_deadline_ms(args.deadline_ms) {
+            Ok(ms) => ms,
+            Err(msg) => {
+                return Ok(tool_result(
+                    delegation_error_payload(DelegationErrorCode::InvalidRequest, msg),
+                    true,
+                ));
+            }
+        };
+        let (status, session) = self.read(true).await?;
+        if control::blocked(status.state) {
+            return Ok(tool_result(
+                delegation_error_payload(
+                    DelegationErrorCode::HostUnavailable,
+                    format!("session is currently {:?}", status.state),
+                ),
+                true,
+            ));
+        }
+        // Generation, session, scene_revision, and frame_ref fencing.
+        if let Some(expected_gen) = args.generation_id
+            && expected_gen != status.generation_id
+        {
+            return Ok(tool_result(
+                delegation_error_payload(
+                    DelegationErrorCode::StaleObservation,
+                    format!(
+                        "generation_id mismatch: expected {expected_gen}, current {}",
+                        status.generation_id
+                    ),
+                ),
+                true,
+            ));
+        }
+        if let Some(header) = args.envelope.as_ref()
+            && (header.session_id != status.session_id
+                || header.generation_id != status.generation_id
+                || header.scene_revision != status.scene_revision)
+        {
+            return Ok(tool_result(
+                delegation_error_payload(
+                    DelegationErrorCode::StaleObservation,
+                    "envelope no longer matches the current session/generation/scene_revision",
+                ),
+                true,
+            ));
+        }
+        let cached_frame = session
+            .views
+            .lock()
+            .unwrap()
+            .last
+            .as_ref()
+            .map(|v| crate::delegation::FrameRef {
+                observation_id: v.id,
+                surface_id: v.source.map(|s| s.surface_id.to_string()),
+            });
+        if let Some(requested_ref) = args.frame_ref.as_ref() {
+            let stale = cached_frame
+                .as_ref()
+                .is_none_or(|c| c.observation_id != requested_ref.observation_id);
+            if stale {
+                return Ok(tool_result(
+                    delegation_error_payload(
+                        DelegationErrorCode::StaleObservation,
+                        format!(
+                            "frame_ref observation_id {} is no longer current",
+                            requested_ref.observation_id
+                        ),
+                    ),
+                    true,
+                ));
+            }
+        }
+        let current_envelope = args
+            .envelope
+            .clone()
+            .unwrap_or_else(|| session.implicit(&status));
+        let routing = plan_routing(args.fast_path, &args.hints);
+
+        let Some(response) = args.response else {
+            let mut payload = json!({
+                "status": "awaiting_host_response",
+                "command": args.command,
+                "turn_id": args.turn_id,
+                "generation_id": status.generation_id,
+                "deadline_ms": deadline_ms,
+                "fast_path": args.fast_path,
+                "routing": routing,
+                "envelope": current_envelope,
+                "frame_ref": args.frame_ref.or(cached_frame),
+                "permission_mode": status.permission_mode,
+                "session_state": status.state,
+                "error_codes": [
+                    "timeout",
+                    "host_unavailable",
+                    "stale_observation",
+                    "policy_denied",
+                    "review_required",
+                    "invalid_request"
+                ]
+            });
+            if args.include_screenshot {
+                let obs = Observe {
+                    monitor_id: None,
+                    include_image: Some(true),
+                    source: None,
+                    max_size: Some((1280, 720)),
+                    roi: None,
+                    since_observation_id: None,
+                };
+                match tokio::time::timeout(
+                    Duration::from_millis(deadline_ms),
+                    self.observe(obs),
+                )
+                .await
+                {
+                    Ok(Ok(mut observed)) => {
+                        if let Some(arr) = observed["content"].as_array_mut() {
+                            if let Some(first) = arr.first_mut()
+                                && let Some(text) = first["text"].as_str()
+                                && let Ok(obs_meta) = serde_json::from_str::<Value>(text)
+                            {
+                                payload["observation"] = obs_meta;
+                                first["text"] = Value::String(payload.to_string());
+                            }
+                            return Ok(observed);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        return Ok(tool_result(
+                            delegation_error_payload(
+                                DelegationErrorCode::HostUnavailable,
+                                format!("screenshot failed: {}", err["message"]),
+                            ),
+                            true,
+                        ));
+                    }
+                    Err(_) => {
+                        return Ok(tool_result(
+                            delegation_error_payload(
+                                DelegationErrorCode::Timeout,
+                                format!("deadline_ms ({deadline_ms}) exceeded during observation"),
+                            ),
+                            true,
+                        ));
+                    }
+                }
+            }
+            return Ok(tool_result(payload, false));
+        };
+
+        match response {
+            DelegationResponse::Answer { text, used_agents } => Ok(tool_result(
+                json!({
+                    "status": "answered",
+                    "text": text,
+                    "used_agents": used_agents,
+                    "inputs_sent": 0,
+                    "routing": routing,
+                    "envelope": current_envelope,
+                }),
+                false,
+            )),
+            DelegationResponse::Clarify {
+                question,
+                reason,
+                used_agents,
+            } => Ok(tool_result(
+                json!({
+                    "status": "clarify",
+                    "question": question,
+                    "reason": reason,
+                    "used_agents": used_agents,
+                    "inputs_sent": 0,
+                    "routing": routing,
+                    "envelope": current_envelope,
+                }),
+                false,
+            )),
+            DelegationResponse::ActionPlan {
+                steps,
+                summary,
+                used_agents,
+            } => {
+                if steps.is_empty() || steps.len() > MAX_PLAN_STEPS {
+                    return Ok(tool_result(
+                        delegation_error_payload(
+                            DelegationErrorCode::InvalidRequest,
+                            format!("action_plan must contain 1..={MAX_PLAN_STEPS} steps"),
+                        ),
+                        true,
+                    ));
+                }
+                let exec = async {
+                    let mut executed = Vec::new();
+                    let expected_gen = status.generation_id;
+                    for (idx, step) in steps.into_iter().enumerate() {
+                        let (step_status, step_session) = match self.read(false).await {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                return Ok::<Value, Value>(tool_result(
+                                    delegation_error_payload(
+                                        DelegationErrorCode::HostUnavailable,
+                                        err["message"].as_str().unwrap_or("host unavailable"),
+                                    ),
+                                    true,
+                                ));
+                            }
+                        };
+                        if control::blocked(step_status.state) {
+                            return Ok(tool_result(
+                                json!({
+                                    "status": "error",
+                                    "code": DelegationErrorCode::HostUnavailable.as_str(),
+                                    "message": format!("session became {:?} before step {idx}", step_status.state),
+                                    "executed_steps": executed,
+                                    "held_inputs_released": true,
+                                }),
+                                true,
+                            ));
+                        }
+                        if step_status.generation_id != expected_gen {
+                            return Ok(tool_result(
+                                json!({
+                                    "status": "error",
+                                    "code": DelegationErrorCode::StaleObservation.as_str(),
+                                    "message": format!("generation changed before step {idx}"),
+                                    "executed_steps": executed,
+                                    "held_inputs_released": true,
+                                }),
+                                true,
+                            ));
+                        }
+                        let step_env = step_session.implicit(&step_status);
+                        let mut step_value = json!({ "envelope": step_env });
+                        if let Some(a) = step.action {
+                            step_value["action"] = a;
+                        }
+                        if let Some(u) = step.update {
+                            step_value["update"] = u;
+                        }
+                        if let Some(rid) = step.request_id {
+                            step_value["request_id"] = Value::String(rid);
+                        }
+                        if let Some(c) = step.coordinates {
+                            step_value["coordinates"] = c;
+                        }
+                        if let Some(pa) = step.post_action {
+                            step_value["post_action"] = Value::String(pa);
+                        }
+                        if let Some(ro) = step.return_observation {
+                            step_value["return_observation"] = Value::Bool(ro);
+                        }
+                        let act: Act = match serde_json::from_value(step_value) {
+                            Ok(act) => act,
+                            Err(err) => {
+                                return Ok(tool_result(
+                                    json!({
+                                        "status": "error",
+                                        "code": DelegationErrorCode::InvalidRequest.as_str(),
+                                        "message": err.to_string(),
+                                        "executed_steps": executed,
+                                        "held_inputs_released": true,
+                                    }),
+                                    true,
+                                ));
+                            }
+                        };
+                        match self.act(act).await {
+                            Ok(res) => {
+                                let text = res["content"][0]["text"].as_str().unwrap_or("");
+                                let parsed: Value =
+                                    serde_json::from_str(text).unwrap_or_else(|_| json!(text));
+                                let failed = res["isError"].as_bool().unwrap_or(false);
+                                executed.push(json!({ "step": idx, "result": parsed }));
+                                if parsed["status"] == "reviewing" {
+                                    return Ok(tool_result(
+                                        json!({
+                                            "status": "review_required",
+                                            "code": DelegationErrorCode::ReviewRequired.as_str(),
+                                            "review_id": parsed["review_id"],
+                                            "executed_steps": executed,
+                                            "used_agents": used_agents,
+                                            "summary": summary,
+                                        }),
+                                        false,
+                                    ));
+                                }
+                                if failed {
+                                    let refused = parsed["state"]["refused"].as_str().unwrap_or("");
+                                    let reason = parsed["reason"].as_str().unwrap_or("");
+                                    let reason_lower = reason.to_ascii_lowercase();
+                                    let code = match refused {
+                                        "policy_denied" | "confirmation_unavailable" => {
+                                            DelegationErrorCode::PolicyDenied
+                                        }
+                                        "stale_context" | "stale_target" => {
+                                            DelegationErrorCode::StaleObservation
+                                        }
+                                        _ if reason_lower.contains("blocked")
+                                            || reason_lower.contains("denied")
+                                            || reason_lower.contains("policy")
+                                            || reason_lower.contains("not allowed") =>
+                                        {
+                                            DelegationErrorCode::PolicyDenied
+                                        }
+                                        _ if reason_lower.contains("stale") => {
+                                            DelegationErrorCode::StaleObservation
+                                        }
+                                        _ => DelegationErrorCode::HostUnavailable,
+                                    };
+                                    let detail = if !refused.is_empty() {
+                                        refused
+                                    } else if !reason.is_empty() {
+                                        reason
+                                    } else {
+                                        "step failed"
+                                    };
+                                    return Ok(tool_result(
+                                        json!({
+                                            "status": "error",
+                                            "code": code.as_str(),
+                                            "message": format!("step {idx} refused: {detail}"),
+                                            "executed_steps": executed,
+                                            "held_inputs_released": true,
+                                        }),
+                                        true,
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                let msg = err["message"].as_str().unwrap_or("delegated step failed");
+                                let code = if msg.contains("stale") {
+                                    DelegationErrorCode::StaleObservation
+                                } else if msg.contains("blocked") || msg.contains("policy") {
+                                    DelegationErrorCode::PolicyDenied
+                                } else {
+                                    DelegationErrorCode::HostUnavailable
+                                };
+                                return Ok(tool_result(
+                                    json!({
+                                        "status": "error",
+                                        "code": code.as_str(),
+                                        "message": msg,
+                                        "executed_steps": executed,
+                                        "held_inputs_released": true,
+                                    }),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(tool_result(
+                        json!({
+                            "status": "executed",
+                            "summary": summary,
+                            "used_agents": used_agents,
+                            "routing": routing,
+                            "executed_steps": executed,
+                        }),
+                        false,
+                    ))
+                };
+                match tokio::time::timeout(Duration::from_millis(deadline_ms), exec).await {
+                    Ok(result) => result,
+                    Err(_) => Ok(tool_result(
+                        delegation_error_payload(
+                            DelegationErrorCode::Timeout,
+                            format!("deadline_ms ({deadline_ms}) exceeded during action_plan"),
+                        ),
+                        true,
+                    )),
+                }
+            }
+        }
+    }
+
     async fn act(&self, act: Act) -> Result<Value, Value> {
         let options = SubmitOptions {
             post_action: act.post_action,
@@ -1702,5 +2134,24 @@ mod tests {
             matches!(args.update, Some(Update::SemanticAction { target, .. }) if target == "Notes")
         );
         assert!(params::<Act>(json!({"update":update, "confirm":true})).is_err());
+    }
+
+    #[test]
+    fn consult_host_agent_rejects_unknown_fields() {
+        let with_confirm = json!({
+            "command": "open notepad",
+            "confirm": true
+        });
+        assert!(params::<ConsultHostAgentArgs>(with_confirm).is_err());
+
+        let with_nested_confirm = json!({
+            "command": "open notepad",
+            "response": {
+                "kind": "action_plan",
+                "confirm": true,
+                "steps": [{"action": {"wait": {"secs": 0, "nanos": 1}}}]
+            }
+        });
+        assert!(params::<ConsultHostAgentArgs>(with_nested_confirm).is_err());
     }
 }

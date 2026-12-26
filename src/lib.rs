@@ -7,6 +7,7 @@ pub mod context;
 pub mod control;
 pub mod daemon;
 mod decimal;
+pub mod delegation;
 pub mod desktop;
 pub mod diagnostics;
 pub mod frame;
