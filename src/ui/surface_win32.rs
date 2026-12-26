@@ -66,14 +66,14 @@ mod win32_impl {
     const CF_UNICODETEXT_VAL: u32 = 13;
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
 
-    // Exact logical sizes (matching approved Stitch workspace mockups)
+    // Logical sizes (cobalt glass Orb -> Pill -> Panel morphing canvas)
     const ORB_SIZE: f32 = 48.0;
     const PILL_W: f32 = 420.0;
-    const PILL_H: f32 = 52.0;
-    const PANEL_H: f32 = 320.0;
-    const PAD: f32 = 18.0;
-    const CANVAS_W: f32 = PILL_W + PAD * 2.0; // 456 px logical (fixed!)
-    const CANVAS_H: f32 = PANEL_H + 68.0 + PAD * 2.0; // 424 px logical (fixed, fits status + Panel)
+    const PILL_H: f32 = 56.0;
+    const PANEL_H: f32 = 332.0;
+    const PAD: f32 = 22.0;
+    const CANVAS_W: f32 = PILL_W + PAD * 2.0; // 464 px logical (fixed!)
+    const CANVAS_H: f32 = PANEL_H + 68.0 + PAD * 2.0; // 444 px logical (fixed, fits status + Panel)
     const MORPH_MS: f32 = 200.0;
     const DRAG_THRESHOLD_PX: i32 = 4;
 
@@ -359,6 +359,9 @@ mod win32_impl {
 
         // Anchored Orb position (top-left in physical screen coords)
         orb_pos: (i32, i32),
+        // Exact (expand_left, expand_up) matching the currently rendered bitmap,
+        // locked during drag so the window never flips sides mid-drag.
+        rendered_expand: (bool, bool),
         dragging: bool,
         drag_moved: bool,
         drag_start_cursor: (i32, i32),
@@ -656,12 +659,50 @@ mod win32_impl {
         weight: Weight,
         color: Color,
     ) -> f32 {
-        if text.is_empty() || max_w <= 2.0 {
+        draw_text_clipped(
+            pix,
+            fonts,
+            swash,
+            text,
+            x,
+            y,
+            max_w,
+            x,
+            y,
+            x + max_w,
+            y + font_px * 1.45,
+            font_px,
+            weight,
+            color,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_clipped(
+        pix: &mut Pixmap,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        clip_x0: f32,
+        clip_y0: f32,
+        clip_x1: f32,
+        clip_y1: f32,
+        font_px: f32,
+        weight: Weight,
+        color: Color,
+        wrap: bool,
+    ) -> f32 {
+        if text.is_empty() || max_w <= 2.0 || clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
             return 0.0;
         }
         let line_h = font_px * 1.32;
         let mut buf = Buffer::new_empty(Metrics::new(font_px, line_h));
-        buf.set_size(Some(max_w), Some(line_h * 2.0));
+        let layout_w = if wrap { max_w } else { 10000.0 };
+        buf.set_size(Some(layout_w), Some(line_h * 1.5));
         buf.set_text(
             text,
             &Attrs::new()
@@ -677,14 +718,26 @@ mod win32_impl {
         }
         let ox = x.round() as i32;
         let oy = y.round() as i32;
+        let cx0 = clip_x0.floor() as i32;
+        let cy0 = clip_y0.floor() as i32;
+        let cx1 = clip_x1.ceil() as i32;
+        let cy1 = clip_y1.ceil() as i32;
         buf.draw(fonts, swash, color, |gx, gy, gw, gh, c| {
             let ca = c.a();
             if ca == 0 {
                 return;
             }
             for dy in 0..gh as i32 {
+                let py = oy + gy + dy;
+                if py < cy0 || py >= cy1 {
+                    continue;
+                }
                 for dx in 0..gw as i32 {
-                    blend_pixel(pix, ox + gx + dx, oy + gy + dy, c.r(), c.g(), c.b(), ca);
+                    let px = ox + gx + dx;
+                    if px < cx0 || px >= cx1 {
+                        continue;
+                    }
+                    blend_pixel(pix, px, py, c.r(), c.g(), c.b(), ca);
                 }
             }
         });
@@ -752,7 +805,7 @@ mod win32_impl {
 
     fn draw_icon_collapse(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, col: tiny_skia::Color) {
         let mut pb = PathBuilder::new();
-        let d = 4.2 * s;
+        let d = 4.5 * s;
         pb.move_to(cx - d, cy);
         pb.line_to(cx + d, cy);
         if let Some(p) = pb.finish() {
@@ -763,8 +816,436 @@ mod win32_impl {
                 &p,
                 &paint,
                 &Stroke {
-                    width: 1.6 * s,
+                    width: 1.7 * s,
                     line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    fn draw_icon_theme(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, dark: bool, col: tiny_skia::Color) {
+        let mut paint = Paint::default();
+        paint.set_color(col);
+        paint.anti_alias = true;
+        if dark {
+            // Crescent moon
+            let mut outer = PathBuilder::new();
+            outer.push_circle(cx, cy, 4.4 * s);
+            if let Some(p) = outer.finish() {
+                pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut cut = PathBuilder::new();
+            cut.push_circle(cx + 1.9 * s, cy - 1.5 * s, 3.6 * s);
+            if let Some(cp) = cut.finish() {
+                let mut cp_paint = Paint::default();
+                cp_paint.set_color(rgba(0x16, 0x22, 0x35, 0xff));
+                cp_paint.anti_alias = true;
+                pix.fill_path(&cp, &cp_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        } else {
+            // Minimal sun disk + 4 rays
+            let mut sun = PathBuilder::new();
+            sun.push_circle(cx, cy, 2.7 * s);
+            if let Some(p) = sun.finish() {
+                pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut rays = PathBuilder::new();
+            let r0 = 4.0 * s;
+            let r1 = 5.3 * s;
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                rays.move_to(cx + a.cos() * r0, cy + a.sin() * r0);
+                rays.line_to(cx + a.cos() * r1, cy + a.sin() * r1);
+            }
+            if let Some(rp) = rays.finish() {
+                pix.stroke_path(
+                    &rp,
+                    &paint,
+                    &Stroke {
+                        width: 1.2 * s,
+                        line_cap: LineCap::Round,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+
+    fn draw_icon_stop_square(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, col: tiny_skia::Color) {
+        let half = 3.2 * s;
+        if let Some(p) = rounded_path(cx - half, cy - half, half * 2.0, half * 2.0, 1.3 * s) {
+            let mut paint = Paint::default();
+            paint.set_color(col);
+            paint.anti_alias = true;
+            pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    fn draw_dot(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, col: tiny_skia::Color) {
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, r);
+        if let Some(p) = pb.finish() {
+            let mut pt = Paint::default();
+            pt.set_color(col);
+            pt.anti_alias = true;
+            pix.fill_path(&p, &pt, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    fn stroke_line(
+        pix: &mut Pixmap,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        width: f32,
+        col: tiny_skia::Color,
+    ) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y1);
+        if let Some(p) = pb.finish() {
+            let mut pt = Paint::default();
+            pt.set_color(col);
+            pt.anti_alias = true;
+            pix.stroke_path(
+                &p,
+                &pt,
+                &Stroke {
+                    width,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_round_rect(
+        pix: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        fill: tiny_skia::Color,
+        border: Option<(tiny_skia::Color, f32)>,
+    ) {
+        if let Some(path) = rounded_path(x, y, w, h, r) {
+            let mut p = Paint::default();
+            p.set_color(fill);
+            p.anti_alias = true;
+            pix.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+            if let Some((bc, bw)) = border {
+                let mut bp = Paint::default();
+                bp.set_color(bc);
+                bp.anti_alias = true;
+                pix.stroke_path(
+                    &path,
+                    &bp,
+                    &Stroke {
+                        width: bw,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Palette {
+        fg_primary: Color,
+        fg_secondary: Color,
+        fg_muted: Color,
+        accent: tiny_skia::Color,
+        accent_rgb: (u8, u8, u8),
+        card_bg: tiny_skia::Color,
+        card_border: tiny_skia::Color,
+        divider: tiny_skia::Color,
+        btn_bg: tiny_skia::Color,
+        btn_border: tiny_skia::Color,
+        icon: tiny_skia::Color,
+        ok_fg: Color,
+        ok_bg: tiny_skia::Color,
+        ok_border: tiny_skia::Color,
+        danger_fg: Color,
+        danger_bg: tiny_skia::Color,
+        danger_border: tiny_skia::Color,
+        warn_rgb: (u8, u8, u8),
+    }
+
+    fn palette(dark: bool) -> Palette {
+        if dark {
+            Palette {
+                fg_primary: Color::rgb(0xf1, 0xf5, 0xf9),
+                fg_secondary: Color::rgb(0xcb, 0xd5, 0xe1),
+                fg_muted: Color::rgb(0x94, 0xa3, 0xb8),
+                accent: rgba(0x5b, 0xa4, 0xf5, 0xff),
+                accent_rgb: (0x3b, 0x82, 0xf6),
+                card_bg: rgba(0x16, 0x22, 0x35, 0xb8),
+                card_border: rgba(0xb9, 0xdb, 0xff, 0x24),
+                divider: rgba(0xb9, 0xdb, 0xff, 0x1e),
+                btn_bg: rgba(0xff, 0xff, 0xff, 0x14),
+                btn_border: rgba(0xff, 0xff, 0xff, 0x22),
+                icon: rgba(0xdb, 0xea, 0xfe, 0xff),
+                ok_fg: Color::rgb(0x6e, 0xe7, 0xb7),
+                ok_bg: rgba(0x10, 0xb9, 0x81, 0x24),
+                ok_border: rgba(0x10, 0xb9, 0x81, 0x55),
+                danger_fg: Color::rgb(0xfc, 0xa5, 0xa5),
+                danger_bg: rgba(0xef, 0x44, 0x44, 0x2e),
+                danger_border: rgba(0xef, 0x44, 0x44, 0x6b),
+                warn_rgb: (0xf5, 0x9e, 0x0b),
+            }
+        } else {
+            Palette {
+                fg_primary: Color::rgb(0x0e, 0x1a, 0x2b),
+                fg_secondary: Color::rgb(0x33, 0x41, 0x55),
+                fg_muted: Color::rgb(0x64, 0x74, 0x8b),
+                accent: rgba(0x24, 0x7b, 0xcb, 0xff),
+                accent_rgb: (0x24, 0x7b, 0xcb),
+                card_bg: rgba(0xff, 0xff, 0xff, 0xd8),
+                card_border: rgba(0x0e, 0x1a, 0x2b, 0x1a),
+                divider: rgba(0x0e, 0x1a, 0x2b, 0x14),
+                btn_bg: rgba(0x0e, 0x1a, 0x2b, 0x0d),
+                btn_border: rgba(0x0e, 0x1a, 0x2b, 0x16),
+                icon: rgba(0x1e, 0x3a, 0x5f, 0xff),
+                ok_fg: Color::rgb(0x04, 0x78, 0x57),
+                ok_bg: rgba(0x10, 0xb9, 0x81, 0x1a),
+                ok_border: rgba(0x05, 0x96, 0x69, 0x42),
+                danger_fg: Color::rgb(0xb9, 0x1c, 0x1c),
+                danger_bg: rgba(0xef, 0x44, 0x44, 0x18),
+                danger_border: rgba(0xdc, 0x26, 0x26, 0x44),
+                warn_rgb: (0xd9, 0x77, 0x06),
+            }
+        }
+    }
+
+    fn state_accent(state: SurfaceState, full_mode: bool, pal: Palette) -> (u8, u8, u8) {
+        if full_mode || matches!(state, SurfaceState::Failed | SurfaceState::Stopped) {
+            (0xef, 0x44, 0x44)
+        } else if matches!(
+            state,
+            SurfaceState::WaitingConfirmation | SurfaceState::WaitingForUser | SurfaceState::Paused
+        ) {
+            pal.warn_rgb
+        } else if state == SurfaceState::Done {
+            (0x10, 0xb9, 0x81)
+        } else if matches!(state, SurfaceState::Planning | SurfaceState::Acting) {
+            (0x38, 0xbd, 0xf8)
+        } else {
+            pal.accent_rgb
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_orb_sphere(
+        pix: &mut Pixmap,
+        bx: f32,
+        by: f32,
+        bw: f32,
+        bh: f32,
+        s: f32,
+        dark: bool,
+        hovered: bool,
+        accent: (u8, u8, u8),
+        show_ring: bool,
+        full_mode: bool,
+    ) {
+        let cx = bx + bw * 0.5;
+        let cy = by + bh * 0.5;
+        let r = bw.min(bh) * 0.5;
+
+        // 1. Smooth radial ambient bloom (zero banding)
+        let aura_r = r + (if hovered { 18.0 } else { 13.0 }) * s;
+        let aura_a = if hovered {
+            if dark { 118u8 } else { 90u8 }
+        } else if show_ring {
+            if dark { 96u8 } else { 72u8 }
+        } else if dark {
+            68u8
+        } else {
+            52u8
+        };
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx, cy),
+            0.0,
+            Point::from_xy(cx, cy),
+            aura_r,
+            vec![
+                GradientStop::new(0.0, rgba(accent.0, accent.1, accent.2, aura_a)),
+                GradientStop::new(0.55, rgba(accent.0, accent.1, accent.2, aura_a / 3)),
+                GradientStop::new(1.0, rgba(accent.0, accent.1, accent.2, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(cx, cy, aura_r);
+            if let Some(p) = pb.finish() {
+                let paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        // 2. Grounded soft contact shadow
+        let sh_y = cy + 4.5 * s;
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx, sh_y),
+            0.0,
+            Point::from_xy(cx, sh_y),
+            r * 1.12,
+            vec![
+                GradientStop::new(0.0, rgba(0x04, 0x0c, 0x1a, if dark { 135 } else { 78 })),
+                GradientStop::new(0.7, rgba(0x04, 0x0c, 0x1a, if dark { 52 } else { 24 })),
+                GradientStop::new(1.0, rgba(0x04, 0x0c, 0x1a, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(cx, sh_y, r * 1.12);
+            if let Some(p) = pb.finish() {
+                let paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        // 3. Liquid cobalt 3D glass sphere body
+        let mut sphere_pb = PathBuilder::new();
+        sphere_pb.push_circle(cx, cy, r);
+        let Some(sphere) = sphere_pb.finish() else {
+            return;
+        };
+
+        let core_top = if hovered {
+            rgba(0x3a, 0x94, 0xe8, 0xff)
+        } else {
+            rgba(0x24, 0x7b, 0xcb, 0xff)
+        };
+        let core_mid = rgba(0x0b, 0x4f, 0x93, 0xff);
+        let core_edge = rgba(0x06, 0x26, 0x4d, 0xff);
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx - r * 0.28, cy - r * 0.34),
+            0.0,
+            Point::from_xy(cx, cy),
+            r * 1.05,
+            vec![
+                GradientStop::new(0.0, core_top),
+                GradientStop::new(0.48, core_mid),
+                GradientStop::new(1.0, core_edge),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 4. Subtle bottom-right bounce light (gives luminous lens depth)
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx + r * 0.34, cy + r * 0.42),
+            0.0,
+            Point::from_xy(cx + r * 0.28, cy + r * 0.34),
+            r * 0.68,
+            vec![
+                GradientStop::new(0.0, rgba(0xb9, 0xdb, 0xff, if hovered { 105 } else { 72 })),
+                GradientStop::new(1.0, rgba(0xb9, 0xdb, 0xff, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 5. Crisp top-left curved specular sheen
+        if let Some(sheen_p) = rounded_path(
+            cx - r * 0.62,
+            cy - r * 0.80,
+            r * 1.24,
+            r * 0.72,
+            r * 0.38,
+        ) && let Some(shader) = LinearGradient::new(
+            Point::from_xy(cx, cy - r * 0.82),
+            Point::from_xy(cx, cy - r * 0.08),
+            vec![
+                GradientStop::new(0.0, rgba(0xff, 0xff, 0xff, if hovered { 135 } else { 108 })),
+                GradientStop::new(0.6, rgba(0xb9, 0xdb, 0xff, 26)),
+                GradientStop::new(1.0, rgba(0xff, 0xff, 0xff, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(&sheen_p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 6. Outer glass rim + subtle inner highlight ring
+        let mut rim_pb = PathBuilder::new();
+        rim_pb.push_circle(cx, cy, r - 0.6 * s);
+        if let Some(rp) = rim_pb.finish() {
+            let mut p = Paint::default();
+            p.set_color(if full_mode {
+                rgba(0xef, 0x44, 0x44, 0xe8)
+            } else if show_ring {
+                rgba(accent.0, accent.1, accent.2, 0xe8)
+            } else if hovered {
+                rgba(0xff, 0xff, 0xff, 0xe0)
+            } else {
+                rgba(0xb9, 0xdb, 0xff, 0xa8)
+            });
+            p.anti_alias = true;
+            pix.stroke_path(
+                &rp,
+                &p,
+                &Stroke {
+                    width: if show_ring || full_mode { 2.0 * s } else { 1.2 * s },
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        let mut in_pb = PathBuilder::new();
+        in_pb.push_circle(cx, cy, r - 2.0 * s);
+        if let Some(ip) = in_pb.finish() {
+            let mut p = Paint::default();
+            p.set_color(rgba(0xff, 0xff, 0xff, if hovered { 54 } else { 36 }));
+            p.anti_alias = true;
+            pix.stroke_path(
+                &ip,
+                &p,
+                &Stroke {
+                    width: 0.75 * s,
                     ..Default::default()
                 },
                 Transform::identity(),
@@ -783,52 +1264,50 @@ mod win32_impl {
         radius: f32,
         s: f32,
         dark: bool,
-        is_orb: bool,
         hovered: bool,
         edge: tiny_skia::Color,
         glow: (u8, u8, u8, u8),
         full_mode: bool,
     ) {
-        // Soft ambient glow halo (gentle when idle, slightly stronger on hover)
-        let hover_boost = if hovered { 1.45 } else { 1.0 };
-        for (pad, alpha_mul) in [(10.0 * s, 0.22f32), (5.5 * s, 0.42), (2.2 * s, 0.65)] {
+        // Soft multi-pass ambient bloom
+        let hover_boost = if hovered { 1.22 } else { 1.0 };
+        for (pad, alpha_mul) in [
+            (14.0 * s, 0.14f32),
+            (8.5 * s, 0.26),
+            (4.0 * s, 0.44),
+            (1.6 * s, 0.65),
+        ] {
             if let Some(gp) = rounded_path(
                 x - pad,
-                y - pad + 1.5 * s,
+                y - pad + 2.0 * s,
                 w + pad * 2.0,
                 h + pad * 2.0,
                 radius + pad,
             ) {
                 let mut p = Paint::default();
-                let a = ((glow.3 as f32) * alpha_mul * hover_boost).min(200.0) as u8;
+                let a = ((glow.3 as f32) * alpha_mul * hover_boost).min(175.0) as u8;
                 p.set_color(rgba(glow.0, glow.1, glow.2, a));
                 p.anti_alias = true;
                 pix.fill_path(&gp, &p, FillRule::Winding, Transform::identity(), None);
             }
         }
-        // Subtle contact shadow
-        if let Some(sp) = rounded_path(x + 0.5 * s, y + 3.5 * s, w - 1.0 * s, h, radius + 0.5 * s) {
+        // Grounded crisp contact shadow
+        if let Some(sp) = rounded_path(x + 0.5 * s, y + 4.5 * s, w - 1.0 * s, h, radius + 0.5 * s) {
             let mut p = Paint::default();
-            p.set_color(rgba(0, 0, 0, if dark { 78 } else { 28 }));
+            p.set_color(rgba(0x04, 0x0b, 0x18, if dark { 112 } else { 36 }));
             p.anti_alias = true;
             pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
         }
-        // Calm translucent slate-glass body (Stitch tweaked palette)
+        // Frosted cobalt-obsidian (dark) or ice-white (light) glass body
         if let Some(body) = rounded_path(x, y, w, h, radius) {
-            let (top_c, bot_c) = if is_orb {
-                if dark {
-                    (rgba(0x60, 0x6c, 0x80, 0xd4), rgba(0x34, 0x3c, 0x4a, 0xe4))
-                } else {
-                    (rgba(0x64, 0x72, 0x88, 0xc8), rgba(0x40, 0x4a, 0x5c, 0xe0))
-                }
-            } else if dark {
-                (rgba(0x34, 0x3b, 0x47, 0xe6), rgba(0x23, 0x28, 0x31, 0xe4))
+            let (top_c, bot_c) = if dark {
+                (rgba(0x13, 0x20, 0x33, 0xf2), rgba(0x0b, 0x12, 0x20, 0xf4))
             } else {
-                (rgba(0xff, 0xff, 0xff, 0xec), rgba(0xf4, 0xf6, 0xfa, 0xe8))
+                (rgba(0xf9, 0xfc, 0xff, 0xf5), rgba(0xec, 0xf3, 0xfc, 0xf3))
             };
             if let Some(shader) = LinearGradient::new(
                 Point::from_xy(x, y),
-                Point::from_xy(x + w * 0.25, y + h),
+                Point::from_xy(x + w * 0.15, y + h),
                 vec![GradientStop::new(0.0, top_c), GradientStop::new(1.0, bot_c)],
                 SpreadMode::Pad,
                 Transform::identity(),
@@ -840,19 +1319,13 @@ mod win32_impl {
                 };
                 pix.fill_path(&body, &p, FillRule::Winding, Transform::identity(), None);
             }
-            // Delicate top specular sheen
-            let sheen_h = (h * 0.42).min(24.0 * s);
-            if let Some(sheen) = rounded_path(
-                x + 1.0 * s,
-                y + 1.0 * s,
-                w - 2.0 * s,
-                sheen_h,
-                (radius - 1.0 * s).max(0.0),
-            ) && let Some(shader) = LinearGradient::new(
+            // Delicate top specular glass reflection (filled on body path so corners never bleed)
+            let sheen_h = (h * 0.36).min(24.0 * s);
+            if let Some(shader) = LinearGradient::new(
                 Point::from_xy(x, y),
                 Point::from_xy(x, y + sheen_h),
                 vec![
-                    GradientStop::new(0.0, rgba(255, 255, 255, if dark { 34 } else { 150 })),
+                    GradientStop::new(0.0, rgba(255, 255, 255, if dark { 26 } else { 175 })),
                     GradientStop::new(1.0, rgba(255, 255, 255, 0)),
                 ],
                 SpreadMode::Pad,
@@ -863,9 +1336,9 @@ mod win32_impl {
                     anti_alias: true,
                     ..Default::default()
                 };
-                pix.fill_path(&sheen, &p, FillRule::Winding, Transform::identity(), None);
+                pix.fill_path(&body, &p, FillRule::Winding, Transform::identity(), None);
             }
-            // Crisp glass rim
+            // Crisp outer glass rim
             let mut p = Paint::default();
             p.set_color(edge);
             p.anti_alias = true;
@@ -873,28 +1346,28 @@ mod win32_impl {
                 &body,
                 &p,
                 &Stroke {
-                    width: if full_mode { 1.8 * s } else { 1.15 * s },
+                    width: if full_mode { 1.9 * s } else { 1.15 * s },
                     ..Default::default()
                 },
                 Transform::identity(),
                 None,
             );
-            // Inner hairline highlight
+            // Ultra-thin inner light bevel
             if let Some(inner) = rounded_path(
-                x + 1.3 * s,
-                y + 1.3 * s,
-                w - 2.6 * s,
-                h - 2.6 * s,
-                (radius - 1.3 * s).max(0.0),
+                x + 1.25 * s,
+                y + 1.25 * s,
+                w - 2.5 * s,
+                h - 2.5 * s,
+                (radius - 1.25 * s).max(0.0),
             ) {
                 let mut ip = Paint::default();
-                ip.set_color(rgba(255, 255, 255, if dark { 28 } else { 130 }));
+                ip.set_color(rgba(0xb9, 0xdb, 0xff, if dark { 28 } else { 130 }));
                 ip.anti_alias = true;
                 pix.stroke_path(
                     &inner,
                     &ip,
                     &Stroke {
-                        width: 0.85 * s,
+                        width: 0.75 * s,
                         ..Default::default()
                     },
                     Transform::identity(),
@@ -902,6 +1375,838 @@ mod win32_impl {
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct SurfaceHitRects {
+        hit_orb: Option<BoxF>,
+        hit_shell: Option<BoxF>,
+        hit_collapse: Option<BoxF>,
+        hit_expand: Option<BoxF>,
+        hit_stop: Option<BoxF>,
+        hit_resume: Option<BoxF>,
+        hit_theme: Option<BoxF>,
+        hit_ask: Option<BoxF>,
+        hit_input: Option<BoxF>,
+        hit_recents: Vec<(BoxF, String)>,
+    }
+
+    struct RenderInput<'a> {
+        s: f32,
+        orb_lx: f32,
+        orb_ly: f32,
+        expand_left: bool,
+        expand_up: bool,
+        morph: f32,
+        form: SurfaceForm,
+        state: SurfaceState,
+        dark: bool,
+        full_mode: bool,
+        hovered: bool,
+        focused: bool,
+        caret_visible: bool,
+        caret: usize,
+        text: &'a str,
+        model_label: &'a str,
+        model_is_local: bool,
+        status_title: &'a str,
+        status_detail: &'a str,
+        recents: &'a [SurfaceRecent],
+    }
+
+    fn render_surface_frame(
+        pix: &mut Pixmap,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        inp: &RenderInput<'_>,
+    ) -> SurfaceHitRects {
+        let s = inp.s;
+        let mut hits = SurfaceHitRects::default();
+        pix.fill(tiny_skia::Color::TRANSPARENT);
+
+        let has_status = !matches!(inp.state, SurfaceState::Idle | SurfaceState::Typing);
+        let large_status = matches!(
+            inp.state,
+            SurfaceState::Failed | SurfaceState::WaitingConfirmation
+        );
+        let status_h = if large_status {
+            64.0
+        } else if has_status {
+            38.0
+        } else {
+            0.0
+        };
+        let pill_full_h = PILL_H + status_h;
+        let panel_full_h = PANEL_H + status_h;
+
+        // Smooth single-surface geometry interpolation from morph ∈ [0.0, 2.0]
+        let p_pill = inp.morph.clamp(0.0, 1.0);
+        let p_panel = (inp.morph - 1.0).clamp(0.0, 1.0);
+        let bw = lerp(ORB_SIZE, PILL_W, p_pill) * s;
+        let bh = if inp.morph <= 1.0 {
+            lerp(ORB_SIZE, pill_full_h, p_pill) * s
+        } else {
+            lerp(pill_full_h, panel_full_h, p_panel) * s
+        };
+        let orb_px = ORB_SIZE * s;
+        let bx = if inp.expand_left {
+            inp.orb_lx + orb_px - bw
+        } else {
+            inp.orb_lx
+        };
+        let by = if inp.expand_up {
+            inp.orb_ly + orb_px - bh
+        } else {
+            inp.orb_ly
+        };
+        let radius = if inp.morph <= 1.0 && !has_status {
+            bh * 0.5
+        } else {
+            lerp(
+                bh * 0.5,
+                22.0 * s,
+                (p_panel + if has_status { 0.88 } else { 0.0 }).clamp(0.0, 1.0),
+            )
+        };
+
+        let pal = palette(inp.dark);
+        let accent = state_accent(inp.state, inp.full_mode, pal);
+        let is_orb_like = inp.morph < 0.25;
+        let active_or_alert = inp.full_mode || inp.state != SurfaceState::Idle;
+
+        if is_orb_like {
+            hits.hit_orb = Some(BoxF { x: bx, y: by, w: bw, h: bh });
+            draw_orb_sphere(
+                pix,
+                bx,
+                by,
+                bw,
+                bh,
+                s,
+                inp.dark,
+                inp.hovered,
+                accent,
+                active_or_alert,
+                inp.full_mode,
+            );
+            let ls = 28.0 * s;
+            draw_aries_logo_transparent(
+                pix,
+                bx + (bw - ls) * 0.5,
+                by + (bh - ls) * 0.5,
+                ls,
+                false,
+            );
+            if active_or_alert {
+                let dx = bx + bw - 7.5 * s;
+                let dy = by + bh - 7.5 * s;
+                draw_dot(
+                    pix,
+                    dx,
+                    dy,
+                    6.4 * s,
+                    if inp.dark {
+                        rgba(0x0b, 0x12, 0x20, 0xff)
+                    } else {
+                        rgba(0xf7, 0xfa, 0xff, 0xff)
+                    },
+                );
+                draw_dot(pix, dx, dy, 4.4 * s, rgba(accent.0, accent.1, accent.2, 0xff));
+            }
+            return hits;
+        }
+
+        // Pill / Panel glass shell
+        let glow_alpha = if inp.full_mode
+            || matches!(
+                inp.state,
+                SurfaceState::Failed
+                    | SurfaceState::Stopped
+                    | SurfaceState::WaitingConfirmation
+                    | SurfaceState::WaitingForUser
+                    | SurfaceState::Paused
+                    | SurfaceState::Done
+                    | SurfaceState::Planning
+                    | SurfaceState::Acting
+            )
+            || inp.focused
+        {
+            72
+        } else if inp.dark {
+            42
+        } else {
+            34
+        };
+
+        let edge = if inp.full_mode || inp.state == SurfaceState::Failed {
+            rgba(0xef, 0x44, 0x44, 0xcc)
+        } else if matches!(
+            inp.state,
+            SurfaceState::WaitingConfirmation | SurfaceState::WaitingForUser | SurfaceState::Paused
+        ) {
+            rgba(accent.0, accent.1, accent.2, 0xc8)
+        } else if inp.state == SurfaceState::Done {
+            rgba(0x10, 0xb9, 0x81, 0xb8)
+        } else if inp.focused || matches!(inp.state, SurfaceState::Planning | SurfaceState::Acting) {
+            rgba(accent.0, accent.1, accent.2, 0xc4)
+        } else if inp.dark {
+            rgba(0xb9, 0xdb, 0xff, if inp.hovered { 0x62 } else { 0x3a })
+        } else {
+            rgba(0x0e, 0x1a, 0x2b, if inp.hovered { 0x3c } else { 0x24 })
+        };
+
+        draw_glass_shell(
+            pix,
+            bx,
+            by,
+            bw,
+            bh,
+            radius,
+            s,
+            inp.dark,
+            inp.hovered,
+            edge,
+            (accent.0, accent.1, accent.2, glow_alpha),
+            inp.full_mode,
+        );
+
+        hits.hit_shell = Some(BoxF { x: bx, y: by, w: bw, h: bh });
+        let top_h = PILL_H * s;
+
+        // Luminous mini cobalt Orb badge inside Pill (ties Orb -> Pill morph visually)
+        let badge_sz = 32.0 * s;
+        let badge_x = bx + 12.0 * s;
+        let badge_y = by + (top_h - badge_sz) * 0.5;
+        draw_orb_sphere(
+            pix,
+            badge_x,
+            badge_y,
+            badge_sz,
+            badge_sz,
+            s * 0.72,
+            inp.dark,
+            false,
+            accent,
+            matches!(inp.state, SurfaceState::Planning | SurfaceState::Acting) || inp.full_mode,
+            inp.full_mode,
+        );
+        let logo_sz = 20.0 * s;
+        draw_aries_logo_transparent(
+            pix,
+            badge_x + (badge_sz - logo_sz) * 0.5,
+            badge_y + (badge_sz - logo_sz) * 0.5,
+            logo_sz,
+            false,
+        );
+
+        // Only populate interactive controls once mostly expanded so text never clips mid-morph
+        if inp.morph <= 0.72 {
+            return hits;
+        }
+
+        // Collapse button (shrinks straight back to Orb)
+        let btn_sz = 28.0 * s;
+        let col_x = bx + bw - 11.0 * s - btn_sz;
+        let btn_y = by + (top_h - btn_sz) * 0.5;
+        fill_round_rect(
+            pix,
+            col_x,
+            btn_y,
+            btn_sz,
+            btn_sz,
+            btn_sz * 0.5,
+            pal.btn_bg,
+            Some((pal.btn_border, 0.85 * s)),
+        );
+        draw_icon_collapse(pix, col_x + btn_sz * 0.5, btn_y + btn_sz * 0.5, s, pal.icon);
+        hits.hit_collapse = Some(BoxF { x: col_x, y: btn_y, w: btn_sz, h: btn_sz });
+
+        // Expand / Collapse Panel button
+        let ex_x = col_x - 5.0 * s - btn_sz;
+        fill_round_rect(
+            pix,
+            ex_x,
+            btn_y,
+            btn_sz,
+            btn_sz,
+            btn_sz * 0.5,
+            pal.btn_bg,
+            Some((pal.btn_border, 0.85 * s)),
+        );
+        draw_icon_expand(
+            pix,
+            ex_x + btn_sz * 0.5,
+            btn_y + btn_sz * 0.5,
+            s,
+            inp.form == SurfaceForm::Panel,
+            pal.icon,
+        );
+        hits.hit_expand = Some(BoxF { x: ex_x, y: btn_y, w: btn_sz, h: btn_sz });
+
+        let mut right_edge = ex_x - 8.0 * s;
+
+        // Stop button when active
+        let show_stop = matches!(
+            inp.state,
+            SurfaceState::Planning
+                | SurfaceState::Acting
+                | SurfaceState::WaitingConfirmation
+                | SurfaceState::WaitingForUser
+                | SurfaceState::Paused
+                | SurfaceState::Failed
+        );
+        if show_stop {
+            let sb_w = 58.0 * s;
+            let sb_h = 28.0 * s;
+            let sb_x = right_edge - sb_w;
+            let sb_y = by + (top_h - sb_h) * 0.5;
+            fill_round_rect(
+                pix,
+                sb_x,
+                sb_y,
+                sb_w,
+                sb_h,
+                sb_h * 0.5,
+                pal.danger_bg,
+                Some((pal.danger_border, 0.9 * s)),
+            );
+            let sq_col = if inp.dark {
+                rgba(0xfc, 0xa5, 0xa5, 0xff)
+            } else {
+                rgba(0xb9, 0x1c, 0x1c, 0xff)
+            };
+            draw_icon_stop_square(pix, sb_x + 12.0 * s, sb_y + sb_h * 0.5, s, sq_col);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "Stop",
+                sb_x + 21.0 * s,
+                sb_y + 6.5 * s,
+                sb_w - 22.0 * s,
+                11.5 * s,
+                Weight::SEMIBOLD,
+                pal.danger_fg,
+            );
+            hits.hit_stop = Some(BoxF { x: sb_x, y: sb_y, w: sb_w, h: sb_h });
+            right_edge = sb_x - 8.0 * s;
+        }
+
+        // Sleek model capsule chip (only when Pill is idle/typing so input stays roomy)
+        if !show_stop && !inp.model_label.is_empty() {
+            let label = if inp.model_label.chars().count() > 14 {
+                inp.model_label.chars().take(13).collect::<String>() + "…"
+            } else {
+                inp.model_label.to_string()
+            };
+            let mw = measure_text(fonts, &label, 10.5 * s, Weight::MEDIUM);
+            let chip_w = mw + 22.0 * s;
+            let chip_h = 24.0 * s;
+            let chip_x = right_edge - chip_w;
+            let chip_y = by + (top_h - chip_h) * 0.5;
+            fill_round_rect(
+                pix,
+                chip_x,
+                chip_y,
+                chip_w,
+                chip_h,
+                chip_h * 0.5,
+                pal.btn_bg,
+                Some((pal.btn_border, 0.8 * s)),
+            );
+            let dot_c = if inp.model_is_local {
+                rgba(0x10, 0xb9, 0x81, 0xff)
+            } else {
+                pal.accent
+            };
+            draw_dot(pix, chip_x + 9.0 * s, chip_y + chip_h * 0.5, 2.7 * s, dot_c);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                &label,
+                chip_x + 15.0 * s,
+                chip_y + 5.0 * s,
+                mw + 6.0 * s,
+                10.5 * s,
+                Weight::MEDIUM,
+                pal.fg_muted,
+            );
+            right_edge = chip_x - 8.0 * s;
+        }
+
+        // Full mode indicator badge
+        if inp.full_mode {
+            let fw = 44.0 * s;
+            let fh = 22.0 * s;
+            let fx = right_edge - fw;
+            let fy = by + (top_h - fh) * 0.5;
+            fill_round_rect(
+                pix,
+                fx,
+                fy,
+                fw,
+                fh,
+                fh * 0.5,
+                pal.danger_bg,
+                Some((pal.danger_border, 0.9 * s)),
+            );
+            let tw = measure_text(fonts, "FULL", 9.5 * s, Weight::BOLD);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "FULL",
+                fx + (fw - tw) * 0.5,
+                fy + 4.5 * s,
+                fw,
+                9.5 * s,
+                Weight::BOLD,
+                pal.danger_fg,
+            );
+            right_edge = fx - 8.0 * s;
+        }
+
+        // Text input region + single-line horizontal scrolling + strict clip + live caret
+        let ix = badge_x + badge_sz + 11.0 * s;
+        let iw = (right_edge - ix).max(80.0 * s);
+        hits.hit_input = Some(BoxF { x: ix, y: by, w: iw, h: top_h });
+        let font_sz = 14.0 * s;
+        let iy = by + (top_h - font_sz * 1.32) * 0.5;
+        let clip_x0 = ix;
+        let clip_x1 = ix + iw;
+        let byte_pos = char_to_byte(inp.text, inp.caret);
+        let caret_offset = if inp.text.is_empty() {
+            0.0
+        } else {
+            measure_text(fonts, &inp.text[..byte_pos], font_sz, Weight::NORMAL)
+        };
+        let scroll_pad = 4.0 * s;
+        let scroll_x = if caret_offset > iw - scroll_pad {
+            caret_offset - (iw - scroll_pad)
+        } else {
+            0.0
+        };
+        if inp.text.is_empty() {
+            draw_text_clipped(
+                pix,
+                fonts,
+                swash,
+                "Ask Aries…",
+                ix,
+                iy,
+                iw,
+                clip_x0,
+                by,
+                clip_x1,
+                by + top_h,
+                font_sz,
+                Weight::NORMAL,
+                pal.fg_muted,
+                false,
+            );
+        } else {
+            draw_text_clipped(
+                pix,
+                fonts,
+                swash,
+                inp.text,
+                ix - scroll_x,
+                iy,
+                10000.0,
+                clip_x0,
+                by,
+                clip_x1,
+                by + top_h,
+                font_sz,
+                Weight::NORMAL,
+                pal.fg_primary,
+                false,
+            );
+        }
+        if inp.focused && inp.caret_visible {
+            let cx = (ix + caret_offset - scroll_x).clamp(ix, (ix + iw - 1.5 * s).max(ix));
+            stroke_line(
+                pix,
+                cx,
+                by + 16.5 * s,
+                cx,
+                by + top_h - 16.5 * s,
+                1.8 * s,
+                pal.accent,
+            );
+        }
+
+        // Status strip (when not Idle/Typing)
+        let mut body_y = by + top_h;
+        if has_status {
+            stroke_line(pix, bx + 14.0 * s, body_y, bx + bw - 14.0 * s, body_y, 1.0 * s, pal.divider);
+            let sh = status_h * s;
+            let dot_x = bx + 20.0 * s;
+            let tx = bx + 32.0 * s;
+            let max_tw = bw - (if inp.state == SurfaceState::Paused { 116.0 } else { 48.0 }) * s;
+            let st_col = rgba(accent.0, accent.1, accent.2, 0xff);
+            if large_status {
+                draw_dot(pix, dot_x, body_y + 18.0 * s, 4.0 * s, st_col);
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    inp.status_title,
+                    tx,
+                    body_y + 10.0 * s,
+                    max_tw,
+                    12.5 * s,
+                    Weight::SEMIBOLD,
+                    pal.fg_primary,
+                );
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    inp.status_detail,
+                    tx,
+                    body_y + 30.0 * s,
+                    max_tw,
+                    11.0 * s,
+                    Weight::NORMAL,
+                    pal.fg_secondary,
+                );
+            } else {
+                draw_dot(pix, dot_x, body_y + sh * 0.5, 3.6 * s, st_col);
+                let line = if inp.status_detail.is_empty() {
+                    inp.status_title.to_string()
+                } else {
+                    format!("{} · {}", inp.status_title, inp.status_detail)
+                };
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    &line,
+                    tx,
+                    body_y + (sh - 11.5 * s * 1.32) * 0.5,
+                    max_tw,
+                    11.5 * s,
+                    Weight::MEDIUM,
+                    pal.fg_primary,
+                );
+            }
+            if inp.state == SurfaceState::Paused {
+                let rb_w = 68.0 * s;
+                let rb_h = 26.0 * s;
+                let rb_x = bx + bw - 14.0 * s - rb_w;
+                let rb_y = body_y + (sh - rb_h) * 0.5;
+                fill_round_rect(
+                    pix,
+                    rb_x,
+                    rb_y,
+                    rb_w,
+                    rb_h,
+                    rb_h * 0.5,
+                    pal.accent,
+                    None,
+                );
+                let rtw = measure_text(fonts, "Resume", 11.0 * s, Weight::SEMIBOLD);
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    "Resume",
+                    rb_x + (rb_w - rtw) * 0.5,
+                    rb_y + 5.5 * s,
+                    rb_w,
+                    11.0 * s,
+                    Weight::SEMIBOLD,
+                    if inp.dark {
+                        Color::rgb(0x06, 0x16, 0x26)
+                    } else {
+                        Color::rgb(0xff, 0xff, 0xff)
+                    },
+                );
+                hits.hit_resume = Some(BoxF { x: rb_x, y: rb_y, w: rb_w, h: rb_h });
+            }
+            body_y += sh;
+        }
+
+        // Panel body (drawn smoothly once morph > 1.55)
+        if inp.morph > 1.55 && bh - (body_y - by) > 120.0 * s {
+            stroke_line(pix, bx + 14.0 * s, body_y, bx + bw - 14.0 * s, body_y, 1.0 * s, pal.divider);
+            let py = body_y + 12.0 * s;
+            let px = bx + 14.0 * s;
+            let pw = bw - 28.0 * s;
+
+            // Quick settings strip (compact, calm, NEVER offers Switch to Full)
+            let qs_h = 38.0 * s;
+            fill_round_rect(
+                pix,
+                px,
+                py,
+                pw,
+                qs_h,
+                12.0 * s,
+                pal.card_bg,
+                Some((pal.card_border, 0.9 * s)),
+            );
+
+            // Theme toggle pill with crisp sun/moon vector icon
+            let tb_w = 72.0 * s;
+            let tb_h = 26.0 * s;
+            let tb_x = px + 6.0 * s;
+            let tb_y = py + (qs_h - tb_h) * 0.5;
+            fill_round_rect(
+                pix,
+                tb_x,
+                tb_y,
+                tb_w,
+                tb_h,
+                tb_h * 0.5,
+                pal.btn_bg,
+                Some((pal.btn_border, 0.85 * s)),
+            );
+            draw_icon_theme(pix, tb_x + 14.0 * s, tb_y + tb_h * 0.5, s * 0.9, inp.dark, pal.icon);
+            let theme_lbl = if inp.dark { "Dark" } else { "Light" };
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                theme_lbl,
+                tb_x + 25.0 * s,
+                tb_y + 5.5 * s,
+                tb_w - 26.0 * s,
+                11.0 * s,
+                Weight::SEMIBOLD,
+                pal.fg_primary,
+            );
+            hits.hit_theme = Some(BoxF { x: tb_x, y: tb_y, w: tb_w, h: tb_h });
+
+            if inp.full_mode {
+                let ab_w = 100.0 * s;
+                let ab_h = 26.0 * s;
+                let ab_x = px + pw - 6.0 * s - ab_w;
+                let ab_y = py + (qs_h - ab_h) * 0.5;
+                fill_round_rect(
+                    pix,
+                    ab_x,
+                    ab_y,
+                    ab_w,
+                    ab_h,
+                    ab_h * 0.5,
+                    pal.danger_bg,
+                    Some((pal.danger_border, 0.9 * s)),
+                );
+                let atw = measure_text(fonts, "Switch to Ask", 10.5 * s, Weight::SEMIBOLD);
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    "Switch to Ask",
+                    ab_x + (ab_w - atw) * 0.5,
+                    ab_y + 5.5 * s,
+                    ab_w,
+                    10.5 * s,
+                    Weight::SEMIBOLD,
+                    pal.danger_fg,
+                );
+                hits.hit_ask = Some(BoxF { x: ab_x, y: ab_y, w: ab_w, h: ab_h });
+            } else {
+                let mb_w = 88.0 * s;
+                let mb_h = 24.0 * s;
+                let mb_x = px + pw - 7.0 * s - mb_w;
+                let mb_y = py + (qs_h - mb_h) * 0.5;
+                fill_round_rect(
+                    pix,
+                    mb_x,
+                    mb_y,
+                    mb_w,
+                    mb_h,
+                    mb_h * 0.5,
+                    pal.ok_bg,
+                    Some((pal.ok_border, 0.85 * s)),
+                );
+                draw_dot(
+                    pix,
+                    mb_x + 11.0 * s,
+                    mb_y + mb_h * 0.5,
+                    2.8 * s,
+                    if inp.dark {
+                        rgba(0x34, 0xd3, 0x99, 0xff)
+                    } else {
+                        rgba(0x05, 0x96, 0x69, 0xff)
+                    },
+                );
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    "Ask · Safe",
+                    mb_x + 19.0 * s,
+                    mb_y + 5.0 * s,
+                    mb_w - 20.0 * s,
+                    10.5 * s,
+                    Weight::SEMIBOLD,
+                    pal.ok_fg,
+                );
+            }
+
+            // Recent requests list
+            let mut ry = py + qs_h + 14.0 * s;
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "RECENT REQUESTS",
+                px + 4.0 * s,
+                ry,
+                pw,
+                9.8 * s,
+                Weight::SEMIBOLD,
+                pal.fg_muted,
+            );
+            ry += 18.0 * s;
+            if inp.recents.is_empty() {
+                let eh = 56.0 * s;
+                fill_round_rect(
+                    pix,
+                    px,
+                    ry,
+                    pw,
+                    eh,
+                    12.0 * s,
+                    pal.card_bg,
+                    Some((pal.card_border, 0.8 * s)),
+                );
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    "No recent commands yet.",
+                    px + 14.0 * s,
+                    ry + 19.0 * s,
+                    pw - 28.0 * s,
+                    11.5 * s,
+                    Weight::NORMAL,
+                    pal.fg_muted,
+                );
+            } else {
+                for item in inp.recents.iter().take(4) {
+                    let rh = 42.0 * s;
+                    if ry + rh > by + bh - 34.0 * s {
+                        break;
+                    }
+                    fill_round_rect(
+                        pix,
+                        px,
+                        ry,
+                        pw,
+                        rh,
+                        11.0 * s,
+                        pal.card_bg,
+                        Some((pal.card_border, 0.85 * s)),
+                    );
+                    // Small cobalt accent dot on the left
+                    draw_dot(
+                        pix,
+                        px + 13.0 * s,
+                        ry + rh * 0.5,
+                        2.6 * s,
+                        if item.zero_calls {
+                            if inp.dark {
+                                rgba(0x34, 0xd3, 0x99, 0xff)
+                            } else {
+                                rgba(0x05, 0x96, 0x69, 0xff)
+                            }
+                        } else {
+                            pal.accent
+                        },
+                    );
+                    let badge_reserve = if item.zero_calls { 62.0 * s } else { 14.0 * s };
+                    draw_text(
+                        pix,
+                        fonts,
+                        swash,
+                        &item.title,
+                        px + 24.0 * s,
+                        ry + 6.5 * s,
+                        pw - 24.0 * s - badge_reserve,
+                        11.8 * s,
+                        Weight::SEMIBOLD,
+                        pal.fg_primary,
+                    );
+                    draw_text(
+                        pix,
+                        fonts,
+                        swash,
+                        &item.meta,
+                        px + 24.0 * s,
+                        ry + 22.5 * s,
+                        pw - 24.0 * s - badge_reserve,
+                        10.2 * s,
+                        Weight::NORMAL,
+                        if item.zero_calls { pal.ok_fg } else { pal.fg_muted },
+                    );
+                    if item.zero_calls {
+                        let zw = 48.0 * s;
+                        let zh = 18.0 * s;
+                        let zx = px + pw - 10.0 * s - zw;
+                        let zy = ry + (rh - zh) * 0.5;
+                        fill_round_rect(
+                            pix,
+                            zx,
+                            zy,
+                            zw,
+                            zh,
+                            zh * 0.5,
+                            pal.ok_bg,
+                            Some((pal.ok_border, 0.75 * s)),
+                        );
+                        draw_text(
+                            pix,
+                            fonts,
+                            swash,
+                            "0 calls",
+                            zx + 8.0 * s,
+                            zy + 2.5 * s,
+                            zw,
+                            9.2 * s,
+                            Weight::SEMIBOLD,
+                            pal.ok_fg,
+                        );
+                    }
+                    hits.hit_recents
+                        .push((BoxF { x: px, y: ry, w: pw, h: rh }, item.title.clone()));
+                    ry += rh + 6.0 * s;
+                }
+            }
+
+            // Footer hint bar with subtle divider
+            let foot_y = by + bh - 28.0 * s;
+            stroke_line(
+                pix,
+                bx + 14.0 * s,
+                foot_y,
+                bx + bw - 14.0 * s,
+                foot_y,
+                0.85 * s,
+                pal.divider,
+            );
+            let hint = "Drag to move · Esc shrinks · Ctrl+Alt+S stops";
+            let hw = measure_text(fonts, hint, 9.8 * s, Weight::NORMAL);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                hint,
+                bx + (bw - hw) * 0.5,
+                foot_y + 7.5 * s,
+                bw - 24.0 * s,
+                9.8 * s,
+                Weight::NORMAL,
+                pal.fg_muted,
+            );
+        }
+
+        hits
     }
 
     impl SurfaceStateInner {
@@ -923,8 +2228,7 @@ mod win32_impl {
             (expand_left, expand_up)
         }
 
-        fn canvas_origin(&self, s: f32) -> (i32, i32, f32, f32) {
-            let (expand_left, expand_up) = self.expand_dirs(s);
+        fn canvas_origin_for(&self, s: f32, expand_left: bool, expand_up: bool) -> (i32, i32, f32, f32) {
             let orb_local_x = if expand_left {
                 (CANVAS_W - PAD - ORB_SIZE) * s
             } else {
@@ -938,6 +2242,11 @@ mod win32_impl {
             let win_x = self.orb_pos.0 - orb_local_x.round() as i32;
             let win_y = self.orb_pos.1 - orb_local_y.round() as i32;
             (win_x, win_y, orb_local_x, orb_local_y)
+        }
+
+        fn canvas_origin(&self, s: f32) -> (i32, i32, f32, f32) {
+            let (expand_left, expand_up) = self.rendered_expand;
+            self.canvas_origin_for(s, expand_left, expand_up)
         }
 
         fn target_morph(&self) -> f32 {
@@ -996,486 +2305,52 @@ mod win32_impl {
         fn render_and_present(&mut self) {
             let s = scale_for(self.hwnd);
             self.ensure_cache(s);
-            let (win_x, win_y, orb_lx, orb_ly) = self.canvas_origin(s);
-            let (expand_left, expand_up) = self.expand_dirs(s);
-
-            let has_status = !matches!(self.state, SurfaceState::Idle | SurfaceState::Typing);
-            let large_status = matches!(
-                self.state,
-                SurfaceState::Failed | SurfaceState::WaitingConfirmation
-            );
-            let status_h = if large_status {
-                64.0
-            } else if has_status {
-                36.0
+            // Only recompute expansion direction when idle as Orb (never flip mid-drag or
+            // while a Pill/Panel is open, so dragging tracks the cursor without jumping sides).
+            let (expand_left, expand_up) = if !self.dragging && self.form == SurfaceForm::Orb {
+                self.expand_dirs(s)
             } else {
-                0.0
+                self.rendered_expand
             };
-            let pill_full_h = PILL_H + status_h;
-            let panel_full_h = PANEL_H + status_h;
-
-            // Smooth single-surface geometry interpolation from morph ∈ [0.0, 2.0]
-            let p_pill = self.morph.clamp(0.0, 1.0);
-            let p_panel = (self.morph - 1.0).clamp(0.0, 1.0);
-            let bw = lerp(ORB_SIZE, PILL_W, p_pill) * s;
-            let bh = if self.morph <= 1.0 {
-                lerp(ORB_SIZE, pill_full_h, p_pill) * s
-            } else {
-                lerp(pill_full_h, panel_full_h, p_panel) * s
-            };
-            let orb_px = ORB_SIZE * s;
-            let bx = if expand_left {
-                orb_lx + orb_px - bw
-            } else {
-                orb_lx
-            };
-            let by = if expand_up {
-                orb_ly + orb_px - bh
-            } else {
-                orb_ly
-            };
-            let radius = if self.morph <= 1.0 && !has_status {
-                bh * 0.5
-            } else {
-                lerp(bh * 0.5, 20.0 * s, (p_panel + if has_status { 0.85 } else { 0.0 }).clamp(0.0, 1.0))
-            };
-
-            self.hit_orb = None;
-            self.hit_shell = None;
-            self.hit_collapse = None;
-            self.hit_expand = None;
-            self.hit_stop = None;
-            self.hit_resume = None;
-            self.hit_theme = None;
-            self.hit_ask = None;
-            self.hit_input = None;
-            self.hit_recents.clear();
+            self.rendered_expand = (expand_left, expand_up);
+            let (win_x, win_y, orb_lx, orb_ly) = self.canvas_origin_for(s, expand_left, expand_up);
 
             let Some(mut cache) = self.cache.take() else {
                 return;
             };
-            cache.pix.fill(tiny_skia::Color::TRANSPARENT);
-
-            let (fg_primary, fg_secondary, fg_muted, accent_c) = if self.dark {
-                (
-                    Color::rgb(0xe8, 0xec, 0xf2),
-                    Color::rgb(0xc1, 0xc7, 0xd3),
-                    Color::rgb(0x98, 0xa1, 0xb0),
-                    rgba(0xa3, 0xc9, 0xff, 0xff),
-                )
-            } else {
-                (
-                    Color::rgb(0x19, 0x1c, 0x21),
-                    Color::rgb(0x41, 0x47, 0x51),
-                    Color::rgb(0x64, 0x74, 0x8b),
-                    rgba(0x0f, 0x6c, 0xbd, 0xff),
-                )
-            };
-
-            let glow = if self.full_mode || matches!(self.state, SurfaceState::Failed | SurfaceState::Stopped) {
-                (0xdc, 0x26, 0x26, 86)
-            } else if matches!(self.state, SurfaceState::WaitingConfirmation | SurfaceState::WaitingForUser | SurfaceState::Paused) {
-                (0xd9, 0x77, 0x06, 80)
-            } else if self.state == SurfaceState::Done {
-                (0x16, 0xa3, 0x4a, 74)
-            } else if matches!(self.state, SurfaceState::Planning | SurfaceState::Acting | SurfaceState::Typing)
-                || self.focused
-            {
-                (0x4c, 0xc2, 0xff, 76)
-            } else if self.dark {
-                (0xe2, 0xe8, 0xf0, 34)
-            } else {
-                (0x64, 0x74, 0x8b, 38)
-            };
-
-            let is_orb_like = self.morph < 0.25;
-            let edge = if self.full_mode || self.state == SurfaceState::Failed {
-                rgba(0xef, 0x44, 0x44, 0xd4)
-            } else if matches!(self.state, SurfaceState::WaitingConfirmation | SurfaceState::WaitingForUser | SurfaceState::Paused) {
-                rgba(0xf5, 0x9e, 0x0b, 0xcc)
-            } else if self.state == SurfaceState::Done {
-                rgba(0x22, 0xc5, 0x5e, 0xc4)
-            } else if self.focused || matches!(self.state, SurfaceState::Planning | SurfaceState::Acting) {
-                accent_c
-            } else if self.dark {
-                rgba(0xe2, 0xe8, 0xf0, if self.hovered { 0x6b } else { 0x40 })
-            } else if is_orb_like {
-                rgba(0xff, 0xff, 0xff, if self.hovered { 0xff } else { 0xe0 })
-            } else {
-                rgba(0x94, 0xa3, 0xb8, if self.hovered { 0x80 } else { 0x52 })
-            };
-
-            draw_glass_shell(
-                &mut cache.pix,
-                bx,
-                by,
-                bw,
-                bh,
-                radius,
+            let inp = RenderInput {
                 s,
-                self.dark,
-                is_orb_like,
-                self.hovered,
-                edge,
-                glow,
-                self.full_mode,
-            );
-
-            // Always draw transparent stacked-depth Aries logo inside Orb/Pill!
-            if is_orb_like {
-                self.hit_orb = Some(BoxF { x: bx, y: by, w: bw, h: bh });
-                let ls = 28.0 * s;
-                draw_aries_logo_transparent(
-                    &mut cache.pix,
-                    bx + (bw - ls) * 0.5,
-                    by + (bh - ls) * 0.5,
-                    ls,
-                    false,
-                );
-                if self.full_mode || self.state != SurfaceState::Idle {
-                    let dot_col = if self.full_mode || self.state == SurfaceState::Failed {
-                        rgba(0xef, 0x44, 0x44, 0xff)
-                    } else if self.state == SurfaceState::Done {
-                        rgba(0x22, 0xc5, 0x5e, 0xff)
-                    } else if matches!(self.state, SurfaceState::Paused | SurfaceState::WaitingForUser | SurfaceState::WaitingConfirmation) {
-                        rgba(0xf5, 0x9e, 0x0b, 0xff)
-                    } else {
-                        rgba(0x4c, 0xc2, 0xff, 0xff)
-                    };
-                    let mut pb = PathBuilder::new();
-                    pb.push_circle(bx + bw - 8.5 * s, by + bh - 8.5 * s, 5.2 * s);
-                    if let Some(p) = pb.finish() {
-                        let mut pt = Paint::default();
-                        pt.set_color(dot_col);
-                        pt.anti_alias = true;
-                        cache.pix.fill_path(&p, &pt, FillRule::Winding, Transform::identity(), None);
-                    }
-                }
-            } else {
-                self.hit_shell = Some(BoxF { x: bx, y: by, w: bw, h: bh });
-                let top_h = PILL_H * s;
-                let logo_sz = 24.0 * s;
-                draw_aries_logo_transparent(
-                    &mut cache.pix,
-                    bx + 12.0 * s,
-                    by + (top_h - logo_sz) * 0.5,
-                    logo_sz,
-                    !self.dark,
-                );
-
-                // Only populate controls once mostly expanded so text never clips mid-morph
-                if self.morph > 0.72 {
-                    let icon_col = if self.dark {
-                        rgba(0xc8, 0xd0, 0xde, 0xff)
-                    } else {
-                        rgba(0x41, 0x47, 0x51, 0xff)
-                    };
-                    let btn_bg = if self.dark {
-                        rgba(255, 255, 255, 18)
-                    } else {
-                        rgba(100, 116, 139, 24)
-                    };
-
-                    // Collapse button (shrinks straight back to Orb)
-                    let btn_sz = 26.0 * s;
-                    let col_x = bx + bw - 10.0 * s - btn_sz;
-                    let btn_y = by + (top_h - btn_sz) * 0.5;
-                    if let Some(cp) = rounded_path(col_x, btn_y, btn_sz, btn_sz, btn_sz * 0.5) {
-                        let mut p = Paint::default();
-                        p.set_color(btn_bg);
-                        p.anti_alias = true;
-                        cache.pix.fill_path(&cp, &p, FillRule::Winding, Transform::identity(), None);
-                    }
-                    draw_icon_collapse(&mut cache.pix, col_x + btn_sz * 0.5, btn_y + btn_sz * 0.5, s, icon_col);
-                    self.hit_collapse = Some(BoxF { x: col_x, y: btn_y, w: btn_sz, h: btn_sz });
-
-                    // Expand / Collapse Panel button
-                    let ex_x = col_x - 4.0 * s - btn_sz;
-                    if let Some(ep) = rounded_path(ex_x, btn_y, btn_sz, btn_sz, btn_sz * 0.5) {
-                        let mut p = Paint::default();
-                        p.set_color(btn_bg);
-                        p.anti_alias = true;
-                        cache.pix.fill_path(&ep, &p, FillRule::Winding, Transform::identity(), None);
-                    }
-                    draw_icon_expand(
-                        &mut cache.pix,
-                        ex_x + btn_sz * 0.5,
-                        btn_y + btn_sz * 0.5,
-                        s,
-                        self.form == SurfaceForm::Panel,
-                        icon_col,
-                    );
-                    self.hit_expand = Some(BoxF { x: ex_x, y: btn_y, w: btn_sz, h: btn_sz });
-
-                    let mut right_edge = ex_x - 6.0 * s;
-
-                    // Stop button when active
-                    let show_stop = matches!(
-                        self.state,
-                        SurfaceState::Planning
-                            | SurfaceState::Acting
-                            | SurfaceState::WaitingConfirmation
-                            | SurfaceState::WaitingForUser
-                            | SurfaceState::Paused
-                            | SurfaceState::Failed
-                    );
-                    if show_stop {
-                        let sb_w = 48.0 * s;
-                        let sb_h = 26.0 * s;
-                        let sb_x = right_edge - sb_w;
-                        let sb_y = by + (top_h - sb_h) * 0.5;
-                        if let Some(sp) = rounded_path(sb_x, sb_y, sb_w, sb_h, sb_h * 0.5) {
-                            let mut p = Paint::default();
-                            p.set_color(rgba(0xdc, 0x26, 0x26, if self.dark { 0x42 } else { 0x22 }));
-                            p.anti_alias = true;
-                            cache.pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
-                        }
-                        draw_text(
-                            &mut cache.pix,
-                            &mut self.fonts,
-                            &mut self.swash,
-                            "Stop",
-                            sb_x + 11.0 * s,
-                            sb_y + 5.0 * s,
-                            sb_w,
-                            11.5 * s,
-                            Weight::SEMIBOLD,
-                            if self.dark { Color::rgb(0xfc, 0xa5, 0xa5) } else { Color::rgb(0xb9, 0x1c, 0x1c) },
-                        );
-                        self.hit_stop = Some(BoxF { x: sb_x, y: sb_y, w: sb_w, h: sb_h });
-                        right_edge = sb_x - 6.0 * s;
-                    }
-
-                    // Concise model label (only when Pill is idle/typing so input stays roomy)
-                    if !show_stop {
-                        let label = if self.model_label.len() > 14 {
-                            self.model_label.chars().take(13).collect::<String>() + "…"
-                        } else {
-                            self.model_label.clone()
-                        };
-                        let mw = measure_text(&mut self.fonts, &label, 10.5 * s, Weight::NORMAL);
-                        let mx = right_edge - mw - 4.0 * s;
-                        draw_text(
-                            &mut cache.pix,
-                            &mut self.fonts,
-                            &mut self.swash,
-                            &label,
-                            mx,
-                            by + 19.5 * s,
-                            mw + 8.0 * s,
-                            10.5 * s,
-                            Weight::NORMAL,
-                            fg_muted,
-                        );
-                        right_edge = mx - 8.0 * s;
-                    }
-
-                    // Full mode indicator badge
-                    if self.full_mode {
-                        let fw = 40.0 * s;
-                        let fh = 20.0 * s;
-                        let fx = right_edge - fw;
-                        let fy = by + (top_h - fh) * 0.5;
-                        if let Some(fp) = rounded_path(fx, fy, fw, fh, fh * 0.5) {
-                            let mut p = Paint::default();
-                            p.set_color(rgba(0xdc, 0x26, 0x26, 0x38));
-                            cache.pix.fill_path(&fp, &p, FillRule::Winding, Transform::identity(), None);
-                        }
-                        draw_text(
-                            &mut cache.pix,
-                            &mut self.fonts,
-                            &mut self.swash,
-                            "FULL",
-                            fx + 7.0 * s,
-                            fy + 3.0 * s,
-                            fw,
-                            9.5 * s,
-                            Weight::BOLD,
-                            Color::rgb(0xf8, 0x71, 0x71),
-                        );
-                        right_edge = fx - 6.0 * s;
-                    }
-
-                    // Text input region + live blinking caret
-                    let ix = bx + 44.0 * s;
-                    let iw = (right_edge - ix).max(80.0 * s);
-                    self.hit_input = Some(BoxF { x: ix, y: by, w: iw, h: top_h });
-                    let iy = by + 16.5 * s;
-                    if self.text.is_empty() {
-                        draw_text(
-                            &mut cache.pix,
-                            &mut self.fonts,
-                            &mut self.swash,
-                            "Ask Aries…",
-                            ix,
-                            iy,
-                            iw,
-                            13.5 * s,
-                            Weight::NORMAL,
-                            fg_muted,
-                        );
-                    } else {
-                        draw_text(
-                            &mut cache.pix,
-                            &mut self.fonts,
-                            &mut self.swash,
-                            &self.text,
-                            ix,
-                            iy,
-                            iw,
-                            13.5 * s,
-                            Weight::NORMAL,
-                            fg_primary,
-                        );
-                    }
-                    if self.focused && self.caret_visible {
-                        let byte_pos = char_to_byte(&self.text, self.caret);
-                        let cx = ix + measure_text(&mut self.fonts, &self.text[..byte_pos], 13.5 * s, Weight::NORMAL);
-                        if cx <= ix + iw + 2.0 * s {
-                            let mut pb = PathBuilder::new();
-                            pb.move_to(cx, by + 15.5 * s);
-                            pb.line_to(cx, by + top_h - 15.5 * s);
-                            if let Some(p) = pb.finish() {
-                                let mut cp = Paint::default();
-                                cp.set_color(accent_c);
-                                cache.pix.stroke_path(
-                                    &p,
-                                    &cp,
-                                    &Stroke { width: 1.7 * s, ..Default::default() },
-                                    Transform::identity(),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-
-                    // Status strip (when not Idle/Typing)
-                    let mut body_y = by + top_h;
-                    if has_status {
-                        let mut div = PathBuilder::new();
-                        div.move_to(bx + 12.0 * s, body_y);
-                        div.line_to(bx + bw - 12.0 * s, body_y);
-                        if let Some(dp) = div.finish() {
-                            let mut p = Paint::default();
-                            p.set_color(rgba(255, 255, 255, if self.dark { 22 } else { 110 }));
-                            cache.pix.stroke_path(&dp, &p, &Stroke { width: 1.0 * s, ..Default::default() }, Transform::identity(), None);
-                        }
-                        let sh = status_h * s;
-                        let tx = bx + 16.0 * s;
-                        let max_tw = bw - 104.0 * s;
-                        if large_status {
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, &self.status_title, tx, body_y + 9.0 * s, max_tw, 12.0 * s, Weight::SEMIBOLD, fg_primary);
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, &self.status_detail, tx, body_y + 27.0 * s, max_tw, 10.5 * s, Weight::NORMAL, fg_secondary);
-                        } else {
-                            let line = if self.status_detail.is_empty() {
-                                self.status_title.clone()
-                            } else {
-                                format!("{} · {}", self.status_title, self.status_detail)
-                            };
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, &line, tx, body_y + 10.5 * s, max_tw, 11.5 * s, Weight::MEDIUM, fg_primary);
-                        }
-                        if self.state == SurfaceState::Paused {
-                            let rb_w = 64.0 * s;
-                            let rb_h = 24.0 * s;
-                            let rb_x = bx + bw - 14.0 * s - rb_w;
-                            let rb_y = body_y + (sh - rb_h) * 0.5;
-                            if let Some(rp) = rounded_path(rb_x, rb_y, rb_w, rb_h, rb_h * 0.5) {
-                                let mut p = Paint::default();
-                                p.set_color(accent_c);
-                                cache.pix.fill_path(&rp, &p, FillRule::Winding, Transform::identity(), None);
-                            }
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, "Resume", rb_x + 10.0 * s, rb_y + 4.5 * s, rb_w, 11.0 * s, Weight::SEMIBOLD, if self.dark { Color::rgb(0x06, 0x14, 0x20) } else { Color::rgb(0xff, 0xff, 0xff) });
-                            self.hit_resume = Some(BoxF { x: rb_x, y: rb_y, w: rb_w, h: rb_h });
-                        }
-                        body_y += sh;
-                    }
-
-                    // Panel body (drawn smoothly once morph > 1.55)
-                    if self.morph > 1.55 && bh - (body_y - by) > 120.0 * s {
-                        let py = body_y + 10.0 * s;
-                        let px = bx + 14.0 * s;
-                        let pw = bw - 28.0 * s;
-
-                        // Quick settings strip (compact, calm, NEVER offers Switch to Full)
-                        let qs_h = 36.0 * s;
-                        if let Some(qp) = rounded_path(px, py, pw, qs_h, 11.0 * s) {
-                            let mut p = Paint::default();
-                            p.set_color(if self.dark { rgba(0x3a, 0x41, 0x4e, 0xaa) } else { rgba(255, 255, 255, 0xc8) });
-                            cache.pix.fill_path(&qp, &p, FillRule::Winding, Transform::identity(), None);
-                        }
-                        let tb_w = 56.0 * s;
-                        let tb_h = 24.0 * s;
-                        let tb_x = px + 6.0 * s;
-                        let tb_y = py + (qs_h - tb_h) * 0.5;
-                        if let Some(tp) = rounded_path(tb_x, tb_y, tb_w, tb_h, tb_h * 0.5) {
-                            let mut p = Paint::default();
-                            p.set_color(if self.dark { rgba(255, 255, 255, 26) } else { rgba(100, 116, 139, 28) });
-                            cache.pix.fill_path(&tp, &p, FillRule::Winding, Transform::identity(), None);
-                        }
-                        let theme_lbl = if self.dark { "Dark" } else { "Light" };
-                        let theme_lbl_w = measure_text(&mut self.fonts, theme_lbl, 11.0 * s, Weight::SEMIBOLD);
-                        draw_text(
-                            &mut cache.pix,
-                            &mut self.fonts,
-                            &mut self.swash,
-                            theme_lbl,
-                            tb_x + (tb_w - theme_lbl_w) * 0.5,
-                            tb_y + 4.5 * s,
-                            tb_w,
-                            11.0 * s,
-                            Weight::SEMIBOLD,
-                            fg_primary,
-                        );
-                        self.hit_theme = Some(BoxF { x: tb_x, y: tb_y, w: tb_w, h: tb_h });
-
-                        if self.full_mode {
-                            let ab_w = 92.0 * s;
-                            let ab_h = 24.0 * s;
-                            let ab_x = px + pw - 6.0 * s - ab_w;
-                            let ab_y = py + (qs_h - ab_h) * 0.5;
-                            if let Some(ap) = rounded_path(ab_x, ab_y, ab_w, ab_h, ab_h * 0.5) {
-                                let mut p = Paint::default();
-                                p.set_color(rgba(0xdc, 0x26, 0x26, 0x45));
-                                cache.pix.fill_path(&ap, &p, FillRule::Winding, Transform::identity(), None);
-                            }
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, "Switch to Ask", ab_x + 9.0 * s, ab_y + 4.5 * s, ab_w, 10.5 * s, Weight::SEMIBOLD, Color::rgb(0xfc, 0xa5, 0xa5));
-                            self.hit_ask = Some(BoxF { x: ab_x, y: ab_y, w: ab_w, h: ab_h });
-                        } else {
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, "Ask mode (safe)", px + pw - 96.0 * s, py + 11.0 * s, 90.0 * s, 10.5 * s, Weight::SEMIBOLD, if self.dark { Color::rgb(0x6f, 0xd9, 0x8a) } else { Color::rgb(0x13, 0x73, 0x33) });
-                        }
-
-                        // Recent requests list
-                        let mut ry = py + qs_h + 12.0 * s;
-                        draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, "Recent requests", px + 2.0 * s, ry, pw, 11.0 * s, Weight::SEMIBOLD, fg_secondary);
-                        ry += 20.0 * s;
-                        if self.recents.is_empty() {
-                            draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, "No recent commands recorded yet.", px + 2.0 * s, ry + 6.0 * s, pw, 11.0 * s, Weight::NORMAL, fg_muted);
-                        } else {
-                            for item in self.recents.iter().take(4) {
-                                let rh = 38.0 * s;
-                                if ry + rh > by + bh - 26.0 * s {
-                                    break;
-                                }
-                                if let Some(rp) = rounded_path(px, ry, pw, rh, 10.0 * s) {
-                                    let mut p = Paint::default();
-                                    p.set_color(if self.dark { rgba(0x3a, 0x41, 0x4e, 0x88) } else { rgba(255, 255, 255, 0xb8) });
-                                    cache.pix.fill_path(&rp, &p, FillRule::Winding, Transform::identity(), None);
-                                }
-                                draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, &item.title, px + 10.0 * s, ry + 5.0 * s, pw - 20.0 * s, 11.5 * s, Weight::SEMIBOLD, fg_primary);
-                                let meta_c = if item.zero_calls {
-                                    if self.dark { Color::rgb(0x6f, 0xd9, 0x8a) } else { Color::rgb(0x13, 0x73, 0x33) }
-                                } else {
-                                    fg_muted
-                                };
-                                draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, &item.meta, px + 10.0 * s, ry + 20.0 * s, pw - 20.0 * s, 10.0 * s, Weight::NORMAL, meta_c);
-                                self.hit_recents.push((BoxF { x: px, y: ry, w: pw, h: rh }, item.title.clone()));
-                                ry += rh + 6.0 * s;
-                            }
-                        }
-                        draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, "Drag bar to move · Esc shrinks · Ctrl+Alt+S stops", px + 2.0 * s, by + bh - 22.0 * s, pw, 9.8 * s, Weight::NORMAL, fg_muted);
-                    }
-                }
-            }
+                orb_lx,
+                orb_ly,
+                expand_left,
+                expand_up,
+                morph: self.morph,
+                form: self.form,
+                state: self.state,
+                dark: self.dark,
+                full_mode: self.full_mode,
+                hovered: self.hovered,
+                focused: self.focused,
+                caret_visible: self.caret_visible,
+                caret: self.caret,
+                text: &self.text,
+                model_label: &self.model_label,
+                model_is_local: self.model_is_local,
+                status_title: &self.status_title,
+                status_detail: &self.status_detail,
+                recents: &self.recents,
+            };
+            let hits = render_surface_frame(&mut cache.pix, &mut self.fonts, &mut self.swash, &inp);
+            self.hit_orb = hits.hit_orb;
+            self.hit_shell = hits.hit_shell;
+            self.hit_collapse = hits.hit_collapse;
+            self.hit_expand = hits.hit_expand;
+            self.hit_stop = hits.hit_stop;
+            self.hit_resume = hits.hit_resume;
+            self.hit_theme = hits.hit_theme;
+            self.hit_ask = hits.hit_ask;
+            self.hit_input = hits.hit_input;
+            self.hit_recents = hits.hit_recents;
 
             if !self.animating {
                 let tag = match self.form {
@@ -2109,6 +2984,17 @@ mod win32_impl {
                     morph_start: None,
                     animating: false,
                     orb_pos,
+                    rendered_expand: {
+                        let wa = work_area();
+                        let s = scale_for(hwnd);
+                        let orb_px = ORB_SIZE * s;
+                        let cx = orb_pos.0 as f32 + orb_px * 0.5;
+                        let cy = orb_pos.1 as f32 + orb_px * 0.5;
+                        (
+                            cx > (wa.left + wa.right) as f32 * 0.5,
+                            cy + PANEL_H * s + 64.0 * s > wa.bottom as f32,
+                        )
+                    },
                     dragging: false,
                     drag_moved: false,
                     drag_start_cursor: (0, 0),
@@ -2144,6 +3030,112 @@ mod win32_impl {
             .ok()
             .flatten()
             .map(|hwnd| SurfaceHandle { hwnd, tx })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn save_preview(pix: &Pixmap, name: &str, dark_bg: bool) {
+            let dir = std::path::PathBuf::from("target/surface_previews");
+            let _ = std::fs::create_dir_all(&dir);
+            // Composite onto a realistic desktop-like backdrop so glass/alpha reads clearly.
+            let mut raw = Vec::with_capacity(pix.data().len());
+            let (br, bg, bb) = if dark_bg {
+                (18.0f32, 24.0f32, 38.0f32)
+            } else {
+                (226.0f32, 232.0f32, 240.0f32)
+            };
+            for px in pix.data().as_chunks::<4>().0 {
+                let a = px[3] as f32 / 255.0;
+                let inv = 1.0 - a;
+                raw.push((px[0] as f32 + br * inv).round().clamp(0.0, 255.0) as u8);
+                raw.push((px[1] as f32 + bg * inv).round().clamp(0.0, 255.0) as u8);
+                raw.push((px[2] as f32 + bb * inv).round().clamp(0.0, 255.0) as u8);
+                raw.push(255);
+            }
+            let img = image::RgbaImage::from_raw(pix.width(), pix.height(), raw).unwrap();
+            img.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+
+        #[test]
+        fn render_surface_previews() {
+            let mut fonts = crate::overlay::render::font_system();
+            let mut swash = SwashCache::new();
+            let s = 2.0f32;
+            let w = (CANVAS_W * s).round() as u32;
+            let h = (CANVAS_H * s).round() as u32;
+            let mut pix = Pixmap::new(w, h).unwrap();
+
+            let recents = vec![
+                SurfaceRecent {
+                    title: "Open Calculator and compute 42 × 18".into(),
+                    meta: "2s ago · Done".into(),
+                    zero_calls: false,
+                },
+                SurfaceRecent {
+                    title: "Mute system volume".into(),
+                    meta: "1m ago · Local action".into(),
+                    zero_calls: true,
+                },
+                SurfaceRecent {
+                    title: "Focus Chrome and open Settings".into(),
+                    meta: "5m ago · Done".into(),
+                    zero_calls: false,
+                },
+            ];
+
+            let cases = [
+                ("orb_idle_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Ready", ""),
+                ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", ""),
+                ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", ""),
+                ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", ""),
+                ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?"),
+                ("panel_dark", SurfaceForm::Panel, 2.0, SurfaceState::Idle, true, false, false, false, "", "Ready", ""),
+                ("panel_light", SurfaceForm::Panel, 2.0, SurfaceState::Idle, false, false, false, false, "", "Ready", ""),
+                ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume"),
+            ];
+
+            for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail) in cases {
+                let inp = RenderInput {
+                    s,
+                    orb_lx: PAD * s,
+                    orb_ly: PAD * s,
+                    expand_left: false,
+                    expand_up: false,
+                    morph,
+                    form,
+                    state,
+                    dark,
+                    full_mode,
+                    hovered,
+                    focused,
+                    caret_visible: focused,
+                    caret: text.chars().count(),
+                    text,
+                    model_label: "gemini-2.5",
+                    model_is_local: false,
+                    status_title: st_title,
+                    status_detail: st_detail,
+                    recents: &recents,
+                };
+                let hits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &inp);
+                match form {
+                    SurfaceForm::Orb => assert!(hits.hit_orb.is_some()),
+                    SurfaceForm::Pill => {
+                        assert!(hits.hit_collapse.is_some());
+                        assert!(hits.hit_expand.is_some());
+                        assert!(hits.hit_input.is_some());
+                    }
+                    SurfaceForm::Panel => {
+                        assert!(hits.hit_theme.is_some());
+                        assert_eq!(hits.hit_ask.is_some(), full_mode);
+                        assert!(!hits.hit_recents.is_empty());
+                    }
+                }
+                save_preview(&pix, name, dark);
+            }
+        }
     }
 }
 

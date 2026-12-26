@@ -36,6 +36,15 @@ use tokio::{
 pub const WAIT: Duration = Duration::from_secs(4);
 pub const POINT: NormPoint = NormPoint { x: 0.5, y: 0.5 };
 
+/// Host gates spawn real helper processes that share the production 250 ms
+/// stateless timeout. Bound concurrent scenarios in the test harness so cold
+/// helper startup under default `cargo test` threading is not starved by every
+/// gate starting at once; production timeouts stay unchanged.
+pub async fn gate_permit() -> tokio::sync::SemaphorePermit<'static> {
+    static GATES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    GATES.acquire().await.expect("gate semaphore is never closed")
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Path {
     Local,

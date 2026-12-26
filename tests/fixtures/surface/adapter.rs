@@ -129,6 +129,61 @@ pub struct Entry {
     pub pid: u32,
 }
 
+/// Lightweight policy/semantic evaluator helper for acceptance gates. Spawning
+/// the multi-megabyte test binary once per decision is slow enough on cold start
+/// to miss the production stateless timeout under default parallel tests, so
+/// stateless fixtures use a tiny OS script with the same LF JSON-line contract.
+pub fn evaluator_command(directory: &Path, case: &str) -> (String, Vec<String>) {
+    let verdict = matches!(case, "pass" | "require_review" | "deny" | "hang");
+    assert!(verdict, "unknown evaluator case {case}");
+    #[cfg(windows)]
+    {
+        let script = directory.join("evaluator.cmd");
+        let mut body = String::from("@echo off\r\nset /p _aries_request=\r\n");
+        body.push_str(
+            "echo {\"event\":\"helper_entered\",\"now_ms\":0,\"step\":null,\"pid\":1}>>\"%~dp0journal.jsonl\"\r\n",
+        );
+        if case == "hang" {
+            body.push_str("\"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1 >NUL\r\n");
+        } else {
+            body.push_str(&format!("echo {{\"verdict\":\"{case}\"}}\r\n"));
+        }
+        std::fs::write(&script, body).unwrap();
+        let cmd = std::env::var_os("ComSpec")
+            .map(|v| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "cmd.exe".into());
+        (
+            cmd,
+            vec![
+                "/D".into(),
+                "/C".into(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let script = directory.join("evaluator.sh");
+        let escaped = directory.to_string_lossy().replace('\'', "'\\''");
+        let mut body = String::from("#!/bin/sh\nIFS= read -r _aries_request || true\n");
+        body.push_str(&format!(
+            "printf '%s\\n' '{{\"event\":\"helper_entered\",\"now_ms\":0,\"step\":null,\"pid\":1}}' >> '{escaped}/journal.jsonl'\n"
+        ));
+        if case == "hang" {
+            body.push_str("exec /bin/sleep 30\n");
+        } else {
+            body.push_str(&format!(
+                "printf '%s\\n' '{{\"verdict\":\"{case}\"}}'\n"
+            ));
+        }
+        std::fs::write(&script, body).unwrap();
+        (
+            "/bin/sh".into(),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+}
+
 /// The test executable supplies the helper without a new build target or any
 /// optional interpreter dependency. Redirect libtest chatter away from stdio;
 /// the child writes binary protocol records to its redirected stderr.

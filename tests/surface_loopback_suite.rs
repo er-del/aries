@@ -301,7 +301,7 @@ async fn gate_02_allowlist(path: Path) {
 
 async fn gate_02_evaluator_escalates(path: Path) {
     let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "require_review");
+    let (program, args) = adapter::evaluator_command(dir.path(), "require_review");
     let mut config = app(ExecutionMode::Standard);
     config.policy.allowed_apps = vec!["Editor".into()];
     config.policy.external = Some(ExternalPolicy { program, args });
@@ -822,12 +822,26 @@ async fn gate_09_eviction_and_restart(path: Path) {
 macro_rules! host_gates {
     (real: [$($(#[$attr:meta])* $real:ident),+ $(,)?], virtual: [$($virtual:ident),+ $(,)?]) => {
         mod local {
-            $($(#[$attr])* #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn $real() { super::$real(super::Path::Local).await; })+
-            $(#[tokio::test(start_paused = true)] async fn $virtual() { let _clock = crate::fixtures::VirtualClock::start(); super::$virtual(super::Path::Local).await; })+
+            $($(#[$attr])* #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn $real() {
+                let _gate = crate::fixtures::gate_permit().await;
+                super::$real(super::Path::Local).await;
+            })+
+            $(#[tokio::test(start_paused = true)] async fn $virtual() {
+                let _gate = crate::fixtures::gate_permit().await;
+                let _clock = crate::fixtures::VirtualClock::start();
+                super::$virtual(super::Path::Local).await;
+            })+
         }
         mod ipc {
-            $($(#[$attr])* #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn $real() { super::$real(super::Path::Ipc).await; })+
-            $(#[tokio::test(start_paused = true)] async fn $virtual() { let _clock = crate::fixtures::VirtualClock::start(); super::$virtual(super::Path::Ipc).await; })+
+            $($(#[$attr])* #[tokio::test(flavor = "multi_thread", worker_threads = 2)] async fn $real() {
+                let _gate = crate::fixtures::gate_permit().await;
+                super::$real(super::Path::Ipc).await;
+            })+
+            $(#[tokio::test(start_paused = true)] async fn $virtual() {
+                let _gate = crate::fixtures::gate_permit().await;
+                let _clock = crate::fixtures::VirtualClock::start();
+                super::$virtual(super::Path::Ipc).await;
+            })+
         }
     };
 }
@@ -2507,7 +2521,7 @@ async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
 
 async fn gate_30_hung_evaluator_does_not_delay_stop(path: Path) {
     let dir = tempfile::tempdir().unwrap();
-    let (program, args) = adapter::worker_command(dir.path(), "hang");
+    let (program, args) = adapter::evaluator_command(dir.path(), "hang");
     let mut config = app(ExecutionMode::Standard);
     config.policy.external = Some(ExternalPolicy { program, args });
     let rig = Rig::native(path, config).await;
