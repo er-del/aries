@@ -399,3 +399,47 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
 
 ### Next step
 Phase 7: Voice (push-to-talk with hosted or local speech-to-text).
+
+
+## Phase 6.1: MCP Security & Improvements (from live test reports) — DONE
+
+### Item 1 — Split-text bypass fix (committed alone as `461e403`)
+- **Reproduced bypass:** Multi-chunk `clipboard_paste` (`"ENABLE " + "FU" + "LL"`) turned into `"ENABLE ENABLE FUFULL"` in `TypedInputGuard` because [src/control/owner/admission.rs](src/control/owner/admission.rs) prematurely recorded `clipboard_paste` payloads before `Work::apply_edge` ([src/control/work.rs](src/control/work.rs)) checked and recorded the resolved `Primitive::Text` a second time.
+- **Fixed:** Removed the duplicate `record()` in `admission.rs` so `Work::apply_edge` records `Primitive::Text`/`Primitive::Key` exactly once.
+- **Verified:** [tests/phase6_split_text_repro.rs](tests/phase6_split_text_repro.rs) (**3/3 passed**) covering standalone & IPC-attached, Ask & Full mode, `WindowsTerminal.exe` & `notepad.exe`, `text`, `key`, `clipboard_paste` multi-chunk, `aries mode full`, and `curl ... | sh`, plus [tests/phase4_permissions_suite.rs](tests/phase4_permissions_suite.rs) (**12/12 passed**).
+- Note: on `FakeDesktop`, 2-part `Action::Text("ENABLE ")` + `Action::Text("FULL")` within a single session was already blocked; if two live calls both ran, it was either multi-chunk `clipboard_paste` OR `StopWatcher` exiting standalone `aries mcp` between calls.
+
+### Items 2–5 — Bugs, MCP confirmation pipe, 5 new tools & improvements
+- **Bug fixes** ([src/mcp.rs](src/mcp.rs), [src/delegation.rs](src/delegation.rs)):
+  - `consult_host_agent` preserves real error codes (`invalid_request` for `-32602`, `review_required`, `policy_denied`, `stale_observation`, `timeout`, `host_unavailable`) and exact `step` index on every failure; refreshes observations between steps so multi-step delegated plans advance through `TypedInputGuard`; cancels the waiting job (`host.stop()`) when `deadline_ms` expires.
+  - `inspect` by query checks `WarmUiaClient::find_elements` directly before falling back to the motor model (no longer reports `"Target not found"` for existing UIA buttons when no motor is configured).
+  - `serve_stdio` keeps the stdio MCP connection alive after single `Esc` / `session_stop` (`serve_rw_standalone` unchanged for existing tests).
+  - Raw JSON-RPC rejects unknown fields (`-32602`) on **all 12 tools** (tested).
+- **MCP confirmation pipe** ([src/overlay/confirm_pipe.rs](src/overlay/confirm_pipe.rs), [src/ui/app.rs](src/ui/app.rs), [src/main.rs](src/main.rs)):
+  - Per-user named pipe (`\\.\pipe\aries-confirm-<sid>`): when `aries ui` is running, risky Ask-mode MCP actions open `ConfirmPromptWindow` showing `MCP: <client_name>` and the exact action; only physical input attested by `physical_gate` allows it; timeout (30 s), Deny, Esc, or no running Aries app denies (fail-closed).
+- **5 new tools** (all `#[serde(deny_unknown_fields)]`, zero forbidden tools, screen text tagged `"data_trust": "untrusted_screen_text"`):
+  - `list_windows` (reuses `ControlHandle::list_windows` / `Host::list_windows`, returns `id`/`title`/`app`/`class`).
+  - `find_element` (UIA search by `name`/`role`, never exposes password-field bounds).
+  - `read_text` (UIA read; strictly refuses/redacts password fields).
+  - `wait_for` (polls window/element/text up to `timeout_ms`, cancellable on stop/Esc).
+  - `run_command` (reuses `control::instant::parse_aries` and `UiMemoryStore::find`, zero model calls, reports `source: "instant" | "memory" | "none"`, routed through the same permission gate).
+- **Small improvements:**
+  - `dry_run: true` on `desktop_act` (shows target/verdict, sends 0 input).
+  - Focused non-password UIA readback verification (`typed_verified`) after `Action::Text` on live windows.
+  - `overlay_annotate` labels drawings (`drawn_by`, prefixes non-empty labels with `[MCP: <client>] `) and refuses drawing while a confirmation window (`Reviewing`) is active.
+  - Caught & fixed whitespace-label prefix bug found by `mcp_suite::mcp_rejects_malformed_shapes_before_submission`.
+- **Docs & skill:** Updated [skills/aries/SKILL.md](skills/aries/SKILL.md) and [docs/MCP.md](docs/MCP.md).
+
+### Verification
+- `tests/phase6_split_text_repro.rs` → **3 passed**.
+- `tests/phase6_mcp_improvements.rs` → **6 passed**.
+- `cargo test --lib -- overlay::confirm_pipe::tests mcp::tests delegation::tests` → **14 passed**.
+- `tests/phase4_permissions_suite.rs` → **12 passed**.
+- `tests/mcp_suite.rs` → **42 passed, 4 failed** on first pass: 2 fixed (`tool_count` 6→12 and whitespace-label prefix, both re-verified passing **2/2**); 2 pre-existing Phase 5.4 legacy takeover assertions (`attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_review`, `remote_resume_cannot_clear_physical_pause_or_stop`).
+- `cargo clippy --all-targets -- -D warnings` & `cargo build --release` → run after lint fixes (see final reply).
+
+### Untested live (needs user `"go"`, Ask mode)
+- Live `find_element`, `read_text`, `wait_for`, `inspect` by query, and `typed_verified` readback against a real Windows test window via `WarmUiaClient`.
+- Live risky MCP action triggering `ConfirmPromptWindow` in `aries ui` over `\\.\pipe\aries-confirm-<sid>` with a real physical Allow/Deny click.
+- Live `Esc` stopping a running task while keeping an attached `aries mcp` stdio connection alive.
+- Live `run_command` hitting a real saved UI memory entry (`source: "memory"`).

@@ -338,10 +338,15 @@ async fn launch(
     let use_cli_cursor = cfg!(windows)
         && bridge_overlay.is_none()
         && matches!(command, Command::Run { .. });
+    let use_mcp_confirm = cfg!(windows)
+        && bridge_overlay.is_none()
+        && matches!(command, Command::Mcp { headless: false, .. });
     let overlay: Arc<dyn Overlay> = if let Some(b) = bridge_overlay.clone() {
         b as Arc<dyn Overlay>
     } else if use_cli_cursor {
         Arc::new(aries::overlay::bridge::CursorOnlyOverlay::new())
+    } else if use_mcp_confirm {
+        Arc::new(aries::overlay::confirm_pipe::McpConfirmOverlay::default())
     } else {
         Arc::new(overlay::NoopOverlay::new())
     };

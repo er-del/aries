@@ -344,4 +344,9 @@ pub trait Host: Send + Sync {
     fn resume(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn stop(&self) -> BoxFuture<'_, Result<(), HostError>>;
     fn reset_session(&self) -> BoxFuture<'_, Result<SessionResetOutcome, HostError>>;
+    fn list_windows(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<Vec<crate::desktop::FocusCandidate>>, HostError>> {
+        Box::pin(async { Ok(None) })
+    }
 }

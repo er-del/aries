@@ -118,7 +118,7 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
             assert!(!declarations.contains(name), "MCP advertised {name}");
         }
         let tools = tools.as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 12);
         for name in [
             "desktop_observe",
             "desktop_act",

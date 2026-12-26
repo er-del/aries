@@ -183,12 +183,25 @@ pub enum DelegationResponse {
 
 /// Structured delegation error JSON payload.
 pub fn delegation_error_payload(code: DelegationErrorCode, message: impl Into<String>) -> Value {
-    json!({
+    delegation_error_payload_at(code, None, message)
+}
+
+/// Structured delegation error JSON payload carrying the failing step index.
+pub fn delegation_error_payload_at(
+    code: DelegationErrorCode,
+    step: Option<usize>,
+    message: impl Into<String>,
+) -> Value {
+    let mut obj = json!({
         "status": "error",
         "code": code.as_str(),
         "message": message.into(),
         "held_inputs_released": true,
-    })
+    });
+    if let Some(idx) = step {
+        obj["step"] = json!(idx);
+    }
+    obj
 }
 
 #[cfg(test)]

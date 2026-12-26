@@ -723,6 +723,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let confirm = ConfirmPromptWindow::new()?;
     confirm.set_dark_mode(initial_dark);
     tlog("ConfirmPromptWindow created");
+    type McpReplySlot = (
+        u64,
+        u64,
+        Arc<Mutex<Option<tokio::sync::oneshot::Sender<crate::overlay::confirm_pipe::ConfirmPipeReply>>>>,
+    );
     #[derive(Clone)]
     struct PendingAction {
         command_text: String,
@@ -734,8 +739,59 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             u64,
             std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>,
         )>,
+        mcp_reply: Option<McpReplySlot>,
     }
     let active_confirm: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
+
+    // Listen for risky Ask-mode confirmations from standalone `aries mcp`.
+    #[cfg(windows)]
+    {
+        let ac_mcp = active_confirm.clone();
+        let conf_mcp = confirm.as_weak();
+        crate::overlay::confirm_pipe::spawn_confirm_pipe_server(
+            crate::overlay::confirm_pipe::confirm_pipe_endpoint(),
+            move |req, tx| {
+                let target = TargetFingerprint {
+                    app: req.target_app.clone(),
+                    window_title: req.target_window.clone(),
+                    window_id: 0,
+                };
+                let requester = format!("MCP: {}", req.client_name);
+                let ctrl = ConfirmationController::new(
+                    req.action_summary.clone(),
+                    target,
+                    crate::control::RiskCategory::Sending,
+                    ActionSource::Mcp,
+                    req.sensitive,
+                    false,
+                );
+                let tx_slot = Arc::new(Mutex::new(Some(tx)));
+                *ac_mcp.lock().unwrap() = Some(PendingAction {
+                    command_text: String::new(),
+                    target_hwnd: None,
+                    target_title: req.target_window.clone(),
+                    controller: ctrl.clone(),
+                    bridge: None,
+                    mcp_reply: Some((req.review_id, req.presentation_id, tx_slot)),
+                });
+                let c_w = conf_mcp.clone();
+                let category = req.category.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(c) = c_w.upgrade() {
+                        c.set_action_summary(ctrl.action_summary.as_str().into());
+                        c.set_target_app(ctrl.target.app.as_str().into());
+                        c.set_target_window(ctrl.target.window_title.as_str().into());
+                        c.set_category_label(category.into());
+                        c.set_requested_by(requester.into());
+                        c.set_remaining_seconds(ctrl.remaining_seconds as i32);
+                        c.set_password_refused(ctrl.password_refused);
+                        c.set_decision_notice("".into());
+                        let _ = c.show();
+                    }
+                });
+            },
+        );
+    }
 
     tlog("creating single system tray");
     // Real Win32 system tray (single instance shared across surface & main callbacks).
@@ -863,15 +919,24 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             });
             {
                 let mut slot = ac_stop.lock().unwrap();
-                if let Some(pending) = slot.take()
-                    && let Some((rid, pid, tx)) = pending.bridge
-                {
-                    let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
-                        review_id: rid,
-                        presentation_id: pid,
-                        allow: false,
-                        verified_physical: false,
-                    });
+                if let Some(pending) = slot.take() {
+                    if let Some((rid, pid, tx_slot)) = pending.mcp_reply
+                        && let Some(tx) = tx_slot.lock().unwrap().take()
+                    {
+                        let _ = tx.send(crate::overlay::confirm_pipe::ConfirmPipeReply::deny(
+                            rid,
+                            pid,
+                            "Stopped by user",
+                        ));
+                    }
+                    if let Some((rid, pid, tx)) = pending.bridge {
+                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
+                            review_id: rid,
+                            presentation_id: pid,
+                            allow: false,
+                            verified_physical: false,
+                        });
+                    }
                 }
             }
             crate::overlay::hud_snapshot::set_aries_cursor(None);
@@ -1080,6 +1145,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         target_title: target_window,
                                         controller: ctrl.clone(),
                                         bridge: Some((review_id, presentation_id, tx)),
+                                        mcp_reply: None,
                                     });
                                     let s_c = s_ev.clone();
                                     let c_c = c_ev.clone();
@@ -1228,6 +1294,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 target_title: target_window,
                                 controller: ctrl.clone(),
                                 bridge: None,
+                                mcp_reply: None,
                             });
                             if let Some(ref s) = s_bg {
                                 s.set_status(
@@ -1331,6 +1398,22 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let current = pending.controller.target.clone();
             match pending.controller.try_allow_once_with_physical_gate(&current) {
                 Ok(()) => {
+                    if let Some((review_id, presentation_id, tx_slot)) = pending.mcp_reply.clone() {
+                        *slot = None;
+                        if let Some(tx) = tx_slot.lock().unwrap().take() {
+                            let _ = tx.send(crate::overlay::confirm_pipe::ConfirmPipeReply {
+                                review_id,
+                                presentation_id,
+                                allow: true,
+                                verified_physical: true,
+                                reason: "approved".into(),
+                            });
+                        }
+                        if let Some(c) = conf_w.upgrade() {
+                            let _ = c.hide();
+                        }
+                        return;
+                    }
                     if let Some((review_id, presentation_id, tx)) = pending.bridge.clone() {
                         *slot = None;
                         let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
@@ -1373,7 +1456,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             if let Some(pending) = slot.take() {
                 let mut ctrl = pending.controller;
                 ctrl.deny_via_escape();
-                if let Some((review_id, presentation_id, tx)) = pending.bridge {
+                if let Some((review_id, presentation_id, tx_slot)) = pending.mcp_reply {
+                    if let Some(tx) = tx_slot.lock().unwrap().take() {
+                        let _ = tx.send(crate::overlay::confirm_pipe::ConfirmPipeReply::deny(
+                            review_id,
+                            presentation_id,
+                            "Denied by user",
+                        ));
+                    }
+                    true
+                } else if let Some((review_id, presentation_id, tx)) = pending.bridge {
                     let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
                         review_id,
                         presentation_id,

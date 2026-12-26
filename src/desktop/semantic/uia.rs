@@ -55,6 +55,27 @@ pub struct SelectorMatch {
     pub protected: bool,
 }
 
+/// Element summary returned by `FindElements` (never includes bounds for password fields).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementMatch {
+    pub name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Rect>,
+    pub protected: bool,
+}
+
+/// Result returned by `ReadText` (password fields always omit `text` and set `protected = true`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub protected: bool,
+    pub source: String,
+}
+
 // A host embedding the library might not dispatch the private helper switch.
 // Only advertise UIA when the executable installed the pre-CLI handler.
 static HELPER_EXE: OnceLock<PathBuf> = OnceLock::new();
@@ -83,6 +104,21 @@ enum Query {
         hwnd: Option<usize>,
         timeout_ms: u64,
     },
+    FindElements {
+        name_contains: Option<String>,
+        role: Option<String>,
+        hwnd: Option<usize>,
+        max_results: usize,
+        timeout_ms: u64,
+    },
+    ReadText {
+        name_contains: Option<String>,
+        role: Option<String>,
+        hwnd: Option<usize>,
+        focused_only: bool,
+        max_chars: usize,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +129,8 @@ enum Reply {
     },
     Snapshot(SemanticSnapshot),
     Selector(Option<SelectorMatch>),
+    Elements(Vec<ElementMatch>),
+    Text(ElementText),
     Unavailable(EntryReason),
 }
 
@@ -160,6 +198,58 @@ impl WarmUiaClient {
             Reply::Selector(found) => Ok(found),
             Reply::Unavailable(reason) => Err(DesktopError::Unavailable(format!(
                 "UIA selector: {reason:?}"
+            ))),
+            _ => Err(transport_error(HelperError::Io)),
+        }
+    }
+
+    pub async fn find_elements(
+        &self,
+        name_contains: Option<String>,
+        role: Option<String>,
+        hwnd: Option<usize>,
+        max_results: usize,
+        timeout: Duration,
+    ) -> Result<Vec<ElementMatch>, DesktopError> {
+        let query = Query::FindElements {
+            name_contains,
+            role,
+            hwnd,
+            max_results: max_results.clamp(1, 100),
+            timeout_ms: timeout.as_millis().clamp(1, 5_000) as u64,
+        };
+        let (_, reply) = warm_query(self.executable, &self.worker, &query, timeout).await?;
+        match reply {
+            Reply::Elements(items) => Ok(items),
+            Reply::Unavailable(reason) => Err(DesktopError::Unavailable(format!(
+                "UIA find_elements: {reason:?}"
+            ))),
+            _ => Err(transport_error(HelperError::Io)),
+        }
+    }
+
+    pub async fn read_text(
+        &self,
+        name_contains: Option<String>,
+        role: Option<String>,
+        hwnd: Option<usize>,
+        focused_only: bool,
+        max_chars: usize,
+        timeout: Duration,
+    ) -> Result<ElementText, DesktopError> {
+        let query = Query::ReadText {
+            name_contains,
+            role,
+            hwnd,
+            focused_only,
+            max_chars: max_chars.clamp(1, 16_384),
+            timeout_ms: timeout.as_millis().clamp(1, 5_000) as u64,
+        };
+        let (_, reply) = warm_query(self.executable, &self.worker, &query, timeout).await?;
+        match reply {
+            Reply::Text(text) => Ok(text),
+            Reply::Unavailable(reason) => Err(DesktopError::Unavailable(format!(
+                "UIA read_text: {reason:?}"
             ))),
             _ => Err(transport_error(HelperError::Io)),
         }
@@ -239,7 +329,9 @@ impl Client {
         let timeout = match &query {
             Query::FocusedEntry => STATELESS_TIMEOUT,
             Query::Snapshot { limits, .. } => limits.timeout,
-            Query::FindSelector { timeout_ms, .. } => Duration::from_millis(*timeout_ms),
+            Query::FindSelector { timeout_ms, .. }
+            | Query::FindElements { timeout_ms, .. }
+            | Query::ReadText { timeout_ms, .. } => Duration::from_millis(*timeout_ms),
         };
         if let Query::Snapshot { limits, .. } = &mut query {
             // Leave room for the bounded reply before the supervisor's hard stop.
@@ -411,9 +503,9 @@ mod native {
         },
         UI::Accessibility::{
             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED,
-            UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
-            UIA_PROPERTY_ID,
+            IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+            UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
+            UIA_IsPasswordPropertyId, UIA_PROPERTY_ID, UIA_ValuePatternId,
         },
     };
 
@@ -486,6 +578,40 @@ mod native {
                 &selector,
                 hwnd,
                 Duration::from_millis(timeout_ms.clamp(1, 5_000)),
+            ),
+            Query::FindElements {
+                name_contains,
+                role,
+                hwnd,
+                max_results,
+                timeout_ms,
+            } => find_elements(
+                uia,
+                started,
+                name_contains.as_deref(),
+                role.as_deref(),
+                hwnd,
+                max_results.clamp(1, 100),
+                Duration::from_millis(timeout_ms.clamp(1, 5_000)),
+            ),
+            Query::ReadText {
+                name_contains,
+                role,
+                hwnd,
+                focused_only,
+                max_chars,
+                timeout_ms,
+            } => read_text(
+                uia,
+                started,
+                ReadTextParams {
+                    name_contains: name_contains.as_deref(),
+                    role: role.as_deref(),
+                    hwnd,
+                    focused_only,
+                    max_chars: max_chars.clamp(1, 16_384),
+                    timeout: Duration::from_millis(timeout_ms.clamp(1, 5_000)),
+                },
             ),
         };
         (sampled, reply.unwrap_or_else(Reply::Unavailable))
@@ -598,6 +724,277 @@ mod native {
             }
         }
         Ok(Reply::Selector(None))
+    }
+
+    fn read_value_text(el: &IUIAutomationElement) -> Option<String> {
+        if let Ok(pat) = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            && let Ok(val) = unsafe { pat.CurrentValue() }
+        {
+            let s = val.to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn truncate_chars(text: String, max_chars: usize) -> String {
+        let mut out = String::new();
+        for (i, ch) in text.chars().enumerate() {
+            if i >= max_chars {
+                break;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    fn find_elements(
+        uia: &IUIAutomation,
+        started: Instant,
+        name_contains: Option<&str>,
+        role: Option<&str>,
+        hwnd: Option<usize>,
+        max_results: usize,
+        timeout: Duration,
+    ) -> Result<Reply, EntryReason> {
+        let target_hwnd = if let Some(raw) = hwnd {
+            raw as *mut core::ffi::c_void
+        } else {
+            win32::foreground_identity()
+                .map(|(h, _)| h)
+                .ok_or(EntryReason::NoValue)?
+        };
+        let root = unsafe { uia.ElementFromHandle(HWND(target_hwnd)) }.map_err(reason)?;
+        let walker = unsafe { uia.RawViewWalker() }.map_err(reason)?;
+        let want_role = role
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let want_name = name_contains
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let deadline = started + timeout;
+        let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
+        let mut visited = 0usize;
+        let mut matches = Vec::new();
+        const MAX_VISITED: usize = 2048;
+        const MAX_DEPTH: usize = 16;
+
+        while let Some((el, depth)) = stack.pop() {
+            if Instant::now() >= deadline || matches.len() >= max_results {
+                break;
+            }
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            // Never inspect name, value, bounds, or descendants of a password field.
+            if boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline)
+                == Ok(true)
+            {
+                continue;
+            }
+            let el_role = unsafe { el.CurrentLocalizedControlType() }
+                .map(|s| s.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let el_name = unsafe { el.CurrentName() }
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let el_id = unsafe { el.CurrentAutomationId() }
+                .ok()
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let role_ok = want_role
+                .as_deref()
+                .is_none_or(|r| el_role == r || el_role.contains(r));
+            let name_ok = want_name
+                .as_deref()
+                .is_none_or(|n| el_name.to_ascii_lowercase().contains(n));
+            if role_ok && name_ok && (want_role.is_some() || want_name.is_some() || !el_name.is_empty()) {
+                let bounds = unsafe { el.CurrentBoundingRectangle() }
+                    .ok()
+                    .filter(|r| r.left < r.right && r.top < r.bottom)
+                    .map(|r| Rect {
+                        x: r.left,
+                        y: r.top,
+                        width: r.right.abs_diff(r.left),
+                        height: r.bottom.abs_diff(r.top),
+                    });
+                matches.push(ElementMatch {
+                    name: truncate_chars(el_name, 256),
+                    role: el_role,
+                    automation_id: el_id,
+                    bounds,
+                    protected: false,
+                });
+            }
+            if depth < MAX_DEPTH
+                && let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) }
+            {
+                let mut children = Vec::new();
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    children.push(child.clone());
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+                for c in children.into_iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
+        }
+        Ok(Reply::Elements(matches))
+    }
+
+    struct ReadTextParams<'a> {
+        name_contains: Option<&'a str>,
+        role: Option<&'a str>,
+        hwnd: Option<usize>,
+        focused_only: bool,
+        max_chars: usize,
+        timeout: Duration,
+    }
+
+    fn read_text(
+        uia: &IUIAutomation,
+        started: Instant,
+        params: ReadTextParams<'_>,
+    ) -> Result<Reply, EntryReason> {
+        let ReadTextParams {
+            name_contains,
+            role,
+            hwnd,
+            focused_only,
+            max_chars,
+            timeout,
+        } = params;
+        let deadline = started + timeout;
+        if focused_only {
+            let el = unsafe { uia.GetFocusedElement() }.map_err(reason)?;
+            if boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline)
+                == Ok(true)
+            {
+                return Ok(Reply::Text(ElementText {
+                    text: None,
+                    protected: true,
+                    source: "focused_password_redacted".into(),
+                }));
+            }
+            let text = read_value_text(&el)
+                .or_else(|| unsafe { el.CurrentName() }.ok().map(|s| s.to_string()))
+                .map(|t| truncate_chars(t, max_chars));
+            return Ok(Reply::Text(ElementText {
+                text,
+                protected: false,
+                source: "focused_element".into(),
+            }));
+        }
+        let target_hwnd = if let Some(raw) = hwnd {
+            raw as *mut core::ffi::c_void
+        } else {
+            win32::foreground_identity()
+                .map(|(h, _)| h)
+                .ok_or(EntryReason::NoValue)?
+        };
+        let root = unsafe { uia.ElementFromHandle(HWND(target_hwnd)) }.map_err(reason)?;
+        let walker = unsafe { uia.RawViewWalker() }.map_err(reason)?;
+        let want_role = role
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let want_name = name_contains
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let mut stack: Vec<(IUIAutomationElement, usize)> = vec![(root, 0)];
+        let mut visited = 0usize;
+        let mut collected = String::new();
+        let mut saw_protected = false;
+        const MAX_VISITED: usize = 1024;
+        const MAX_DEPTH: usize = 16;
+
+        while let Some((el, depth)) = stack.pop() {
+            if Instant::now() >= deadline || collected.chars().count() >= max_chars {
+                break;
+            }
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            if boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline)
+                == Ok(true)
+            {
+                saw_protected = true;
+                continue;
+            }
+            let el_role = unsafe { el.CurrentLocalizedControlType() }
+                .map(|s| s.to_string().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let el_name = unsafe { el.CurrentName() }
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let role_ok = want_role
+                .as_deref()
+                .is_none_or(|r| el_role == r || el_role.contains(r));
+            let name_ok = want_name
+                .as_deref()
+                .is_none_or(|n| el_name.to_ascii_lowercase().contains(n));
+            if want_name.is_some() || want_role.is_some() {
+                if role_ok && name_ok {
+                    let val = read_value_text(&el).unwrap_or(el_name);
+                    if !val.is_empty() {
+                        return Ok(Reply::Text(ElementText {
+                            text: Some(truncate_chars(val, max_chars)),
+                            protected: false,
+                            source: "element".into(),
+                        }));
+                    }
+                }
+            } else {
+                let piece = read_value_text(&el).unwrap_or(el_name);
+                let trimmed = piece.trim();
+                if !trimmed.is_empty() {
+                    if !collected.is_empty() {
+                        collected.push('\n');
+                    }
+                    collected.push_str(trimmed);
+                }
+            }
+            if depth < MAX_DEPTH
+                && let Ok(mut child) = unsafe { walker.GetFirstChildElement(&el) }
+            {
+                let mut children = Vec::new();
+                loop {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    children.push(child.clone());
+                    match unsafe { walker.GetNextSiblingElement(&child) } {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+                for c in children.into_iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
+        }
+        if collected.is_empty() && saw_protected {
+            return Ok(Reply::Text(ElementText {
+                text: None,
+                protected: true,
+                source: "password_field_redacted".into(),
+            }));
+        }
+        Ok(Reply::Text(ElementText {
+            text: (!collected.is_empty()).then(|| truncate_chars(collected, max_chars)),
+            protected: false,
+            source: "window".into(),
+        }))
     }
 
     fn snapshot(

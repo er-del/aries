@@ -34,7 +34,7 @@ pub(super) fn is_browser_recheck_chord(chord: &[String]) -> bool {
 /// zoom, shortcuts, key chords, click, type, open app/url, minimize, close,
 /// and 15 s repeat window). Returns the resulting `Update` plus an updated
 /// `LastScroll` when the command scrolled.
-pub(super) fn parse_aries(
+pub fn parse_aries(
     text: &str,
     last_scroll: Option<crate::instant::LastScroll>,
     app: Option<&str>,

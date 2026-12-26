@@ -802,6 +802,13 @@ impl Owner {
                 let status = self.status_snapshot();
                 let _ = reply.send(Ok(status));
             }
+            Control::ListWindows(reply) => {
+                let desktop = self.desktop.clone();
+                tokio::spawn(async move {
+                    let result = desktop.list_windows().await.map_err(ControlError::Desktop);
+                    let _ = reply.send(result);
+                });
+            }
             Control::ClientStatus(reply) => {
                 let mut status = self.status_snapshot();
                 if self.dialogue.is_some() || self.client_observation.is_some() {

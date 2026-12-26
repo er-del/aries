@@ -15,7 +15,7 @@ pub mod claim;
 mod execution;
 mod gate;
 mod hold;
-mod instant;
+pub mod instant;
 mod lineage;
 mod motion;
 pub(crate) mod native;
@@ -1005,6 +1005,7 @@ enum Control {
     Adapter(Box<crate::surface::external::AdapterMessage>, Reply<()>),
     ReleaseAll(Reply<()>),
     Status(Reply<ControlStatus>),
+    ListWindows(Reply<Option<Vec<crate::desktop::FocusCandidate>>>),
     ClientStatus(Reply<(ControlStatus, Option<StillExportNotice>)>),
     Events(Reply<crate::session_events::EventReader>),
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
@@ -1175,6 +1176,12 @@ impl ControlHandle {
 
     pub async fn status(&self) -> Result<ControlStatus, ControlError> {
         ask(&self.controls, Control::Status).await
+    }
+
+    pub async fn list_windows(
+        &self,
+    ) -> Result<Option<Vec<crate::desktop::FocusCandidate>>, ControlError> {
+        ask(&self.controls, Control::ListWindows).await
     }
 
     /// The implicit MCP envelope must name the client's view during dialogue.

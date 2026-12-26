@@ -328,6 +328,12 @@ impl Host for LocalHost {
                 .await?)
         })
     }
+
+    fn list_windows(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<Vec<crate::desktop::FocusCandidate>>, HostError>> {
+        Box::pin(async move { Ok(self.control.list_windows().await?) })
+    }
 }
 
 pub(crate) async fn inline_observation(
