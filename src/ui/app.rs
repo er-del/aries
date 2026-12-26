@@ -645,7 +645,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     );
     ui.set_high_contrast(prefs.lock().unwrap().high_contrast);
     ui.set_reduce_motion(prefs.lock().unwrap().reduce_motion);
-    ui.set_pause_on_user_input(prefs.lock().unwrap().pause_on_user_input);
+    ui.set_custom_instructions(prefs.lock().unwrap().custom_instructions.as_str().into());
+    ui.set_cursor_speed_label(prefs.lock().unwrap().cursor_speed.label().into());
     ui.set_full_mode_active(initial_full);
     ui.set_full_switch_allowed(hooks_live);
     ui.set_active_tab(MainTab::Home);
@@ -707,12 +708,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let p = prefs.lock().unwrap();
         (p.orb_x, p.orb_y)
     };
+    let active_task = Arc::new(AtomicBool::new(false));
+    let active_model_child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     #[cfg(windows)]
     let surface = spawn_surface(
         SurfaceInit {
             dark: initial_dark,
             full_mode: initial_full,
-            model_label: init_pname.clone(),
+            model_label: init_pmodel.clone(),
             model_is_local: init_plocal,
             orb_x: init_orb_x,
             orb_y: init_orb_y,
@@ -760,9 +763,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     };
 
-    // Real Stop handler (used by Ctrl+Alt+S, Stop button, and Tray Stop)
+    // Real Stop handler (used by Ctrl+Alt+S, Ctrl+Alt+Space during task, Stop button, and Tray Stop)
     let trigger_stop = {
         let tsf = task_stop_flag.clone();
+        let at = active_task.clone();
+        let mc = active_model_child.clone();
         let dd = data_dir.clone();
         #[cfg(windows)]
         let surf_h = surface.clone();
@@ -770,6 +775,13 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let refresh = refresh_activity.clone();
         Arc::new(move || {
             tsf.store(true, Ordering::Release);
+            at.store(false, Ordering::Release);
+            if let Some(mut child) = mc.lock().unwrap().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            crate::overlay::hud_snapshot::set_aries_cursor(None);
+            crate::overlay::hud_snapshot::set_action_highlight(None);
             release_all_modifiers();
             let mode = load_authorized_mode();
             log_action(
@@ -801,7 +813,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         })
     };
 
-    // Real command dispatch worker
+    // Real command dispatch worker (instant offline commands + delegated full model loop)
     #[cfg(windows)]
     let dispatch_cmd = {
         let surf_h = surface.clone();
@@ -810,10 +822,21 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let dd = data_dir.clone();
         let hk = hotkey_label.clone();
         let tsf = task_stop_flag.clone();
+        let at = active_task.clone();
+        let mc = active_model_child.clone();
         let hpr = has_provider_ready.clone();
+        let ap_d = active_provider_id.clone();
+        let toml_d = toml_text.clone();
+        let pr_d = prefs.clone();
         let refresh = refresh_activity.clone();
         move |text: String, target_hwnd: Option<isize>, target_title: String, approved_once: bool| {
+            // Cancel any in-flight model task so follow-ups immediately steer direction!
+            if let Some(mut prev_child) = mc.lock().unwrap().take() {
+                let _ = prev_child.kill();
+                let _ = prev_child.wait();
+            }
             tsf.store(false, Ordering::Release);
+            at.store(true, Ordering::Release);
             if let Some(ref s) = surf_h {
                 s.set_status(SurfaceState::Acting, "Working…", &text);
             }
@@ -823,7 +846,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let dd_bg = dd.clone();
             let hk_bg = hk.clone();
             let tsf_bg = tsf.clone();
+            let at_bg = at.clone();
+            let mc_bg = mc.clone();
             let ready = hpr.load(Ordering::Relaxed);
+            let ap_bg = ap_d.clone();
+            let toml_bg = toml_d.clone();
+            let pr_bg = pr_d.clone();
             let ref_bg = refresh.clone();
             thread::spawn(move || {
                 let outcome = execute_surface_command(
@@ -837,6 +865,35 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     approved_once,
                     ready,
                 );
+                if let CommandOutcome::DelegateModel { prompt } = outcome {
+                    let res = run_model_task_from_pill(
+                        &prompt,
+                        &ap_bg.lock().unwrap().clone(),
+                        &toml_bg,
+                        &pr_bg.lock().unwrap().custom_instructions.clone(),
+                        &dd_bg,
+                        &tsf_bg,
+                        &mc_bg,
+                    );
+                    at_bg.store(false, Ordering::Release);
+                    crate::overlay::hud_snapshot::set_aries_cursor(None);
+                    crate::overlay::hud_snapshot::set_action_highlight(None);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ref s) = s_bg {
+                            match res {
+                                Ok(msg) => s.set_status(SurfaceState::Done, "Done", msg),
+                                Err(msg) if tsf_bg.load(Ordering::Acquire) => {
+                                    s.set_status(SurfaceState::Stopped, "Stopped", msg)
+                                }
+                                Err(msg) => s.set_status(SurfaceState::Failed, "Task failed", msg),
+                            }
+                        }
+                        ref_bg();
+                    });
+                    return;
+                }
+                at_bg.store(false, Ordering::Release);
+                crate::overlay::hud_snapshot::set_aries_cursor(None);
                 let _ = slint::invoke_from_event_loop(move || {
                     match outcome {
                         CommandOutcome::Done { title, detail, .. } => {
@@ -854,6 +911,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 s.set_status(SurfaceState::Stopped, title, detail);
                             }
                         }
+                        CommandOutcome::DelegateModel { .. } => {}
                         CommandOutcome::NeedsConfirmation {
                             command_text,
                             action_summary,
@@ -1047,10 +1105,17 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let surf_hk = surface.clone();
         let stop_hk = trigger_stop.clone();
+        let at_hk = active_task.clone();
+        let stop_hk_bar = trigger_stop.clone();
         if let Some(conflict) = start_global_hotkeys(
             &hotkey_label,
             stop_flag.clone(),
             move || {
+                // Skydive rule: Ctrl+Alt+Space during an active task ends the task immediately.
+                if at_hk.load(Ordering::Acquire) {
+                    stop_hk_bar();
+                    return;
+                }
                 let (hwnd, title) = capture_external_foreground();
                 if let Some(ref s) = surf_hk {
                     s.open_from_hotkey(hwnd, title);
@@ -1299,7 +1364,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
             #[cfg(windows)]
             if let Some(ref s) = surf_sel {
-                s.set_model(pname, plocal);
+                s.set_model(pmodel, plocal);
             }
         });
     }
@@ -1451,20 +1516,50 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
-    // Wire "Pause when I use mouse or keyboard" Settings toggle (persisted in ui_state.json).
+    // Wire Custom instructions, Cursor speed, and Reset memory Settings callbacks.
     {
         let ui_w = ui.as_weak();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
-        ui.on_toggle_pause_on_input(move || {
+        ui.on_save_custom_instructions(move |text| {
+            let mut p = pr.lock().unwrap();
+            p.custom_instructions = text.to_string();
+            let _ = p.save_to(&pp);
+            if let Some(u) = ui_w.upgrade() {
+                u.set_key_feedback("Custom instructions saved.".into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_cycle_cursor_speed(move || {
             let next = {
                 let mut p = pr.lock().unwrap();
-                p.pause_on_user_input = !p.pause_on_user_input;
+                p.cursor_speed = p.cursor_speed.next();
                 let _ = p.save_to(&pp);
-                p.pause_on_user_input
+                p.cursor_speed
             };
             if let Some(u) = ui_w.upgrade() {
-                u.set_pause_on_user_input(next);
+                u.set_cursor_speed_label(next.label().into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let mem = memory_vm.clone();
+        let mp = memory_path.clone();
+        let dd = data_dir.clone();
+        ui.on_confirm_reset_memory_action(move || {
+            let _ = std::fs::write(&mp, "[]");
+            let mut m = MemoryViewModel::load_from_file(&mp);
+            m.load_markdown_notes(&dd.join("memory"));
+            let rows = m.visible_rows();
+            *mem.borrow_mut() = m;
+            if let Some(u) = ui_w.upgrade() {
+                u.set_memory_rows(ModelRc::new(VecModel::from(rows)));
+                u.set_key_feedback("Saved UI memory cleared.".into());
             }
         });
     }
@@ -1572,6 +1667,113 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         s.quit();
     }
     Ok(())
+}
+
+/// Delegate a non-instant Pill request to the real Aries model loop (`aries run --text-only --headless`).
+/// Credentials are passed strictly via child process environment memory (never logged or written to TOML).
+#[cfg(windows)]
+fn run_model_task_from_pill(
+    prompt: &str,
+    provider_id: &str,
+    toml_text: &str,
+    custom_instructions: &str,
+    data_dir: &std::path::Path,
+    stop_flag: &Arc<AtomicBool>,
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+) -> Result<String, String> {
+    let val = toml::from_str::<toml::Value>(toml_text)
+        .map_err(|_| "Could not parse config/models.toml.".to_string())?;
+    let entry = val
+        .get("providers")
+        .and_then(|p| p.get(provider_id))
+        .ok_or_else(|| format!("Provider '{provider_id}' not found in config/models.toml."))?;
+    let adapter = entry
+        .get("adapter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini-live");
+    let model = entry
+        .get("default_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini-live-1");
+    let env_name = entry
+        .get("api_key_env")
+        .and_then(|v| v.as_str())
+        .unwrap_or("GEMINI_API_KEY");
+    let cred_name = entry
+        .get("credential_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(env_name);
+
+    let full_prompt = if custom_instructions.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!(
+            "User preferences: {}\n\nRequest: {prompt}",
+            custom_instructions.trim()
+        )
+    };
+
+    let cfg_path = data_dir.join("pill_runtime.toml");
+    let cfg_toml = format!(
+        "version = 1\n\n[providers.active]\nkind = \"{adapter}\"\nmodel = \"{model}\"\napi_key_env = \"{env_name}\"\n\n[routing]\nspeech = \"disabled\"\nbrain = \"active\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n\n[control]\nexecution_mode = \"standard\"\nmodel_timeout_secs = 60\n"
+    );
+    let _ = std::fs::create_dir_all(data_dir);
+    std::fs::write(&cfg_path, cfg_toml).map_err(|e| format!("Could not write runtime config: {e}"))?;
+
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate aries.exe: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["run", "--text-only", "--headless", "--config"])
+        .arg(&cfg_path)
+        .args(["--prompt", &full_prompt])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    // Inject API key from Windows Credential Manager strictly in memory if saved.
+    let store = CredManStore::default();
+    if let Ok(Some(secret)) = store.lookup(cred_name) {
+        cmd.env(env_name, secret.expose());
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start Aries model runner: {e}"))?;
+    *child_slot.lock().unwrap() = Some(child);
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            if let Some(mut c) = child_slot.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err("Cancelled immediately.".into());
+        }
+        let finished = {
+            let mut guard = child_slot.lock().unwrap();
+            match guard.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        guard.take();
+                        Some(status.success())
+                    }
+                    Ok(None) => None,
+                    Err(_) => {
+                        guard.take();
+                        Some(false)
+                    }
+                },
+                None => return Err("Cancelled.".into()),
+            }
+        };
+        if let Some(ok) = finished {
+            return if ok {
+                Ok(format!("Completed with {model}."))
+            } else {
+                Err("Model task exited before finishing. Check Activity log.".into())
+            };
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
 }
 
 #[cfg(test)]

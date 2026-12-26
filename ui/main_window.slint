@@ -175,7 +175,9 @@ export component MainWindow inherits Window {
     in-out property <string> stop-hotkey: "Ctrl+Alt+S / double-Esc";
     in-out property <string> data-dir: "%LOCALAPPDATA%\\Aries";
     in-out property <bool> start-with-windows: false;
-    in-out property <bool> pause-on-user-input: false;
+    in-out property <string> custom-instructions: "";
+    in-out property <string> cursor-speed-label: "Fast";
+    in-out property <bool> confirm-reset-memory: false;
     in-out property <string> theme-choice: "System";
     in-out property <string> screenshot-consent-label: "Not set (text-only)";
     in-out property <string> memory-search: "";
@@ -196,7 +198,9 @@ export component MainWindow inherits Window {
 
     callback open-command-bar();
     callback open-setup-wizard();
-    callback toggle-pause-on-input();
+    callback save-custom-instructions(string);
+    callback cycle-cursor-speed();
+    callback confirm-reset-memory-action();
     callback toggle-screenshot-consent();
     callback test-provider(string);
     callback select-provider(string);
@@ -756,21 +760,57 @@ export component MainWindow inherits Window {
                             alignment: space-between; spacing: Theme.space-2;
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                Text { text: "Pause when I use mouse or keyboard"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Takeover safety"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
                                 Text {
-                                    text: root.pause-on-user-input
-                                        ? "On: moving your mouse or typing pauses Aries immediately."
-                                        : "Off (continuous): only Stop and " + root.stop-hotkey + " stop Aries. Inputs may collide.";
+                                    text: "Always on: moving your mouse or typing pauses Aries and releases held keys. Stop: " + root.stop-hotkey + " or Ctrl+Alt+Space during a task.";
                                     color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
                                 }
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                Btn {
-                                    label: root.pause-on-user-input ? "On" : "Off";
-                                    primary: root.pause-on-user-input;
-                                    clicked => { root.toggle-pause-on-input(); }
+                            VerticalLayout { alignment: center; SmallPill { label: "Always on"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: Theme.ok-fg; } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: "Custom instructions"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                            HorizontalLayout {
+                                spacing: Theme.space-2;
+                                Rectangle {
+                                    horizontal-stretch: 1; height: 32px; border-radius: Theme.radius-sm;
+                                    background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
+                                    TextInput {
+                                        x: 10px; width: parent.width - 20px; height: parent.height;
+                                        text <=> root.custom-instructions;
+                                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs;
+                                        vertical-alignment: center;
+                                        accessible-label: "Custom instructions";
+                                    }
                                 }
+                                Btn { label: "Save"; clicked => { root.save-custom-instructions(root.custom-instructions); } }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Cursor speed"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Short glide so visuals never delay actions (Instant 0 ms · Fast 60 ms · Smooth 120 ms)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; Btn { label: root.cursor-speed-label; clicked => { root.cycle-cursor-speed(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Reset memory"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Clears all saved UI phrases and selectors from ui_memory.json."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            if (!root.confirm-reset-memory): VerticalLayout { alignment: center; Btn { label: "Reset…"; danger: true; clicked => { root.confirm-reset-memory = true; } } }
+                            if (root.confirm-reset-memory): HorizontalLayout {
+                                spacing: 6px;
+                                Btn { label: "Cancel"; clicked => { root.confirm-reset-memory = false; } }
+                                Btn { label: "Confirm reset"; danger: true; clicked => { root.confirm-reset-memory = false; root.confirm-reset-memory-action(); } }
                             }
                         }
                         Rectangle { height: 1px; background: Theme.border; }

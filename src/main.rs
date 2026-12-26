@@ -369,6 +369,11 @@ async fn launch(
             overlay.clone(),
         )
     });
+    // Load saved hosted-screenshot consent so `aries run` matches the user's UI choice.
+    let saved_prefs = aries::ui::state::UiPreferences::load_from(
+        &aries::ui::state::UiPreferences::default_path(),
+    );
+    aries::ui::setup::set_hosted_screenshot_consent(saved_prefs.hosted_screenshot_consent);
     let mut control_config = control::ControlConfig::from(&app);
     // Load permission mode ONLY from sealed local Credential Manager consent, never from config.toml.
     control_config.permission_mode = aries::control::permission::load_authorized_mode();

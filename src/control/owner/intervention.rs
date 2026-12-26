@@ -395,15 +395,25 @@ impl Owner {
     }
 
     pub(super) async fn input(&mut self, event: InputEvent) {
-        // Global stop hotkey (Ctrl+Alt+S) stops Aries immediately in both Ask and Full modes.
-        if event.is_global_stop_hotkey() {
+        // Global stop hotkeys (Ctrl+Alt+S, or Ctrl+Alt+Space during an active task)
+        // end the task immediately in both Ask and Full modes. A stopped task never resumes.
+        let ctrl_alt_space_during_task = event.source == InputSource::Physical
+            && matches!(&event.kind, InputKind::Key { key, pressed: true }
+                if key.eq_ignore_ascii_case("ctrl+alt+space"))
+            && self.active_automated_control(event.at);
+        if event.is_global_stop_hotkey() || ctrl_alt_space_during_task {
             let running = self.active_automated_control(event.at);
+            let label = if ctrl_alt_space_during_task {
+                "Ctrl+Alt+Space"
+            } else {
+                "Ctrl+Alt+S"
+            };
             self.last_escape = None;
             self.begin_takeover(event.source, "global_stop_hotkey", running);
             self.log_event(
                 ActionSource::Operator,
                 "stop",
-                "Ctrl+Alt+S",
+                label,
                 crate::telemetry::ActionOutcome::Stopped,
                 Some("Global stop hotkey pressed"),
             );
@@ -460,11 +470,9 @@ impl Owner {
                         .await;
                         return;
                     }
-                    _ if !self.config.pause_on_user_input => return,
                     _ => pressed,
                 }
             }
-            _ if !self.config.pause_on_user_input => return,
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
                 if self
                     .last_escape
@@ -492,7 +500,7 @@ impl Owner {
                         "takeover",
                         "escape",
                         crate::telemetry::ActionOutcome::Takeover,
-                        Some("Paused on Escape key"),
+                        Some("Paused - you took over"),
                     );
                     let _ = self.pause_for(cause).await;
                 }
@@ -539,7 +547,7 @@ impl Owner {
                 "takeover",
                 input_class,
                 crate::telemetry::ActionOutcome::Takeover,
-                Some("Paused on user input"),
+                Some("Paused - you took over"),
             );
             let _ = self.pause_for(cause).await;
         }

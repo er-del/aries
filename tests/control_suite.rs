@@ -9889,7 +9889,7 @@ mod m1 {
 }
 
 #[tokio::test(start_paused = true)]
-async fn continuous_mode_ignores_mouse_and_keys_but_honors_ctrl_alt_s_and_stop() {
+async fn takeover_is_always_on_and_ctrl_alt_space_stops_active_task() {
     let io = Arc::new(Harness::default());
     let control = io
         .start_with_config(ControlConfig {
@@ -9899,30 +9899,26 @@ async fn continuous_mode_ignores_mouse_and_keys_but_honors_ctrl_alt_s_and_stop()
         .await;
     control.command("observe".into()).await.unwrap();
 
-    // Mouse movement, clicks, scroll, typing, and single Escape must NOT pause.
+    // Physical mouse/keyboard input ALWAYS pauses immediately (even if pause_on_user_input=false).
     io.physical(InputKind::Motion { dx: 120., dy: 80. });
-    io.physical(InputKind::Button {
-        button: MouseButton::Left,
-        pressed: true,
-        on_overlay: false,
-    });
-    io.physical(InputKind::Scroll { delta: -120 });
-    io.physical(InputKind::Key {
-        key: "a".into(),
-        pressed: true,
-    });
-    io.physical(InputKind::Key {
-        key: "escape".into(),
-        pressed: true,
-    });
     let status = control.status().await.unwrap();
-    assert_eq!(status.state, SessionState::Running);
-    assert_eq!(status.pause_cause, None);
+    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
 
-    // Ctrl+Alt+S global stop MUST still terminate immediately.
+    // Ctrl+Alt+S global stop terminates immediately and never resumes.
     io.physical(InputKind::Key {
         key: "ctrl+alt+s".into(),
         pressed: true,
     });
     assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+
+    // Ctrl+Alt+Space during an active task also terminates immediately.
+    let io2 = Arc::new(Harness::default());
+    let c2 = io2.start().await;
+    c2.command("observe".into()).await.unwrap();
+    io2.physical(InputKind::Key {
+        key: "ctrl+alt+space".into(),
+        pressed: true,
+    });
+    assert_eq!(c2.status().await.unwrap().state, SessionState::Terminated);
 }

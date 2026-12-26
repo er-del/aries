@@ -807,8 +807,7 @@ pub struct ControlConfig {
     pub surface: crate::config::SurfaceSettings,
     pub screenshots: crate::config::ScreenshotSettings,
     pub interrupt_on_external_input: bool,
-    /// When false (default), physical mouse/keyboard input does not pause Aries;
-    /// only the Stop button and `Ctrl+Alt+S` stop automation.
+    /// Takeover on physical mouse/keyboard input is always enabled (Skydive model).
     pub pause_on_user_input: bool,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
@@ -873,7 +872,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             screenshots: Default::default(),
             memory: Default::default(),
             interrupt_on_external_input: settings.interrupt_on_external_input,
-            pause_on_user_input: settings.pause_on_user_input,
+            pause_on_user_input: true,
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,

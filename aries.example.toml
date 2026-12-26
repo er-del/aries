@@ -33,7 +33,6 @@ model_timeout_secs = 60
 action_block_enabled = false
 unknown_text_focus = "block"
 interrupt_on_external_input = false
-pause_on_user_input = false
 wayland_monitor = false
 wayland_restore_token = false
 # Optional voice capture timing & wake words (wake_enabled = true requires a

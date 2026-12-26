@@ -309,6 +309,7 @@ dependencies = [
  "hyper-util",
  "image",
  "reqwest",
+ "resvg",
  "rmp-serde",
  "serde",
  "serde_bytes",

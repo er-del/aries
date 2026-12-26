@@ -41,7 +41,103 @@ pub struct UiPreferences {
     #[serde(default)]
     pub active_provider: Option<String>,
     #[serde(default)]
-    pub pause_on_user_input: bool,
+    pub custom_instructions: String,
+    #[serde(default)]
+    pub cursor_speed: CursorSpeed,
+}
+
+/// Cursor glide duration setting — kept short so visuals never delay real actions much.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorSpeed {
+    Instant,
+    #[default]
+    Fast,
+    Smooth,
+}
+
+impl CursorSpeed {
+    pub fn glide_ms(self) -> u64 {
+        match self {
+            Self::Instant => 0,
+            Self::Fast => 60,
+            Self::Smooth => 120,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Instant => "Instant",
+            Self::Fast => "Fast",
+            Self::Smooth => "Smooth",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Instant => Self::Fast,
+            Self::Fast => Self::Smooth,
+            Self::Smooth => Self::Instant,
+        }
+    }
+}
+
+/// Skydive-style takeover & 3-second auto-resume state machine.
+/// - Physical input immediately pauses ("Paused - you took over").
+/// - Auto-resumes after 3 s without input ONLY if:
+///   1. Task was paused (never stopped)
+///   2. No confirmation prompt is pending
+///   3. Foreground window/target did NOT change
+///   4. Pointer is NOT over any Aries window
+#[derive(Clone, Debug, Default)]
+pub struct TakeoverAutoResume {
+    pub paused_by_takeover: bool,
+    pub stopped: bool,
+    pub saved_hwnd: Option<isize>,
+    pub last_input_at: Option<std::time::Instant>,
+}
+
+impl TakeoverAutoResume {
+    pub const RESUME_IDLE_SECS: u64 = 3;
+
+    pub fn on_takeover(&mut self, current_hwnd: Option<isize>, now: std::time::Instant) {
+        if self.stopped {
+            return;
+        }
+        if !self.paused_by_takeover {
+            self.saved_hwnd = current_hwnd;
+        }
+        self.paused_by_takeover = true;
+        self.last_input_at = Some(now);
+    }
+
+    pub fn on_stop(&mut self) {
+        self.stopped = true;
+        self.paused_by_takeover = false;
+        self.last_input_at = None;
+    }
+
+    pub fn on_resume(&mut self) {
+        self.paused_by_takeover = false;
+        self.last_input_at = None;
+    }
+
+    pub fn can_auto_resume(
+        &self,
+        now: std::time::Instant,
+        current_hwnd: Option<isize>,
+        pointer_on_aries: bool,
+        has_pending_confirmation: bool,
+    ) -> bool {
+        if !self.paused_by_takeover || self.stopped || has_pending_confirmation || pointer_on_aries {
+            return false;
+        }
+        if current_hwnd != self.saved_hwnd {
+            return false;
+        }
+        self.last_input_at
+            .is_some_and(|at| now.saturating_duration_since(at).as_secs() >= Self::RESUME_IDLE_SECS)
+    }
 }
 
 impl UiPreferences {
@@ -450,6 +546,26 @@ mod tests {
 
         c.sync_from_session(SessionState::Paused, false, "user took over");
         assert!(crate::overlay::hud_snapshot::aries_cursor().is_none());
+    }
+
+    #[test]
+    fn takeover_auto_resume_waits_3s_and_blocks_on_window_change_hover_confirm_or_stop() {
+        let t0 = std::time::Instant::now();
+        let mut ar = TakeoverAutoResume::default();
+        ar.on_takeover(Some(42), t0);
+        // Too early (2s)
+        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(2), Some(42), false, false));
+        // Exactly 3s, same window, not on Aries, no pending confirm -> resumes!
+        assert!(ar.can_auto_resume(t0 + std::time::Duration::from_secs(3), Some(42), false, false));
+        // Different window -> waits for manual Resume
+        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(5), Some(99), false, false));
+        // Pointer on Aries -> waits for manual Resume
+        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(5), Some(42), true, false));
+        // Pending confirmation -> never auto-resumes or approves
+        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(5), Some(42), false, true));
+        // Stopped task -> never auto-resumes
+        ar.on_stop();
+        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(10), Some(42), false, false));
     }
 }
 

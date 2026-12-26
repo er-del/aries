@@ -430,7 +430,7 @@ impl Default for ControlSettings {
         Self {
             max_hold_ms: DEFAULT_MAX_HOLD_MS,
             interrupt_on_external_input: false,
-            pause_on_user_input: false,
+            pause_on_user_input: true,
             unknown_text_focus: UnknownTextFocus::Block,
             conversational_pointing: false,
             wayland_monitor: false,

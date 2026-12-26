@@ -44,6 +44,7 @@ pub enum CommandOutcome {
     Done { title: String, detail: String, model_calls: u32 },
     Failed { title: String, detail: String },
     Stopped { title: String, detail: String },
+    DelegateModel { prompt: String },
     NeedsConfirmation {
         command_text: String,
         action_summary: String,
@@ -218,9 +219,8 @@ pub fn execute_surface_command(
                 detail: "No API key or local model is ready for multi-step tasks. Try \"open Notepad\", \"scroll down\", or \"minimize this\", or open Models to configure a provider.".into(),
             }
         } else {
-            CommandOutcome::Failed {
-                title: "Model loop not wired in UI yet".into(),
-                detail: "Instant commands (\"open Notepad\", \"scroll down\", \"minimize this\", \"close this\", \"press ...\", \"type ...\") run live. Multi-step AI tasks can run via `aries run`.".into(),
+            CommandOutcome::DelegateModel {
+                prompt: text.to_string(),
             }
         };
     };

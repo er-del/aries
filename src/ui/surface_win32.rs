@@ -1411,7 +1411,20 @@ mod win32_impl {
                             p.set_color(if self.dark { rgba(255, 255, 255, 26) } else { rgba(100, 116, 139, 28) });
                             cache.pix.fill_path(&tp, &p, FillRule::Winding, Transform::identity(), None);
                         }
-                        draw_text(&mut cache.pix, &mut self.fonts, &mut self.swash, if self.dark { "Dark" } else { "Light" }, tb_x + 13.0 * s, tb_y + 4.5 * s, tb_w, 11.0 * s, Weight::SEMIBOLD, fg_primary);
+                        let theme_lbl = if self.dark { "Dark" } else { "Light" };
+                        let theme_lbl_w = measure_text(&mut self.fonts, theme_lbl, 11.0 * s, Weight::SEMIBOLD);
+                        draw_text(
+                            &mut cache.pix,
+                            &mut self.fonts,
+                            &mut self.swash,
+                            theme_lbl,
+                            tb_x + (tb_w - theme_lbl_w) * 0.5,
+                            tb_y + 4.5 * s,
+                            tb_w,
+                            11.0 * s,
+                            Weight::SEMIBOLD,
+                            fg_primary,
+                        );
                         self.hit_theme = Some(BoxF { x: tb_x, y: tb_y, w: tb_w, h: tb_h });
 
                         if self.full_mode {

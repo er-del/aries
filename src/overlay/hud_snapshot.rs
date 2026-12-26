@@ -45,11 +45,20 @@ pub struct AriesCursorSnapshot {
     pub scale_factor: f32,
 }
 
+/// Click-through target highlight shown before Aries acts (or in guide-only mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionHighlight {
+    pub rect: Rect,
+    /// When true, show the highlight/cursor as guidance only without clicking.
+    pub guide_only: bool,
+}
+
 struct State {
     exclusion: Option<Exclusion>,
     snapshot: Option<Arc<HudSnapshot>>,
     full_mode: bool,
     aries_cursor: Option<AriesCursorSnapshot>,
+    highlight: Option<ActionHighlight>,
 }
 
 static HUD: Mutex<State> = Mutex::new(State {
@@ -57,7 +66,18 @@ static HUD: Mutex<State> = Mutex::new(State {
     snapshot: None,
     full_mode: false,
     aries_cursor: None,
+    highlight: None,
 });
+
+/// Publish or hide the click-through highlight box showing where Aries will act.
+pub fn set_action_highlight(highlight: Option<ActionHighlight>) {
+    HUD.lock().unwrap().highlight = highlight;
+}
+
+/// Return the active click-through action highlight, if any.
+pub fn action_highlight() -> Option<ActionHighlight> {
+    HUD.lock().unwrap().highlight
+}
 
 /// Publish or hide the Aries cursor drawn in the click-through overlay.
 pub fn set_aries_cursor(cursor: Option<AriesCursorSnapshot>) {
