@@ -1,6 +1,107 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Aries">
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#0F6CBD"/>
-  <path d="M18 44C18 30 23 21 32 16C41 21 46 30 46 44" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M24 44C24 36 27 31 32 28C37 31 40 36 40 44" fill="none" stroke="#CBE4FF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="32" cy="43" r="3.5" fill="#FFFFFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Aries app icon with stacked depth">
+  <defs>
+    <!-- Base tile depth gradient -->
+    <linearGradient id="tileBg" x1="12" y1="2" x2="52" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A82E8"/>
+      <stop offset="48%" stop-color="#0F6CBD"/>
+      <stop offset="100%" stop-color="#08447E"/>
+    </linearGradient>
+
+    <!-- Subtle radial illumination behind the arches -->
+    <radialGradient id="tileAura" cx="50%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#4CC2FF" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#0F6CBD" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#042447" stop-opacity="0.28"/>
+    </radialGradient>
+
+    <!-- Top-to-bottom bevel stroke on the tile -->
+    <linearGradient id="tileBevel" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="35%" stop-color="#A3C9FF" stop-opacity="0.16"/>
+      <stop offset="85%" stop-color="#042447" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#031B36" stop-opacity="0.55"/>
+    </linearGradient>
+
+    <!-- Subtle upper-left glass sheen -->
+    <linearGradient id="glassSheen" x1="4" y1="4" x2="42" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Stacked arch gradients -->
+    <linearGradient id="outerArchGrad" x1="32" y1="15" x2="32" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="70%" stop-color="#F2F7FF"/>
+      <stop offset="100%" stop-color="#D4E6FF"/>
+    </linearGradient>
+
+    <linearGradient id="innerArchGrad" x1="32" y1="27" x2="32" y2="45" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFF0FF"/>
+      <stop offset="60%" stop-color="#CBE4FF"/>
+      <stop offset="100%" stop-color="#96C9FF"/>
+    </linearGradient>
+
+    <radialGradient id="dotGrad" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#EAF3FF"/>
+      <stop offset="100%" stop-color="#B8D8FF"/>
+    </radialGradient>
+
+    <!-- Clip for inner tile details -->
+    <clipPath id="tileClip">
+      <rect x="2" y="2" width="60" height="60" rx="14"/>
+    </clipPath>
+
+    <!-- Elevation shadows for stacked depth -->
+    <filter id="innerArchShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="1.4" stdDeviation="1.1" flood-color="#031D38" flood-opacity="0.48"/>
+    </filter>
+    <filter id="outerArchShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="2.2" stdDeviation="1.6" flood-color="#02172E" flood-opacity="0.58"/>
+    </filter>
+    <filter id="dotShadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="1.6" stdDeviation="1.2" flood-color="#02172E" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Base rounded tile -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#tileBg)"/>
+
+  <!-- Atmospheric depth & subtle recessed details clipped inside tile -->
+  <g clip-path="url(#tileClip)">
+    <rect x="2" y="2" width="60" height="60" fill="url(#tileAura)"/>
+
+    <!-- Faint concentric halo behind the emblem for quiet precision -->
+    <circle cx="32" cy="34" r="21" fill="none" stroke="#85C7FF" stroke-opacity="0.09" stroke-width="0.75"/>
+    <circle cx="32" cy="34" r="14" fill="none" stroke="#85C7FF" stroke-opacity="0.07" stroke-width="0.75"/>
+
+    <!-- Subtle top-left surface sheen -->
+    <path d="M2 2H62V26C44 20 20 28 2 44V2Z" fill="url(#glassSheen)"/>
+
+    <!-- Bottom inner shadow lip for tactile slab thickness -->
+    <rect x="2.5" y="2.5" width="59" height="59" rx="13.5" fill="none" stroke="url(#tileBevel)" stroke-width="1.1"/>
+  </g>
+
+  <!-- Layer 1 (Mid-stack): Inner arch with soft elevation shadow + fine top highlight -->
+  <g filter="url(#innerArchShadow)">
+    <path d="M24 44C24 36 27 31 32 28C37 31 40 36 40 44"
+          fill="none" stroke="url(#innerArchGrad)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M24.6 42.5C24.8 35.8 27.6 31.4 32 28.6C36.4 31.4 39.2 35.8 39.4 42.5"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.45" stroke-width="0.7" stroke-linecap="round"/>
+  </g>
+
+  <!-- Layer 2 (Top-stack): Outer arch floating higher with crisp specular ridge -->
+  <g filter="url(#outerArchShadow)">
+    <path d="M18 44C18 30 23 21 32 16C41 21 46 30 46 44"
+          fill="none" stroke="url(#outerArchGrad)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M18.6 42.5C18.9 29.8 23.6 21.5 32 16.8C40.4 21.5 45.1 29.8 45.4 42.5"
+          fill="none" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="0.9" stroke-linecap="round"/>
+  </g>
+
+  <!-- Layer 3 (Focal jewel): Center dot with tactile 3D shading & glint -->
+  <g filter="url(#dotShadow)">
+    <circle cx="32" cy="43" r="3.5" fill="url(#dotGrad)"/>
+    <circle cx="31" cy="41.9" r="0.95" fill="#FFFFFF" fill-opacity="0.9"/>
+  </g>
 </svg>

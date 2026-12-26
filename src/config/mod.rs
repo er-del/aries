@@ -395,6 +395,7 @@ pub struct ControlSettings {
     #[serde(skip_serializing_if = "default_hold_limit")]
     pub max_hold_ms: u16,
     pub interrupt_on_external_input: bool,
+    pub pause_on_user_input: bool,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub wayland_monitor: bool,
@@ -429,6 +430,7 @@ impl Default for ControlSettings {
         Self {
             max_hold_ms: DEFAULT_MAX_HOLD_MS,
             interrupt_on_external_input: false,
+            pause_on_user_input: false,
             unknown_text_focus: UnknownTextFocus::Block,
             conversational_pointing: false,
             wayland_monitor: false,

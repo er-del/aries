@@ -203,8 +203,17 @@ impl NativeOverlay {
         })
     }
 
-    pub fn with_options(options: HudOptions) -> ResultOf<Self> {
-        Self::start(Windows::new, options)
+    pub fn with_options(_options: HudOptions) -> ResultOf<Self> {
+        #[cfg(test)]
+        {
+            Self::start(Windows::new, _options)
+        }
+        #[cfg(not(test))]
+        {
+            Err(OverlayError::Unavailable(
+                "legacy DeskDive HUD is removed from production; use Aries UI".into(),
+            ))
+        }
     }
 
     fn trigger_waker(&self) {

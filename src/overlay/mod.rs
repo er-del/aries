@@ -8,13 +8,18 @@ use tokio::time::Instant;
 use crate::desktop::{NormPoint, Rect};
 
 pub mod aries_cursor;
+#[cfg_attr(not(test), allow(dead_code))]
 pub mod companion;
 mod fake;
 pub mod hud_snapshot;
+#[cfg_attr(not(test), allow(dead_code))]
 mod layout;
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 mod native;
+#[cfg_attr(not(test), allow(dead_code))]
 pub mod panel;
 pub(crate) mod render;
+#[cfg(test)]
 mod win32;
 
 pub use crate::control::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
@@ -43,9 +48,11 @@ pub fn platform_overlay_with_top_offset(
 }
 
 pub fn platform_overlay_with_options(
-    options: HudOptions,
+    _options: HudOptions,
 ) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
-    Ok(std::sync::Arc::new(NativeOverlay::with_options(options)?))
+    // Legacy DeskDive floating HUD is permanently disabled in production;
+    // Aries renders its own UI in `src/ui/` (`MainWindow` + frameless Orb/Pill/Panel).
+    Ok(std::sync::Arc::new(NoopOverlay::new()))
 }
 
 /// True when Aries will drive native Wayland. A Wayland desktop driven
@@ -307,12 +314,14 @@ pub enum HudCueKind {
 // The renderer owns trust and labels. OS surfaces only receive committed pixels.
 type ResultOf<T> = Result<T, OverlayError>;
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InputShape {
     rect: Rect,
     radius_px: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FaceKind {
     Pill,
@@ -320,6 +329,7 @@ enum FaceKind {
     Trusted,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct DrawUpdate<'a> {
     pub canvas: Option<&'a Pixmap>,
     #[cfg(windows)]
@@ -339,6 +349,7 @@ struct DrawUpdate<'a> {
     pub panel_input: Option<InputShape>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 trait Surfaces {
     #[allow(dead_code)]
     fn poll_interval(&self) -> Option<std::time::Duration> {

@@ -9887,3 +9887,42 @@ mod m1 {
         assert!(d.recorded().is_empty());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn continuous_mode_ignores_mouse_and_keys_but_honors_ctrl_alt_s_and_stop() {
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_config(ControlConfig {
+            pause_on_user_input: false,
+            ..config()
+        })
+        .await;
+    control.command("observe".into()).await.unwrap();
+
+    // Mouse movement, clicks, scroll, typing, and single Escape must NOT pause.
+    io.physical(InputKind::Motion { dx: 120., dy: 80. });
+    io.physical(InputKind::Button {
+        button: MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    io.physical(InputKind::Scroll { delta: -120 });
+    io.physical(InputKind::Key {
+        key: "a".into(),
+        pressed: true,
+    });
+    io.physical(InputKind::Key {
+        key: "escape".into(),
+        pressed: true,
+    });
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Running);
+    assert_eq!(status.pause_cause, None);
+
+    // Ctrl+Alt+S global stop MUST still terminate immediately.
+    io.physical(InputKind::Key {
+        key: "ctrl+alt+s".into(),
+        pressed: true,
+    });
+    assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+}

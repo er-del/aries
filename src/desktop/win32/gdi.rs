@@ -67,6 +67,7 @@ pub(crate) struct Dib {
     previous: HGDIOBJ,
     bits: *mut u8,
     len: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) size: (u32, u32),
 }
 
@@ -122,6 +123,7 @@ impl Dib {
     }
 
     /// Copy tiny-skia's premultiplied RGBA into GDI's premultiplied BGRA.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn upload_rects(
         &mut self,
         rgba: &[u8],

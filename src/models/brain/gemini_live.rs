@@ -39,7 +39,7 @@ pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
 }
 
 pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), ModelError> {
-    let model = profile.model.as_deref().unwrap_or("gemini-4-live");
+    let model = profile.model.as_deref().unwrap_or("gemini-live-1");
     Ok((
         endpoint(profile.endpoint_url()?)?,
         model.strip_prefix("models/").unwrap_or(model),
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn decode_treats_null_tool_call_args_as_empty_object() {
         let mut wire = GeminiLive {
-            model: "models/gemini-4-live".into(),
+            model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: None,
         };
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn setup_sends_instructions_by_session_kind_and_mode() {
         let wire = GeminiLive {
-            model: "models/gemini-4-live".into(),
+            model: "models/gemini-live-1".into(),
             stable_prefix: true,
             media_resolution: None,
         };
@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn vision_detail_sets_media_resolution_only_when_low_or_high() {
         let wire = |detail: &str| GeminiLive {
-            model: "models/gemini-4-live".into(),
+            model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: media_resolution(detail),
         };

@@ -138,7 +138,10 @@ pub async fn run_local_self_check(
         )
         .into());
         #[cfg(not(target_os = "linux"))]
-        return Err(OverlayError::Unavailable("native HUD unavailable".into()).into());
+        return Err(OverlayError::Unavailable(
+            "legacy DeskDive HUD is removed from production; use Aries UI".into(),
+        )
+        .into());
     }
     Ok(check(
         desktop.as_ref(),

@@ -146,6 +146,14 @@ mod tests {
         assert!(gemini.free_tier);
         assert!(gemini.supports_vision("gemini-3.8-flash"));
 
+        let gemini_live = reg.provider("gemini_live").expect("gemini_live");
+        assert!(!gemini_live.is_local());
+        assert!(gemini_live.free_tier);
+        assert_eq!(gemini_live.adapter, "gemini-live");
+        assert_eq!(gemini_live.default_model.as_deref(), Some("gemini-live-1"));
+        assert!(gemini_live.fallback_models.is_empty());
+        assert!(gemini_live.supports_vision("gemini-live-1"));
+
         let groq = reg.provider("groq").expect("groq");
         assert!(groq.supports_vision("qwen/qwen3.8-27b"));
         assert!(!groq.supports_vision("llama-3.1-8b-instant"));

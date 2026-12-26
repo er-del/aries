@@ -32,9 +32,10 @@ pub(super) use focus::excluded_class;
 pub(crate) use focus::foreground_identity;
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{
-    ReviewScrollHit, is_own_input, release_all_modifiers, send_vk_chord, take_overlay_press,
-    take_overlay_wheel, type_char, wheel,
+    ReviewScrollHit, release_all_modifiers, send_vk_chord, type_char, wheel,
 };
+#[cfg(test)]
+pub(crate) use input::{is_own_input, take_overlay_press, take_overlay_wheel};
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("Aries.Pill");
 /// Published by the HUD only for a displayed scrollable trusted card.

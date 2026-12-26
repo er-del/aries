@@ -197,6 +197,7 @@ pub(super) mod overlay_presses {
     use std::collections::VecDeque;
     use tokio::time::Instant;
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub struct OverlayPress {
         pub window: usize,
         pub time: u32,
@@ -212,6 +213,7 @@ pub(super) mod overlay_presses {
         queue.push_back(press);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take(
         queue: &mut VecDeque<OverlayPress>,
         window: usize,

@@ -96,6 +96,7 @@ pub struct Harness {
 
 pub fn config() -> ControlConfig {
     ControlConfig {
+        pause_on_user_input: true,
         deadband_px: 6.,
         double_escape_window: Duration::from_millis(400),
         review_timeout: Duration::from_secs(10),

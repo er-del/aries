@@ -125,7 +125,7 @@ async fn deepseek_fast_and_reasoning_tool_round_trip() {
 #[tokio::test]
 #[ignore = "requires a live Gemini account and ffmpeg with flite"]
 async fn gemini_live_text_and_spoken_turns() {
-    let models = models("adapter='gemini-live'\nmodel='gemini-4-live'");
+    let models = models("adapter='gemini-live'\nmodel='gemini-live-1'");
     let speech = Command::new("ffmpeg")
         .args([
             "-loglevel",
@@ -168,7 +168,7 @@ async fn gemini_live_text_and_spoken_turns() {
         let input = stream::iter(inputs.into_iter().enumerate()).map(move |(i, input)| {
             if i == 0 {
                 println!(
-                    "models/gemini-4-live spoken={spoken} setup_ms={:.2}",
+                    "models/gemini-live-1 spoken={spoken} setup_ms={:.2}",
                     ms(start)
                 );
             }

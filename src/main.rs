@@ -331,17 +331,8 @@ async fn launch(
         Command::Run { headless, .. } => *headless,
         _ => false,
     };
-    let overlay: Arc<dyn Overlay> = if headless {
-        Arc::new(overlay::NoopOverlay::new())
-    } else {
-        match overlay::platform_overlay_with_options(hud.clone()) {
-            Ok(overlay) => overlay,
-            Err(overlay::OverlayError::Unavailable(_)) if auto_hud || external => {
-                Arc::new(overlay::NoopOverlay::new())
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
+    let overlay: Arc<dyn Overlay> = Arc::new(overlay::NoopOverlay::new());
+    let _ = auto_hud;
     let audio = if resident || matches!(command, Command::Run { .. }) {
         let audio_tap = audio::AudioTap::new();
         if !matches!(
@@ -393,10 +384,7 @@ async fn launch(
     )
     .await?;
     if auto_hud && !overlay.is_visible_surface() {
-        eprintln!(
-            "{}",
-            I18nCatalog::new(hud.locale).text(MsgKey::HudAutoHidden)
-        );
+        let _ = (hud.locale, MsgKey::HudAutoHidden);
     }
     // Standalone sessions use the same panel dispatcher and guarded mode
     // changes as the daemon, without binding IPC or hosting external agents.
@@ -1815,7 +1803,7 @@ mod tests {
         let (_, provider, model) = runtime.telemetry.unwrap();
         assert_eq!(
             (provider.as_str(), model.as_str()),
-            ("gemini", "gemini-4-live")
+            ("gemini", "gemini-live-1")
         );
     }
 }

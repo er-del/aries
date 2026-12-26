@@ -139,6 +139,7 @@ struct ReviewWheel {
 }
 
 impl ReviewWheel {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn take(self, queue: &mut VecDeque<Self>, window: usize, client: (i32, i32)) -> bool {
         if self.hit.window != window || !self.hit.viewport.contains(client.0, client.1) {
             return false;
@@ -221,6 +222,7 @@ mod native {
 
     static REVIEW_WHEELS: Mutex<VecDeque<ReviewWheel>> = Mutex::new(VecDeque::new());
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_overlay_wheel(hwnd: HWND, x: i32, y: i32, delta: i16) -> bool {
         let Some(hit) = *REVIEW_SCROLL_HIT.lock().unwrap() else {
             return false;
@@ -245,6 +247,7 @@ mod native {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> {
         let mut point = POINT { x, y };
         unsafe {
@@ -290,6 +293,7 @@ mod native {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_own_input() -> bool {
         unsafe { GetMessageExtraInfo() as usize == MARKER }
     }

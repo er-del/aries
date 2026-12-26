@@ -266,6 +266,7 @@ async fn start_with_mode(
     let cfg = ControlConfig {
         execution_mode: ExecutionMode::Standard,
         permission_mode: PermissionMode::Ask,
+        pause_on_user_input: true,
         ..Default::default()
     };
     let mut models = build_models(&RoutingConfig::default()).unwrap();

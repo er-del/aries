@@ -1642,7 +1642,7 @@ async fn equivalent_live_routes_share_the_probed_endpoint_and_normalized_model()
     let endpoint = format!("ws://{}/proxy/", listener.local_addr().unwrap());
     for (brain, model) in [
         (r#"{ provider = "live", model = "models/voice" }"#, "voice"),
-        (r#""live""#, "gemini-4-live"),
+        (r#""live""#, "gemini-live-1"),
     ] {
         let app = aries::config::AppConfig::from_toml_str(&format!(r#"
             version = 1
@@ -3181,7 +3181,7 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         kind: "gemini-live".into(),
         ..Default::default()
     };
-    assert_eq!(catalog.effective_model(&gemini), Some("gemini-4-live"));
+    assert_eq!(catalog.effective_model(&gemini), Some("gemini-live-1"));
     let qwen = aries::config::ProviderConfig {
         kind: "qwen-omni-realtime".into(),
         workspace_id: Some("ws-1".into()),

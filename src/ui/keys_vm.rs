@@ -138,8 +138,17 @@ pub fn test_provider_key_live(
             .map_err(|e| format!("Could not create HTTP client: {e}"))?;
 
         let req = match adapter {
-            "gemini-http" => {
-                let mut r = client.get(format!("{base_url}/v1beta/models"));
+            "gemini-http" | "gemini-live" => {
+                let http_base = base_url
+                    .strip_prefix("wss://")
+                    .map(|rest| format!("https://{rest}"))
+                    .or_else(|| {
+                        base_url
+                            .strip_prefix("ws://")
+                            .map(|rest| format!("http://{rest}"))
+                    })
+                    .unwrap_or_else(|| base_url.to_string());
+                let mut r = client.get(format!("{http_base}/v1beta/models"));
                 if let Some(k) = key.as_ref() {
                     r = r.header("x-goog-api-key", k.expose());
                 }

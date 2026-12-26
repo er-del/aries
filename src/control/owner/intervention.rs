@@ -437,6 +437,34 @@ impl Owner {
             InputKind::Key { .. } => "keyboard",
         };
         let takeover = match event.kind {
+            InputKind::Key { key, pressed }
+                if physical
+                    && self.status.state == Reviewing
+                    && !key.eq_ignore_ascii_case("escape")
+                    && !key.eq_ignore_ascii_case("esc") =>
+            {
+                match key.to_ascii_lowercase().as_str() {
+                    "ctrl" | "control" | "control_l" | "control_r" => {
+                        self.review_ctrl = pressed && self.job.is_none();
+                        return;
+                    }
+                    "enter" | "return" | "ctrl+enter"
+                        if pressed
+                            && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
+                    {
+                        self.review_ctrl = false;
+                        self.activate_review(
+                            self.status.review_id.unwrap(),
+                            ReviewOrigin::PhysicalShortcut,
+                        )
+                        .await;
+                        return;
+                    }
+                    _ if !self.config.pause_on_user_input => return,
+                    _ => pressed,
+                }
+            }
+            _ if !self.config.pause_on_user_input => return,
             _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
                 if self
                     .last_escape
@@ -469,27 +497,6 @@ impl Owner {
                     let _ = self.pause_for(cause).await;
                 }
                 return;
-            }
-            InputKind::Key { key, pressed } if physical && self.status.state == Reviewing => {
-                match key.to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" | "control_l" | "control_r" => {
-                        self.review_ctrl = pressed && self.job.is_none();
-                        return;
-                    }
-                    "enter" | "return" | "ctrl+enter"
-                        if pressed
-                            && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
-                    {
-                        self.review_ctrl = false;
-                        self.activate_review(
-                            self.status.review_id.unwrap(),
-                            ReviewOrigin::PhysicalShortcut,
-                        )
-                        .await;
-                        return;
-                    }
-                    _ => pressed,
-                }
             }
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.

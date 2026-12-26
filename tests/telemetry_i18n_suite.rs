@@ -180,6 +180,10 @@ fn prices_respect_cache_modalities_and_unknown_routes() {
         ..Default::default()
     };
     assert_eq!(
+        quote_micro_usd("gemini", "gemini-live-1", &split),
+        Some(21250)
+    );
+    assert_eq!(
         quote_micro_usd("gemini", "gemini-4-live", &split),
         Some(21250)
     );

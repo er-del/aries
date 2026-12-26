@@ -12,7 +12,7 @@ use aries::{
     desktop::CaptureRequest,
     i18n::{I18nCatalog, Locale, MsgKey, MsgKey::*},
     models::ModelError,
-    overlay::{self, PillState, Scene},
+    overlay,
 };
 use futures::{FutureExt, StreamExt};
 use serde::Serialize;
@@ -287,50 +287,14 @@ async fn display(
             "",
         );
     }
-    let overlay = overlay::platform_overlay_with_options(hud)?;
-    overlay
-        .present_hud(
-            Scene {
-                revision: 0,
-                bounds: obs.bounds,
-                shapes: vec![],
-                pill: PillState::Ready,
-            },
-            Default::default(),
-        )
-        .await?;
-    overlay.hide_for_capture().await?;
-    let requested = overlay.hud_diagnostics().map(|(_, strategy)| strategy);
-    let capture = desktop.observe(request).await;
-    overlay.restore_after_capture().await?;
-    let clean = capture?;
-    let diag = overlay.hud_diagnostics();
-    let mode = if let Some((scale, strategy)) = diag {
-        report.check(DoctorCheckHudScale, true, format!("{scale:.2}x"), "");
-        if requested == Some(overlay::CaptureStrategy::Reconstruct)
-            && strategy == overlay::CaptureStrategy::Hide
-        {
-            "Reconstruct used the Hide fallback for this cycle check".to_owned()
-        } else if strategy == overlay::CaptureStrategy::Hide && !caps.capture_exclusion {
-            "Hide fallback capture cycle check (HUD hidden during capture)".to_owned()
-        } else {
-            format!("{strategy:?} capture cycle check")
-        }
+    let clean = desktop.observe(request).await?;
+    let mode = if caps.capture_exclusion {
+        "OS capture exclusion available (legacy DeskDive HUD removed)".to_owned()
     } else {
-        "No native HUD".to_owned()
+        "Legacy DeskDive HUD removed; desktop capture verified".to_owned()
     };
-    let exclusion_ok = clean.bounds == obs.bounds
-        && !clean.frame.is_empty()
-        && (caps.capture_exclusion
-            || matches!(
-                diag,
-                Some((
-                    _,
-                    overlay::CaptureStrategy::Native
-                        | overlay::CaptureStrategy::Hide
-                        | overlay::CaptureStrategy::Reconstruct
-                ))
-            ));
+    let exclusion_ok = clean.bounds == obs.bounds && !clean.frame.is_empty();
+    let _ = hud;
     report.check(DoctorCheckCaptureExclusion, exclusion_ok, mode, DISPLAY_FIX);
     Ok(())
 }

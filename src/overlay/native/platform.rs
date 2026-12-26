@@ -56,7 +56,7 @@ fn visibility_hook(
 
 #[cfg(target_os = "macos")]
 pub(in crate::overlay) use macos::Panels as Windows;
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 pub(in crate::overlay) use win32::Windows;
 #[cfg(target_os = "linux")]
 pub(in crate::overlay) use x11::Windows;

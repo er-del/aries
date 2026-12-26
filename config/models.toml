@@ -25,6 +25,23 @@ models = [
   { id = "gemini-3.8-flash", vision = true, context_tokens = 1048576, rpm_free = 10, rpd_free = 1000, free = true },
 ]
 
+[providers.gemini_live]
+display_name = "Google Gemini Live"
+adapter = "gemini-live"
+base_url = "wss://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+credential_name = "GEMINI_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "gemini-live-1"
+fallback_models = []
+data_use_note = "Free tier audio, video/screenshots, and text may be reviewed/used to improve Google products. Paid tiers exclude training use."
+docs_url = "https://ai.google.dev/gemini-api/docs/live"
+docs_verified = "2026-12-25"
+models = [
+  { id = "gemini-live-1", vision = true, context_tokens = 131072, rpm_free = 5, rpd_free = 20, tpm_free = 65000, free = true, note = "Stable default Gemini Live model on Free tier (BidiGenerateContent v1beta WS, 5 shared concurrent sessions)" },
+]
+
 [providers.openrouter]
 display_name = "OpenRouter (:free)"
 adapter = "openai-compat"
