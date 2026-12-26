@@ -1887,7 +1887,19 @@ mod win32_impl {
                 with_state(|st| {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
                     match wp as u16 {
-                        VK_ESCAPE => st.step_back(),
+                        VK_ESCAPE => {
+                            if matches!(
+                                st.state,
+                                SurfaceState::Planning
+                                    | SurfaceState::Acting
+                                    | SurfaceState::Paused
+                                    | SurfaceState::WaitingConfirmation
+                            ) {
+                                let _ = st.events.send(SurfaceEvent::Stop);
+                            } else {
+                                st.step_back();
+                            }
+                        }
                         VK_RETURN => {
                             let t = st.text.clone();
                             st.submit_text(t);

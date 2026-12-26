@@ -271,6 +271,12 @@ impl Overlay for BridgeOverlay {
                 y,
                 click: false,
             }),
+            HudCueKind::Target(target) => emit_event(&BridgeEvent::Cursor {
+                visible: true,
+                x: target.point.0,
+                y: target.point.1,
+                click: false,
+            }),
             HudCueKind::Click { at: (x, y) } => emit_event(&BridgeEvent::Cursor {
                 visible: true,
                 x,
@@ -300,6 +306,107 @@ impl Overlay for BridgeOverlay {
         Box::pin(futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|ev| (ev, rx))
         }))
+    }
+
+    fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Lightweight overlay used during direct CLI `aries run` sessions so the
+/// user's custom Aries cursor (`assets/ui/cursor/*.svg`, rendered by
+/// `ui::cursor_win32`) glides and clicks visually on every desktop action
+/// without enabling legacy DeskDive HUD chrome.
+#[derive(Clone, Default)]
+pub struct CursorOnlyOverlay(PresentationSlot);
+
+impl CursorOnlyOverlay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Overlay for CursorOnlyOverlay {
+    fn presentation_slot(&self) -> &PresentationSlot {
+        &self.0
+    }
+
+    fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+        if matches!(scene.pill, PillState::Paused | PillState::Terminated | PillState::Ready) {
+            super::hud_snapshot::set_aries_cursor(None);
+            super::hud_snapshot::set_action_highlight(None);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn feedback(&self, cue: HudCue) {
+        match cue.kind {
+            HudCueKind::Pointer { at: (x, y) } => {
+                super::hud_snapshot::set_aries_cursor(Some(
+                    super::hud_snapshot::AriesCursorSnapshot {
+                        x,
+                        y,
+                        clicking: false,
+                        typing: false,
+                        scale_factor: 1.0,
+                    },
+                ));
+            }
+            HudCueKind::Target(target) => {
+                super::hud_snapshot::set_aries_cursor(Some(
+                    super::hud_snapshot::AriesCursorSnapshot {
+                        x: target.point.0,
+                        y: target.point.1,
+                        clicking: false,
+                        typing: false,
+                        scale_factor: 1.0,
+                    },
+                ));
+                if let Some(rect) = target.bounds {
+                    super::hud_snapshot::set_action_highlight(Some(
+                        super::hud_snapshot::ActionHighlight {
+                            rect,
+                            guide_only: false,
+                        },
+                    ));
+                }
+            }
+            HudCueKind::Click { at: (x, y) } => {
+                super::hud_snapshot::set_aries_cursor(Some(
+                    super::hud_snapshot::AriesCursorSnapshot {
+                        x,
+                        y,
+                        clicking: true,
+                        typing: false,
+                        scale_factor: 1.0,
+                    },
+                ));
+            }
+            HudCueKind::Drag { to: (x, y), .. } => {
+                super::hud_snapshot::set_aries_cursor(Some(
+                    super::hud_snapshot::AriesCursorSnapshot {
+                        x,
+                        y,
+                        clicking: false,
+                        typing: false,
+                        scale_factor: 1.0,
+                    },
+                ));
+            }
+            HudCueKind::ActionFinished => {
+                super::hud_snapshot::set_aries_cursor(None);
+                super::hud_snapshot::set_action_highlight(None);
+            }
+            _ => {}
+        }
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+        Box::pin(futures::stream::pending())
     }
 
     fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {

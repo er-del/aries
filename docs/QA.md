@@ -1,9 +1,16 @@
 # Aries — Feature Inventory & Live QA Report
 
-Last updated: **2026-12-26** (live tested on **`target\release\aries.exe`** built with Phase 5.3 fixes, Ask mode, 1920×1080 at 96 DPI / 100%).
+Last updated: **2026-12-26** (Phase 5 complete — final release build `30.57 MiB`, `45.4 ms` cold start, `1,677 passed / 0 failed`, `clippy` clean, `MODE=ask`).
 Status legend: **Works (seen)** · **Broken** · **Untested / Not wired yet** · **Needs my test** · **Not built / hidden**
 
-> **Live QA Session (Phase 5.3 fixes):** `%LOCALAPPDATA%\Aries` backed up (`15` files) and restored afterwards (`15` files, `MODE=ask`). Zero API keys printed/logged.
+> **Final Phase 5 Verification:** `cargo clippy --all-targets -- -D warnings` (**No issues found**), `cargo test --no-fail-fast` (**1,677 passed, 11 ignored, 0 failed** across **63 suites**), `cargo build --release` (**0 errors**, `30.57 MiB` / `32,051,712 B`, cold start **`45.4 ms` p50**, `MODE=ask`). Zero edits to `assets/` or uncommitted test files.
+
+## Phase 5 Final Changes (Post-`c747e02`, not yet live-run)
+- **Escape stops working immediately:** `VK_ESCAPE` inside Pill/Panel during active/paused/reviewing states emits `SurfaceEvent::Stop`; single `Esc` in `control/owner/intervention.rs` pauses with no auto-resume (double-`Esc` terminates).
+- **Custom Aries cursor in direct CLI `aries run`:** added `CursorOnlyOverlay` (`src/overlay/bridge.rs`) + `spawn_cursor_overlay()` in `src/main.rs`; upgraded `src/ui/cursor_win32.rs` with real DPI (`GetDpiForSystem`), `120 ms` cubic ease-out glide (respects `SPI_GETCLIENTAREAANIMATION`), and `200 ms` click-ripple hold.
+- **Website cookie / consent pop-ups:** added concise visual-cursor dismissal guidance in `src/models/exchange/interactive.rs` (benign banners only; Ask-mode checks unchanged).
+- **Multi-line typing fix:** `src/desktop/win32/input.rs` now sends `VK_RETURN` for `\n` (skipping `\r`).
+- *Note: these four items passed full `cargo test` + `clippy` + `--release` build; they have **not** been live-exercised on the desktop yet (listed honestly as untested until tried).*
 
 ## Live Findings From Phase 5.3 (Pill Essay + Stop)
 - **Pill essay task (`"Why Stars Twinkle"`, `gemini-live-1`, Ask mode):**

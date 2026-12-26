@@ -49,7 +49,7 @@ Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 - Accidental destructive commands or credentials entered into wrong/phishing windows.
 - Malware or same-user processes directly modifying Windows Credential Manager, calling Win32 APIs, or tampering with binaries/memory outside Aries.
 
-## Phase 5: Interface (Slint) — IN PROGRESS (Step 1 ready for screenshot review)
+## Phase 5: Interface (Slint + native layered Orb/Pill/Panel) — DONE
 
 ### Done (Step 0 check + Step 1)
 - **Step 0 check (`Ctrl+Alt+S` while paused):** Added `ctrl_alt_s_terminates_after_ctrl_pause_in_both_modes` in [tests/phase4_permissions_suite.rs](tests/phase4_permissions_suite.rs) verifying `Ctrl` down (pauses to `Paused`) → `Alt` down (stays `Paused`) → `Ctrl+Alt+S` ends the task (`Terminated`), calls `release_all_inputs()`, and logs `ActionOutcome::Stopped` in both Ask and Full modes. Existing `tests/fixtures/surface/*` and `tests/surface_loopback_suite.rs` uncommitted edits were left untouched.
@@ -281,4 +281,24 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
   - Live re-run of `open_url` → `launch_app("Notepad")` (`stale_target` fix is unit-tested).
   - Visual eyeball of `Aries.Cursor` over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides it from BitBlt).
   - Minor polish seen in screenshot: `\n` inside `Action::Text` was dropped while typing into Notepad (`TwinkleWhen`, `air.As`, `fluctuate.In`).
-- **Next step:** Send `VK_RETURN` for `\n` inside text typing, re-run the live Wikipedia → Notepad test and a live confirmation-triggering Pill task (with human Allow/Deny click), then test 3 s auto-resume live.
+### Phase 5 Final Completion (Escape stop, CLI custom cursor, cookie pop-up handling, newline fix) — DONE
+- **Escape stops working immediately:**
+  - [src/ui/surface_win32.rs](src/ui/surface_win32.rs): pressing `Esc` inside Pill/Panel during `Planning`, `Acting`, `Paused`, or `WaitingConfirmation` emits `SurfaceEvent::Stop`.
+  - [src/control/owner/intervention.rs](src/control/owner/intervention.rs): single `Esc` immediately pauses and clears `takeover_resume_at` / `takeover_prev_window` (never auto-resumes); double-`Esc` within `1 s` terminates permanently.
+- **Custom Aries cursor (`assets/ui/cursor/*.svg`, unchanged) everywhere:**
+  - Added `CursorOnlyOverlay` ([src/overlay/bridge.rs](src/overlay/bridge.rs)) and spawned `cursor_win32::spawn_cursor_overlay()` during direct CLI `aries run` ([src/main.rs](src/main.rs)), plus forwarded `HudCueKind::Target` in `BridgeOverlay`.
+  - Upgraded [src/ui/cursor_win32.rs](src/ui/cursor_win32.rs): real Windows DPI (`GetDpiForSystem() / 96.0`), smooth `120 ms` cubic ease-out glide respecting `SPI_GETCLIENTAREAANIMATION`, and `200 ms` click-ripple hold (`WDA_EXCLUDEFROMCAPTURE`, click-through, ~0% idle CPU).
+- **Website cookie / random pop-up guidance:** [src/models/exchange/interactive.rs](src/models/exchange/interactive.rs) adds a concise instruction to visually click Dismiss/Close/Reject/Essential-only on benign cookie/consent/newsletter pop-ups with the cursor (never downloads, payments, sign-ins, or deceptive ads; Ask-mode checks intact).
+- **Multi-line typing polish:** [src/desktop/win32/input.rs](src/desktop/win32/input.rs) maps `\n` → `VK_RETURN` (skipping `\r`) through the stamped `send(...)` path so multi-paragraph Notepad essays preserve blank lines.
+- **Final Phase 5 verification:**
+  - `cargo clippy --all-targets -- -D warnings` → **No issues found**
+  - `cargo test --lib -- overlay::bridge desktop::win32::focus desktop::win32::input control::gate ui::` → **56 passed, 1 ignored** (`3.50s`)
+  - `cargo test --test phase4_permissions_suite` → **12 passed** (`6.14s`)
+  - `cargo test --no-fail-fast` → **1,677 passed, 11 ignored, 0 failed** (**63 suites**, `136.93s`)
+  - `cargo build --release` → **0 errors** (`4m 06s`, `30.57 MiB` / `32,051,712 B`, `--version` cold start **`45.4 ms` p50**, `MODE=ask`)
+- **Unseen live / manual checks carried forward (honest list):**
+  - Live visual eyeball of the upgraded `Aries.Cursor` glide/ripple during direct `aries run` & cookie pop-up dismissal (`WDA_EXCLUDEFROMCAPTURE` hides it from BitBlt).
+  - Live `ConfirmPromptWindow` popup triggered by a Pill model task with a human Allow/Deny click (essay rightly skipped confirmation; bridge is unit-tested).
+  - Live 3 s `TakeoverAutoResume` after mouse takeover, live single-`Esc` pause inside the Pill, live `open_url` → `launch_app("Notepad")` re-run, and live formatted multi-paragraph essay check after the `\n` → `VK_RETURN` fix.
+  - Human-only checks from [docs/QA.md](docs/QA.md): `Enable Full…` / `Allow once` physical-input checks, `Models` key Save/Remove/Test, `Memory` JSON CRUD, `Activity` filters, `Setup` wizard, tray menu, `150%` Windows DPI scaling, and repeat UI-memory action after moving a window.
+- **Phase 5 complete. Ready to begin Phase 6.**

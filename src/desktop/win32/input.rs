@@ -507,7 +507,14 @@ mod native {
     }
 
     pub(crate) fn type_char(ch: char) -> Result<(), DesktopError> {
-        send(unicode_pairs(ch, &mut [INPUT::default(); 4]))
+        match ch {
+            '\r' => Ok(()),
+            '\n' => send(&[
+                keyboard(VK_RETURN, 0, 0),
+                keyboard(VK_RETURN, 0, KEYEVENTF_KEYUP),
+            ]),
+            other => send(unicode_pairs(other, &mut [INPUT::default(); 4])),
+        }
     }
 
     pub(crate) fn release_all_modifiers() {

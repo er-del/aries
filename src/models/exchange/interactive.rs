@@ -546,6 +546,9 @@ pub(in crate::models) fn instruction_parts(
         return Vec::new();
     };
     let mut lines = vec![base.to_owned()];
+    lines.push(
+        "When browsing websites, if a benign cookie banner, consent prompt, or newsletter pop-up blocks the page, visually move the cursor and click its Dismiss/Close/Reject/Essential-only button (never accept downloads, payments, sign-ins, or deceptive ads) before continuing.".to_owned(),
+    );
     for (kind, text) in prefix.anchors.entries() {
         lines.push(format!("{kind:?}: {text}"));
     }

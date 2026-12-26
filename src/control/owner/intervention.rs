@@ -501,13 +501,17 @@ impl Owner {
                 }
                 self.last_escape = Some(event);
                 if !matches!(self.status.state, Paused | Terminated) {
+                    // Single Escape pauses immediately and never auto-resumes;
+                    // pressing Escape again within double_escape_window terminates permanently.
+                    self.takeover_resume_at = None;
+                    self.takeover_prev_window = None;
                     self.begin_takeover(source, input_class, running);
                     self.log_event(
                         ActionSource::Operator,
                         "takeover",
                         "escape",
                         crate::telemetry::ActionOutcome::Takeover,
-                        Some("Paused - you took over"),
+                        Some("Paused by Escape - press Resume to continue or Esc again to stop"),
                     );
                     let _ = self.pause_for(cause).await;
                 }

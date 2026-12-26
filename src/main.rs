@@ -335,10 +335,16 @@ async fn launch(
     };
     let bridge_overlay = aries::overlay::bridge::is_ui_bridge_enabled()
         .then(|| Arc::new(aries::overlay::bridge::BridgeOverlay::new()));
-    let overlay: Arc<dyn Overlay> = bridge_overlay
-        .clone()
-        .map(|b| b as Arc<dyn Overlay>)
-        .unwrap_or_else(|| Arc::new(overlay::NoopOverlay::new()));
+    let use_cli_cursor = cfg!(windows)
+        && bridge_overlay.is_none()
+        && matches!(command, Command::Run { .. });
+    let overlay: Arc<dyn Overlay> = if let Some(b) = bridge_overlay.clone() {
+        b as Arc<dyn Overlay>
+    } else if use_cli_cursor {
+        Arc::new(aries::overlay::bridge::CursorOnlyOverlay::new())
+    } else {
+        Arc::new(overlay::NoopOverlay::new())
+    };
     let _ = auto_hud;
     let audio = if resident || matches!(command, Command::Run { .. }) {
         let audio_tap = audio::AudioTap::new();
@@ -1311,6 +1317,8 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     let work = async {
         match command {
             Command::Run { prompt, .. } => {
+                let _cli_cursor = (cfg!(windows) && bridge_overlay.is_none())
+                    .then(aries::ui::cursor_win32::spawn_cursor_overlay);
                 interactive::run_with_bridge(
                     host.unwrap().control(),
                     prompt,
