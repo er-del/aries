@@ -236,3 +236,22 @@ fn copilot_managed_check_is_exact() {
     assert!(!is_managed_copilot(&v));
     assert!(!is_managed_copilot(&json!({"command":exe,"args":["mcp"]})));
 }
+
+#[test]
+fn empty_json_config_is_initialized_with_aries_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp_config.json");
+    let exe = env::current_exe().unwrap();
+    for raw in ["", "   \n", "\u{feff}"] {
+        fs::write(&path, raw).unwrap();
+        let outcome = connect(HostKind::Antigravity, &exe, Some(&path)).unwrap();
+        assert_eq!(outcome, Added);
+        let parsed: Value =
+            serde_json::from_str(fs::read_to_string(&path).unwrap().trim_start_matches('\u{feff}'))
+                .unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["aries"],
+            json!({"command": exe, "args": ["mcp"]})
+        );
+    }
+}

@@ -187,7 +187,12 @@ fn edit_json(
     edit: fn(&mut Map<String, Value>, Option<&str>) -> io::Result<bool>,
 ) -> io::Result<Option<String>> {
     let without_bom = raw.strip_prefix('\u{feff}');
-    let mut root: Value = serde_json::from_str(without_bom.unwrap_or(raw))?;
+    let content = without_bom.unwrap_or(raw);
+    let mut root: Value = if content.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(content)?
+    };
     let map = root.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
     if !edit(map, binary)? {
         return Ok(None);
