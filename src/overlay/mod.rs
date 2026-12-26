@@ -8,6 +8,7 @@ use tokio::time::Instant;
 use crate::desktop::{NormPoint, Rect};
 
 pub mod aries_cursor;
+pub mod bridge;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod companion;
 mod fake;

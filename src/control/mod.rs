@@ -456,6 +456,15 @@ pub enum ResolvedStep {
     FocusWindow(String),
 }
 
+impl ResolvedStep {
+    /// Return true when executing this step operates on the previously captured
+    /// foreground window/target and therefore must pass window-anchor preflight.
+    /// Launching a brand-new app or opening a URL does not target the previous window.
+    pub fn targets_existing_window(&self) -> bool {
+        !matches!(self, Self::LaunchApp(_) | Self::OpenUrl(_) | Self::Wait(_))
+    }
+}
+
 impl std::fmt::Debug for ResolvedStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

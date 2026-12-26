@@ -1,9 +1,21 @@
 # Aries — Feature Inventory & Live QA Report
 
-Last updated: **2026-12-26** (live tested on **`target\release\aries.exe`** built from **`a9a7aa2`**, Ask mode, 1920×1080 at 96 DPI / 100%).
+Last updated: **2026-12-26** (live tested on **`target\release\aries.exe`** built with Phase 5.3 fixes, Ask mode, 1920×1080 at 96 DPI / 100%).
 Status legend: **Works (seen)** · **Broken** · **Untested / Not wired yet** · **Needs my test** · **Not built / hidden**
 
-> **Live QA Session (`a9a7aa2`):** `%LOCALAPPDATA%\Aries` backed up (`15` files) before testing and restored afterwards (`15` files, `MODE=ask`). App verified in **`ask`** mode before and after. Test `Notepad` windows closed (`0` left open). Zero API keys printed/logged.
+> **Live QA Session (Phase 5.3 fixes):** `%LOCALAPPDATA%\Aries` backed up (`15` files) and restored afterwards (`15` files, `MODE=ask`). Zero API keys printed/logged.
+
+## Live Findings From Phase 5.3 (Pill Essay + Stop)
+- **Pill essay task (`"Why Stars Twinkle"`, `gemini-live-1`, Ask mode):**
+  - **Works (seen):** launched `Notepad` (`PID 11760`, `verified`), typed **696 characters** (`outcome: "allowed"`, `waiting_confirm=False`, `overlay_unavail=False`, `decider_calls_saved: 1`, `images_sent: 3`, `micro_usd: 11392`), child exited cleanly on its own (`T1_CHILD_EXITED_SELF=True`, `47.5 s`).
+  - **Minor typing polish:** `\n` inside `Action::Text` was omitted while typing into Notepad (`TwinkleWhen`, `air.As`, `fluctuate.In`).
+- **Stop halfway (`Ctrl+Alt+S` on second Pill task):**
+  - **Works (seen):** spawned child (`PID 2156`), stopped and exited cleanly in **`5 ms`** (`child_exited_on_stop=True`, `ui_alive=True`).
+- **Not seen live yet:**
+  - Live `ConfirmPromptWindow` popup triggered by a Pill model task with a real human Allow/Deny click (unit-tested in `overlay::bridge`).
+  - Live 3 s `TakeoverAutoResume` after moving the mouse during a Pill task.
+  - Live re-run of `open_url` → `launch_app("Notepad")` (`stale_target` fix is unit-tested in `control::gate`).
+  - Visual eyeball of `Aries.Cursor` over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides it from BitBlt).
 
 ## Live Findings From `a9a7aa2` (Skydive Phase 5.2)
 ### Passing Live (verified on real desktop)

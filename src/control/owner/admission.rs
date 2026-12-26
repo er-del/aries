@@ -358,9 +358,21 @@ impl SafetyAdmission {
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Allow);
         }
-        let entry = &work.entry;
         let aries_risk =
-            crate::control::permission::classify_update_risk(update, entry.as_ref());
+            crate::control::permission::classify_update_risk(update, work.entry.as_ref());
+        // Always check a fresh capture when considering the plain-text-editor
+        // newline exemption so a stale previous window can never pass for Notepad.
+        let plain_editor_text = matches!(update, Update::Ready(Action::Text(_)))
+            && aries_risk.is_none()
+            && !matches!(
+                work.entry,
+                Some(TextEntryEvidence::UnknownFocus { .. } | TextEntryEvidence::Protected)
+            )
+            && match risk_capture(work).await {
+                Ok(obs) => gate::is_plain_text_editor(obs.active_window.as_ref()),
+                Err(_) => false,
+            };
+        let entry = &work.entry;
         let floor = if node_review
             || mode == ExecutionMode::StepConfirm
             || aries_risk.is_some()
@@ -374,9 +386,17 @@ impl SafetyAdmission {
             true
         } else if gate::single_backspace(update) {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
+        } else if plain_editor_text {
+            gate::requires_review_in_plain_editor(update)
         } else {
             gate::requires_review(update)
         };
+        // Plain multi-line prose inside a verified text editor (no risky category,
+        // no shell payload, no protected/unknown focus) does not need confirmation.
+        if plain_editor_text && !floor {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
             let (editable, frame) = match update {

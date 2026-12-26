@@ -587,4 +587,8 @@ impl Driver for Win32Desktop {
     fn is_own_point(&self, x: i32, y: i32) -> bool {
         focus::is_own_point(x, y)
     }
+
+    fn is_own_cursor(&self) -> bool {
+        focus::is_own_cursor()
+    }
 }

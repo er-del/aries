@@ -212,6 +212,8 @@ impl Owner {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
+            self.takeover_resume_at = None;
+            self.takeover_prev_window = None;
             self.motion.clear();
             self.authority.reactivate();
             if let Some(pause_id) = self.pause.take() {

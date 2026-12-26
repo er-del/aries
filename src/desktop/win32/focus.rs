@@ -86,13 +86,37 @@ fn process_name(pid: u32) -> Option<String> {
     executable_basename(&process_image_path(pid)?)
 }
 
-/// Return true if `hwnd` belongs to Aries itself (own PID, `PILL_PROPERTY`, or
-/// an `Aries.*` window class).
+/// Return true if `pid` matches `ARIES_PARENT_PID` or runs the same Aries executable
+/// path as this process, ensuring child runners can never control parent UI windows
+/// (such as Slint `MainWindow`, `ConfirmPromptWindow`, or `SetupWizardWindow`).
+pub(crate) fn is_own_process_id(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    if let Some(parent_pid) = std::env::var(crate::overlay::bridge::PARENT_PID_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        && pid == parent_pid
+    {
+        return true;
+    }
+    if let (Ok(me), Some(other)) = (std::env::current_exe(), process_image_path(pid)) {
+        let me_str = me.to_string_lossy().to_ascii_lowercase();
+        let other_str = other.to_ascii_lowercase();
+        if me_str == other_str {
+            return true;
+        }
+    }
+    false
+}
+
+/// Return true if `hwnd` belongs to Aries itself (own PID, parent Aries UI PID,
+/// same executable path, `PILL_PROPERTY`, or an `Aries.*` window class).
 pub(crate) fn is_own_hwnd(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
-    if process_id(hwnd) == Some(std::process::id()) {
+    if process_id(hwnd).is_some_and(is_own_process_id) {
         return true;
     }
     if unsafe { !GetPropW(hwnd, PILL_PROPERTY).is_null() } {
@@ -516,6 +540,23 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_process_own_window_guard_blocks_self_and_parent_pid() {
+        assert!(is_own_process_id(std::process::id()));
+        let sentinel = 4_000_007u32;
+        unsafe {
+            std::env::set_var(crate::overlay::bridge::PARENT_PID_ENV, sentinel.to_string());
+        }
+        let blocked = is_own_process_id(sentinel);
+        unsafe {
+            std::env::remove_var(crate::overlay::bridge::PARENT_PID_ENV);
+        }
+        assert!(
+            blocked,
+            "parent Aries UI PID must always be blocked cross-process"
+        );
+    }
 
     #[test]
     fn parse_hwnd_id_accepts_pointer_hex_and_rejects_zero_or_garbage() {

@@ -401,8 +401,12 @@ impl Owner {
             && matches!(&event.kind, InputKind::Key { key, pressed: true }
                 if key.eq_ignore_ascii_case("ctrl+alt+space"))
             && self.active_automated_control(event.at);
+        // Clear auto-resume on any explicit stop hotkey; stopped tasks never resume.
         if event.is_global_stop_hotkey() || ctrl_alt_space_during_task {
-            let running = self.active_automated_control(event.at);
+            self.takeover_resume_at = None;
+            self.takeover_prev_window = None;
+            let event_at = event.at;
+        let running = self.active_automated_control(event_at);
             let label = if ctrl_alt_space_during_task {
                 "Ctrl+Alt+Space"
             } else {
@@ -437,7 +441,8 @@ impl Owner {
             PauseCause::ExternalInput
         };
         // Physical events can queue while a local speech interruption drains.
-        let running = self.active_automated_control(event.at);
+        let event_at = event.at;
+        let running = self.active_automated_control(event_at);
         let key_down = matches!(event.kind, InputKind::Key { pressed: true, .. });
         let source = event.source;
         let input_class = match event.kind {
@@ -480,6 +485,8 @@ impl Owner {
                     .and_then(|last| event.interval_since(last))
                     .is_some_and(|gap| gap <= self.config.double_escape_window)
                 {
+                    self.takeover_resume_at = None;
+                    self.takeover_prev_window = None;
                     self.last_escape = None;
                     self.begin_takeover(source, input_class, running);
                     self.log_event(
@@ -541,6 +548,7 @@ impl Owner {
             && !self.remote.active()
             && self.config.execution_mode != ExecutionMode::Guide;
         if takeover && (running || key_takeover || self.status.state == Reviewing) {
+            let was_reviewing = self.status.state == Reviewing || self.pending.is_some();
             self.begin_takeover(source, input_class, running);
             self.log_event(
                 ActionSource::Operator,
@@ -550,6 +558,53 @@ impl Owner {
                 Some("Paused - you took over"),
             );
             let _ = self.pause_for(cause).await;
+            if physical && !was_reviewing && !self.status.error_pause {
+                self.takeover_prev_window = self
+                    .last
+                    .as_ref()
+                    .and_then(|obs| self.desktop.window_identity(obs));
+                self.takeover_resume_at = Some(event_at + Duration::from_secs(3));
+            } else {
+                self.takeover_resume_at = None;
+                self.takeover_prev_window = None;
+            }
+        } else if physical
+            && takeover
+            && self.status.state == Paused
+            && self.status.pause_cause == Some(PauseCause::PhysicalTakeover)
+            && self.pending.is_none()
+            && self.takeover_resume_at.is_some()
+        {
+            // Push the 3 s quiet timer forward while the user keeps interacting.
+            self.takeover_resume_at = Some(event_at + Duration::from_secs(3));
         }
+    }
+
+    /// Re-check safety conditions after 3 s without physical input and resume
+    /// automatically only if no confirmation is pending, the pointer is off
+    /// Aries's own windows, and the foreground window did not change.
+    pub(super) async fn try_auto_resume_after_takeover(&mut self) {
+        let saved_window = self.takeover_prev_window.take();
+        self.takeover_resume_at = None;
+        if self.status.state != Paused
+            || self.status.pause_cause != Some(PauseCause::PhysicalTakeover)
+            || self.pending.is_some()
+            || self.status.error_pause
+        {
+            return;
+        }
+        if self.desktop.is_own_cursor() {
+            return;
+        }
+        let current_window = self
+            .desktop
+            .observe_passive(self.capture_request.clone())
+            .await
+            .ok()
+            .and_then(|frame| self.desktop.window_identity(&frame));
+        if current_window != saved_window {
+            return;
+        }
+        let _ = self.resume().await;
     }
 }

@@ -190,6 +190,9 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn is_own_point(&self, _x: i32, _y: i32) -> bool {
         false
     }
+    fn is_own_cursor(&self) -> bool {
+        false
+    }
     fn record(&self, _primitive: Primitive) {}
 }
 
@@ -1011,6 +1014,10 @@ impl<D: Driver> DesktopBackend for D {
 
     fn is_own_point(&self, x: i32, y: i32) -> bool {
         Driver::is_own_point(self, x, y)
+    }
+
+    fn is_own_cursor(&self) -> bool {
+        Driver::is_own_cursor(self)
     }
 }
 

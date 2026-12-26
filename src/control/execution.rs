@@ -410,7 +410,18 @@ impl Work {
         {
             return Err(a.refuse(RefusalCode::ObservationExpired));
         }
-        if a.effect.requires_target_preflight() && self.binding.kind == SurfaceKind::Native {
+        // Launching a new app or opening a URL does not target the previously
+        // captured foreground window, so a foreground change (e.g. browser opening
+        // after `open_url`) must not reject a subsequent `launch_app` as `stale_target`.
+        let targets_window = a
+            .resolved
+            .get()
+            .is_none_or(|r| r.step.targets_existing_window())
+            && !matches!(
+                &live.action,
+                crate::control::policy::PolicyAction::Native(step) if !step.targets_existing_window()
+            );
+        if targets_window && a.effect.requires_target_preflight() && self.binding.kind == SurfaceKind::Native {
             match self
                 .wait(async { Ok::<_, DesktopError>(self.desktop.preflight(&target).await) })
                 .await?
@@ -432,7 +443,7 @@ impl Work {
                 .await?,
             );
         }
-        if anchor != live.target.anchor && !self.continuous {
+        if targets_window && anchor != live.target.anchor && !self.continuous {
             return Err(a.refuse(RefusalCode::StaleTarget));
         }
         let rechecked = self

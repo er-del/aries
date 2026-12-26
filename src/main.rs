@@ -246,6 +246,7 @@ struct DesktopRuntime {
     desktop: Arc<dyn DesktopBackend>,
     models: ModelBundle,
     server: Option<DaemonServer>,
+    bridge_overlay: Option<Arc<aries::overlay::bridge::BridgeOverlay>>,
 }
 
 /// Acquire exclusive input ownership before constructing any acting Owner.
@@ -319,6 +320,7 @@ async fn launch(
             desktop,
             models,
             server: None,
+            bridge_overlay: None,
         });
     }
     let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
@@ -331,7 +333,12 @@ async fn launch(
         Command::Run { headless, .. } => *headless,
         _ => false,
     };
-    let overlay: Arc<dyn Overlay> = Arc::new(overlay::NoopOverlay::new());
+    let bridge_overlay = aries::overlay::bridge::is_ui_bridge_enabled()
+        .then(|| Arc::new(aries::overlay::bridge::BridgeOverlay::new()));
+    let overlay: Arc<dyn Overlay> = bridge_overlay
+        .clone()
+        .map(|b| b as Arc<dyn Overlay>)
+        .unwrap_or_else(|| Arc::new(overlay::NoopOverlay::new()));
     let _ = auto_hud;
     let audio = if resident || matches!(command, Command::Run { .. }) {
         let audio_tap = audio::AudioTap::new();
@@ -417,6 +424,7 @@ async fn launch(
         desktop,
         models,
         server: Some(server),
+        bridge_overlay,
     })
 }
 
@@ -1288,6 +1296,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         server,
         models,
         desktop,
+        bridge_overlay,
     } = launch(
         &command,
         app,
@@ -1302,7 +1311,13 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     let work = async {
         match command {
             Command::Run { prompt, .. } => {
-                interactive::run(host.unwrap().control(), prompt, hud_locale).await?;
+                interactive::run_with_bridge(
+                    host.unwrap().control(),
+                    prompt,
+                    hud_locale,
+                    bridge_overlay.as_deref(),
+                )
+                .await?;
             }
             Command::Bench { output, .. } => {
                 let session = match (host, &attached) {

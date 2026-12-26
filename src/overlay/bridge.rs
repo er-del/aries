@@ -1,0 +1,367 @@
+//! Stdio JSON bridge overlay used when `aries.exe ui` spawns a headless
+//! child runner (`ARIES_UI_BRIDGE=1`).
+//!
+//! Child -> Parent messages are single-line JSON prefixed with `IPC_PREFIX` on
+//! stdout so plain output lines remain distinguishable.
+//! Parent -> Child messages arrive as single-line JSON on stdin (handled in
+//! `src/interactive.rs`) and are forwarded into [`BridgeOverlay::push_event`].
+
+use std::{
+    io::{self, Write},
+    sync::{Arc, Mutex},
+};
+
+use futures::{future::BoxFuture, stream::BoxStream};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use super::{
+    HudContext, HudCue, HudCueKind, Overlay, OverlayError, OverlayEvent, PillState,
+    PresentationSlot, Scene, TrustedPresentation,
+};
+
+/// Line prefix distinguishing structured IPC frames on child stdout.
+pub const IPC_PREFIX: &str = "__ARIES_IPC__ ";
+
+/// Environment variable set by `aries.exe ui` when spawning its child runner.
+pub const UI_BRIDGE_ENV: &str = "ARIES_UI_BRIDGE";
+
+/// Environment variable carrying the parent `aries.exe ui` PID for cross-process
+/// own-window protection.
+pub const PARENT_PID_ENV: &str = "ARIES_PARENT_PID";
+
+/// Message emitted from child runner (`aries.exe run`) to parent UI (`aries.exe ui`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BridgeEvent {
+    ConfirmRequest {
+        review_id: u64,
+        presentation_id: u64,
+        action_summary: String,
+        target_app: String,
+        target_window: String,
+        sensitive: bool,
+    },
+    ConfirmClear {
+        presentation_id: u64,
+    },
+    Status {
+        state: String,
+        message: String,
+    },
+    Cursor {
+        visible: bool,
+        x: i32,
+        y: i32,
+        click: bool,
+    },
+    TaskDone {
+        ok: bool,
+        message: String,
+    },
+}
+
+/// Message sent from parent UI (`aries.exe ui`) to child runner (`aries.exe run`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BridgeCommand {
+    ConfirmResponse {
+        review_id: u64,
+        presentation_id: u64,
+        allow: bool,
+        verified_physical: bool,
+    },
+    Stop,
+    Resume,
+    Quit,
+}
+
+/// Return true when this process was launched with `ARIES_UI_BRIDGE=1`.
+pub fn is_ui_bridge_enabled() -> bool {
+    std::env::var(UI_BRIDGE_ENV).ok().as_deref() == Some("1")
+}
+
+/// Write one framed [`BridgeEvent`] line to stdout and flush immediately.
+pub fn emit_event(event: &BridgeEvent) {
+    if let Ok(json) = serde_json::to_string(event) {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{IPC_PREFIX}{json}");
+        let _ = out.flush();
+    }
+}
+
+/// Parse one line from child stdout as a [`BridgeEvent`], if prefixed.
+pub fn parse_event_line(line: &str) -> Option<BridgeEvent> {
+    let payload = line.strip_prefix(IPC_PREFIX)?;
+    serde_json::from_str(payload).ok()
+}
+
+/// Parse one line from parent stdin as a [`BridgeCommand`].
+pub fn parse_command_line(line: &str) -> Option<BridgeCommand> {
+    serde_json::from_str(line.trim()).ok()
+}
+
+struct BridgeState {
+    active_trusted: Option<TrustedPresentation>,
+    last_state: Option<&'static str>,
+}
+
+type OverlayEventRx = mpsc::UnboundedReceiver<Result<OverlayEvent, OverlayError>>;
+
+/// Interactive overlay adapter that forwards confirmations, status changes,
+/// and cursor cues over stdout/stdin to `aries.exe ui`'s real windows.
+#[derive(Clone)]
+pub struct BridgeOverlay {
+    slot: PresentationSlot,
+    state: Arc<Mutex<BridgeState>>,
+    tx: mpsc::UnboundedSender<Result<OverlayEvent, OverlayError>>,
+    rx: Arc<Mutex<Option<OverlayEventRx>>>,
+}
+
+impl Default for BridgeOverlay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BridgeOverlay {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            slot: PresentationSlot::default(),
+            state: Arc::new(Mutex::new(BridgeState {
+                active_trusted: None,
+                last_state: None,
+            })),
+            tx,
+            rx: Arc::new(Mutex::new(Some(rx))),
+        }
+    }
+
+    /// Inject a verified parent-UI event into the child control loop.
+    pub fn push_event(&self, event: OverlayEvent) {
+        let _ = self.tx.send(Ok(event));
+    }
+
+    fn emit_status_if_changed(&self, pill: &PillState) {
+        let (key, msg) = match pill {
+            PillState::Ready => ("ready", "Ready"),
+            PillState::Listening => ("listening", "Listening"),
+            PillState::Running => ("acting", "Working on task…"),
+            PillState::Paused => ("paused", "Paused - you took over"),
+            PillState::Editing => ("planning", "Editing"),
+            PillState::Reviewing(_) => ("confirm", "Waiting for your confirmation"),
+            PillState::Terminated => ("stopped", "Stopped"),
+        };
+        let mut guard = self.state.lock().unwrap();
+        if guard.last_state != Some(key) {
+            guard.last_state = Some(key);
+            drop(guard);
+            emit_event(&BridgeEvent::Status {
+                state: key.into(),
+                message: msg.into(),
+            });
+        }
+    }
+}
+
+impl Overlay for BridgeOverlay {
+    fn presentation_slot(&self) -> &PresentationSlot {
+        &self.slot
+    }
+
+    fn active_trusted(&self) -> Option<TrustedPresentation> {
+        self.state.lock().unwrap().active_trusted.clone()
+    }
+
+    fn supports_confirmation(&self) -> bool {
+        true
+    }
+
+    fn is_visible_surface(&self) -> bool {
+        true
+    }
+
+    fn present_trusted(
+        &self,
+        scene: Scene,
+        _context: HudContext,
+        card: TrustedPresentation,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
+        let TrustedPresentation::DesktopReview { prompt, .. } = &card;
+        let summary = prompt.details.fallback_summary();
+        let target_app = prompt
+            .details
+            .application
+            .clone()
+            .unwrap_or_else(|| "Active window".into());
+        let target_window = prompt
+            .details
+            .target
+            .clone()
+            .unwrap_or_else(|| target_app.clone());
+        let review_id = prompt.review_id;
+        let presentation_id = prompt.presentation_id;
+        let sensitive = matches!(
+            prompt.details.action,
+            super::ReviewAction::Text { .. } | super::ReviewAction::Paste { .. }
+        ) && summary.to_ascii_lowercase().contains("password");
+
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.active_trusted = Some(card);
+        }
+        self.emit_status_if_changed(&scene.pill);
+        emit_event(&BridgeEvent::ConfirmRequest {
+            review_id,
+            presentation_id,
+            action_summary: summary,
+            target_app,
+            target_window,
+            sensitive,
+        });
+        Box::pin(async { Ok(()) })
+    }
+
+    fn clear_trusted(&self, presentation_id: u64) -> BoxFuture<'_, Result<(), OverlayError>> {
+        let mut guard = self.state.lock().unwrap();
+        let cleared = guard
+            .active_trusted
+            .as_ref()
+            .is_some_and(|c| c.presentation_id() == presentation_id);
+        if cleared {
+            guard.active_trusted = None;
+        }
+        drop(guard);
+        if cleared {
+            emit_event(&BridgeEvent::ConfirmClear { presentation_id });
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+        if !matches!(scene.pill, PillState::Reviewing(_)) {
+            let cleared = {
+                let mut guard = self.state.lock().unwrap();
+                guard.active_trusted.take().map(|c| c.presentation_id())
+            };
+            if let Some(pid) = cleared {
+                emit_event(&BridgeEvent::ConfirmClear {
+                    presentation_id: pid,
+                });
+            }
+        }
+        if matches!(scene.pill, PillState::Paused | PillState::Terminated | PillState::Ready) {
+            emit_event(&BridgeEvent::Cursor {
+                visible: false,
+                x: 0,
+                y: 0,
+                click: false,
+            });
+        }
+        self.emit_status_if_changed(&scene.pill);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn feedback(&self, cue: HudCue) {
+        match cue.kind {
+            HudCueKind::Pointer { at: (x, y) } => emit_event(&BridgeEvent::Cursor {
+                visible: true,
+                x,
+                y,
+                click: false,
+            }),
+            HudCueKind::Click { at: (x, y) } => emit_event(&BridgeEvent::Cursor {
+                visible: true,
+                x,
+                y,
+                click: true,
+            }),
+            HudCueKind::Drag { to: (x, y), .. } => emit_event(&BridgeEvent::Cursor {
+                visible: true,
+                x,
+                y,
+                click: false,
+            }),
+            HudCueKind::ActionFinished => emit_event(&BridgeEvent::Cursor {
+                visible: false,
+                x: 0,
+                y: 0,
+                click: false,
+            }),
+            _ => {}
+        }
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+        let Some(rx) = self.rx.lock().unwrap().take() else {
+            return Box::pin(futures::stream::pending());
+        };
+        Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        }))
+    }
+
+    fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_bridge_events_and_commands() {
+        let ev = BridgeEvent::ConfirmRequest {
+            review_id: 7,
+            presentation_id: 11,
+            action_summary: "Click Delete".into(),
+            target_app: "Notepad".into(),
+            target_window: "Untitled".into(),
+            sensitive: false,
+        };
+        let line = format!("{IPC_PREFIX}{}", serde_json::to_string(&ev).unwrap());
+        assert_eq!(parse_event_line(&line), Some(ev));
+        assert_eq!(parse_event_line("plain log line"), None);
+
+        let cmd = BridgeCommand::ConfirmResponse {
+            review_id: 7,
+            presentation_id: 11,
+            allow: true,
+            verified_physical: true,
+        };
+        let cmd_json = serde_json::to_string(&cmd).unwrap();
+        assert_eq!(parse_command_line(&cmd_json), Some(cmd));
+        assert_eq!(parse_command_line(r#"{"type":"stop"}"#), Some(BridgeCommand::Stop));
+        assert_eq!(parse_command_line(r#"{"type":"quit"}"#), Some(BridgeCommand::Quit));
+    }
+
+    #[test]
+    fn bridge_overlay_supports_confirmation_and_forwards_events() {
+        use futures::StreamExt;
+        let overlay = BridgeOverlay::new();
+        assert!(overlay.supports_confirmation());
+        assert!(overlay.is_visible_surface());
+        let mut stream = overlay.events();
+        overlay.push_event(OverlayEvent::StopClicked);
+        overlay.push_event(OverlayEvent::ConfirmClicked(super::super::ReviewActivation {
+            review_id: 3,
+            presentation_id: 9,
+            verified_origin: true,
+        }));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let first = stream.next().await.unwrap().unwrap();
+            let second = stream.next().await.unwrap().unwrap();
+            assert_eq!(first, OverlayEvent::StopClicked);
+            assert!(matches!(second, OverlayEvent::ConfirmClicked(a) if a.verified_origin));
+        });
+    }
+}

@@ -6,6 +6,10 @@ use aries::{
     },
     host::{Host, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
+    overlay::{
+        OverlayEvent, ReviewActivation,
+        bridge::{BridgeCommand, BridgeEvent, BridgeOverlay, emit_event, parse_command_line},
+    },
     ui_copy::HINT_DOUBLE_ESC,
 };
 use tokio::sync::mpsc;
@@ -54,10 +58,11 @@ fn show(
     eprintln!("{}", I18nCatalog::new(locale).text(key));
 }
 
-pub async fn run(
+pub async fn run_with_bridge(
     control: &ControlHandle,
     prompt: Option<String>,
     locale: Locale,
+    bridge: Option<&BridgeOverlay>,
 ) -> Result<(), Error> {
     let mut events = control.events().await?;
     let interactive = io::stdin().is_terminal();
@@ -67,6 +72,8 @@ pub async fn run(
     let mut writing = false;
     let mut failed = false;
     let mut pending = false;
+    let has_initial_prompt = prompt.is_some();
+    let mut prompt_started = false;
     eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
     show(
         initial.state,
@@ -75,10 +82,23 @@ pub async fn run(
         locale,
     );
     if initial.state == SessionState::Terminated {
+        if bridge.is_some() {
+            emit_event(&BridgeEvent::TaskDone {
+                ok: false,
+                message: "Stopped before starting.".into(),
+            });
+        }
         return Ok(());
     }
     if let Some(text) = prompt {
+        if bridge.is_some() {
+            emit_event(&BridgeEvent::Status {
+                state: "planning".into(),
+                message: "Thinking…".into(),
+            });
+        }
         control.command(text).await?;
+        prompt_started = true;
         pending = matches!(
             control.status().await?.state,
             SessionState::Running | SessionState::Reviewing
@@ -99,11 +119,52 @@ pub async fn run(
                         let status = control.status().await?;
                         if status.state == state {
                             show(state, status.pause_cause, status.error_pause, locale);
+                            if bridge.is_some() {
+                                let msg = if status.pause_cause == Some(aries::control::PauseCause::PhysicalTakeover) {
+                                    "Paused - you took over"
+                                } else {
+                                    "Paused"
+                                };
+                                emit_event(&BridgeEvent::Status {
+                                    state: "paused".into(),
+                                    message: msg.into(),
+                                });
+                            }
                         }
                     } else {
                         show(state, None, false, locale);
+                        if bridge.is_some() {
+                            let (s, m) = match state {
+                                SessionState::Running => ("acting", "Working on task…"),
+                                SessionState::Reviewing => ("confirm", "Waiting for your confirmation"),
+                                SessionState::Ready => ("done", "Completed"),
+                                SessionState::Terminated => ("stopped", "Stopped"),
+                                _ => ("planning", "Working…"),
+                            };
+                            emit_event(&BridgeEvent::Status {
+                                state: s.into(),
+                                message: m.into(),
+                            });
+                        }
                     }
                     if state == SessionState::Terminated {
+                        if bridge.is_some() {
+                            emit_event(&BridgeEvent::TaskDone {
+                                ok: false,
+                                message: "Cancelled immediately. Held keys released.".into(),
+                            });
+                        }
+                        break;
+                    }
+                    if state == SessionState::Ready && bridge.is_some() && has_initial_prompt && prompt_started {
+                        emit_event(&BridgeEvent::TaskDone {
+                            ok: !failed,
+                            message: if failed {
+                                "Task ended with an error.".into()
+                            } else {
+                                "Done.".into()
+                            },
+                        });
                         break;
                     }
                     if !matches!(state, SessionState::Running | SessionState::Reviewing) {
@@ -111,15 +172,24 @@ pub async fn run(
                     }
                 }
                 SessionEvent::Text(delta) => {
-                    let mut stdout = io::stdout().lock();
-                    stdout.write_all(delta.as_bytes())?;
-                    stdout.flush()?;
-                    writing = true;
+                    if bridge.is_none() {
+                        let mut stdout = io::stdout().lock();
+                        stdout.write_all(delta.as_bytes())?;
+                        stdout.flush()?;
+                        writing = true;
+                    }
                 }
                 SessionEvent::Error(reason) if !interactive => {
                     if let Ok(status) = control.status().await
                         && status.state == SessionState::Paused {
                         show(status.state, status.pause_cause, status.error_pause, locale);
+                    }
+                    if bridge.is_some() {
+                        emit_event(&BridgeEvent::TaskDone {
+                            ok: false,
+                            message: reason.clone(),
+                        });
+                        return Ok(());
                     }
                     return Err(reason.into());
                 }
@@ -136,6 +206,42 @@ pub async fn run(
                 let line = line?;
                 let text = line.trim();
                 if text.is_empty() {
+                    continue;
+                }
+                if let Some(b) = bridge
+                    && let Some(cmd) = parse_command_line(text)
+                {
+                    match cmd {
+                        BridgeCommand::ConfirmResponse {
+                            review_id,
+                            presentation_id,
+                            allow,
+                            verified_physical,
+                        } => {
+                            if allow && verified_physical {
+                                b.push_event(OverlayEvent::ConfirmClicked(ReviewActivation {
+                                    review_id,
+                                    presentation_id,
+                                    verified_origin: true,
+                                }));
+                            } else {
+                                b.push_event(OverlayEvent::CancelClicked(presentation_id));
+                            }
+                        }
+                        BridgeCommand::Stop => {
+                            b.push_event(OverlayEvent::StopClicked);
+                        }
+                        BridgeCommand::Resume => {
+                            b.push_event(OverlayEvent::ResumeClicked);
+                        }
+                        BridgeCommand::Quit => {
+                            emit_event(&BridgeEvent::TaskDone {
+                                ok: !failed,
+                                message: "Stopped.".into(),
+                            });
+                            break;
+                        }
+                    }
                     continue;
                 }
                 if text.eq_ignore_ascii_case("quit") || matches!(text, "/quit" | "/stop") {

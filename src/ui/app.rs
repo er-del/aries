@@ -688,6 +688,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         target_hwnd: Option<isize>,
         target_title: String,
         controller: ConfirmationController,
+        bridge: Option<(
+            u64,
+            u64,
+            std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>,
+        )>,
     }
     let active_confirm: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
 
@@ -710,6 +715,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     };
     let active_task = Arc::new(AtomicBool::new(false));
     let active_model_child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let active_model_tx: Arc<
+        Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>,
+    > = Arc::new(Mutex::new(None));
     #[cfg(windows)]
     let surface = spawn_surface(
         SurfaceInit {
@@ -768,6 +776,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let tsf = task_stop_flag.clone();
         let at = active_task.clone();
         let mc = active_model_child.clone();
+        let mtx = active_model_tx.clone();
+        let ac_stop = active_confirm.clone();
+        let conf_stop = confirm.as_weak();
         let dd = data_dir.clone();
         #[cfg(windows)]
         let surf_h = surface.clone();
@@ -776,9 +787,19 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         Arc::new(move || {
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
-            if let Some(mut child) = mc.lock().unwrap().take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            stop_model_child_gracefully(&mc, &mtx);
+            {
+                let mut slot = ac_stop.lock().unwrap();
+                if let Some(pending) = slot.take()
+                    && let Some((rid, pid, tx)) = pending.bridge
+                {
+                    let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
+                        review_id: rid,
+                        presentation_id: pid,
+                        allow: false,
+                        verified_physical: false,
+                    });
+                }
             }
             crate::overlay::hud_snapshot::set_aries_cursor(None);
             crate::overlay::hud_snapshot::set_action_highlight(None);
@@ -803,8 +824,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 );
             }
             let w = ui_w.clone();
+            let cw = conf_stop.clone();
             let ref_fn = refresh.clone();
             let _ = slint::invoke_from_event_loop(move || {
+                if let Some(c) = cw.upgrade() {
+                    let _ = c.hide();
+                }
                 if let Some(ui) = w.upgrade() {
                     ui.set_status_label("Stopped".into());
                 }
@@ -824,6 +849,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let tsf = task_stop_flag.clone();
         let at = active_task.clone();
         let mc = active_model_child.clone();
+        let mtx = active_model_tx.clone();
         let hpr = has_provider_ready.clone();
         let ap_d = active_provider_id.clone();
         let toml_d = toml_text.clone();
@@ -831,10 +857,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let refresh = refresh_activity.clone();
         move |text: String, target_hwnd: Option<isize>, target_title: String, approved_once: bool| {
             // Cancel any in-flight model task so follow-ups immediately steer direction!
-            if let Some(mut prev_child) = mc.lock().unwrap().take() {
-                let _ = prev_child.kill();
-                let _ = prev_child.wait();
-            }
+            stop_model_child_gracefully(&mc, &mtx);
             tsf.store(false, Ordering::Release);
             at.store(true, Ordering::Release);
             if let Some(ref s) = surf_h {
@@ -848,6 +871,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let tsf_bg = tsf.clone();
             let at_bg = at.clone();
             let mc_bg = mc.clone();
+            let mtx_bg = mtx.clone();
             let ready = hpr.load(Ordering::Relaxed);
             let ap_bg = ap_d.clone();
             let toml_bg = toml_d.clone();
@@ -866,6 +890,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     ready,
                 );
                 if let CommandOutcome::DelegateModel { prompt } = outcome {
+                    let s_ev = s_bg.clone();
+                    let c_ev = c_bg.clone();
+                    let ac_ev = ac_bg.clone();
+                    let cmd_tx_cb = mtx_bg.clone();
                     let res = run_model_task_from_pill(
                         &prompt,
                         &ap_bg.lock().unwrap().clone(),
@@ -874,6 +902,121 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         &dd_bg,
                         &tsf_bg,
                         &mc_bg,
+                        &mtx_bg,
+                        move |ev| {
+                            use crate::overlay::bridge::BridgeEvent;
+                            match ev {
+                                BridgeEvent::ConfirmRequest {
+                                    review_id,
+                                    presentation_id,
+                                    action_summary,
+                                    target_app,
+                                    target_window,
+                                    sensitive,
+                                } => {
+                                    let reply_tx = cmd_tx_cb.lock().unwrap().clone();
+                                    let Some(tx) = reply_tx else { return };
+                                    let target = TargetFingerprint {
+                                        app: target_app,
+                                        window_title: target_window.clone(),
+                                        window_id: 0,
+                                    };
+                                    let ctrl = ConfirmationController::new(
+                                        action_summary,
+                                        target,
+                                        crate::control::RiskCategory::Sending,
+                                        ActionSource::Model,
+                                        sensitive,
+                                        false,
+                                    );
+                                    *ac_ev.lock().unwrap() = Some(PendingAction {
+                                        command_text: String::new(),
+                                        target_hwnd: None,
+                                        target_title: target_window,
+                                        controller: ctrl.clone(),
+                                        bridge: Some((review_id, presentation_id, tx)),
+                                    });
+                                    let s_c = s_ev.clone();
+                                    let c_c = c_ev.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ref s) = s_c {
+                                            s.set_status(
+                                                SurfaceState::WaitingConfirmation,
+                                                "Waiting for confirmation",
+                                                "Review the confirmation window (Deny is focused).",
+                                            );
+                                        }
+                                        if let Some(c) = c_c.upgrade() {
+                                            c.set_action_summary(ctrl.action_summary.as_str().into());
+                                            c.set_target_app(ctrl.target.app.as_str().into());
+                                            c.set_target_window(ctrl.target.window_title.as_str().into());
+                                            c.set_category_label("Ask mode confirmation".into());
+                                            c.set_requested_by(ctrl.source_label().into());
+                                            c.set_remaining_seconds(ctrl.remaining_seconds as i32);
+                                            c.set_decision_notice("".into());
+                                            let _ = c.show();
+                                            c.invoke_focus_deny();
+                                        }
+                                    });
+                                }
+                                BridgeEvent::ConfirmClear { presentation_id } => {
+                                    let mut slot = ac_ev.lock().unwrap();
+                                    let matches = slot.as_ref().is_some_and(|p| {
+                                        p.bridge.as_ref().is_some_and(|(_, pid, _)| *pid == presentation_id)
+                                    });
+                                    if matches {
+                                        *slot = None;
+                                    }
+                                    drop(slot);
+                                    if matches {
+                                        let c_c = c_ev.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(c) = c_c.upgrade() {
+                                                let _ = c.hide();
+                                            }
+                                        });
+                                    }
+                                }
+                                BridgeEvent::Status { state, message } => {
+                                    let mapped = match state.as_str() {
+                                        "planning" => (SurfaceState::Planning, "Planning"),
+                                        "acting" => (SurfaceState::Acting, "Working…"),
+                                        "confirm" => (SurfaceState::WaitingConfirmation, "Waiting for confirmation"),
+                                        "paused" => (SurfaceState::Paused, "Paused - you took over"),
+                                        "stopped" => (SurfaceState::Stopped, "Stopped"),
+                                        "done" => (SurfaceState::Done, "Done"),
+                                        _ => (SurfaceState::Acting, "Working…"),
+                                    };
+                                    let s_c = s_ev.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ref s) = s_c {
+                                            s.set_status(mapped.0, mapped.1, message);
+                                        }
+                                    });
+                                }
+                                BridgeEvent::Cursor {
+                                    visible,
+                                    x,
+                                    y,
+                                    click,
+                                } => {
+                                    if visible {
+                                        crate::overlay::hud_snapshot::set_aries_cursor(Some(
+                                            crate::overlay::hud_snapshot::AriesCursorSnapshot {
+                                                x,
+                                                y,
+                                                clicking: click,
+                                                typing: false,
+                                                scale_factor: 1.0,
+                                            },
+                                        ));
+                                    } else {
+                                        crate::overlay::hud_snapshot::set_aries_cursor(None);
+                                    }
+                                }
+                                BridgeEvent::TaskDone { .. } => {}
+                            }
+                        },
                     );
                     at_bg.store(false, Ordering::Release);
                     crate::overlay::hud_snapshot::set_aries_cursor(None);
@@ -938,6 +1081,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 target_hwnd,
                                 target_title: target_window,
                                 controller: ctrl.clone(),
+                                bridge: None,
                             });
                             if let Some(ref s) = s_bg {
                                 s.set_status(
@@ -1040,13 +1184,22 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     confirm.on_allow_once_clicked(move || {
         let mut slot = ac.lock().unwrap();
         if let Some(pending) = slot.as_mut() {
-            let current = TargetFingerprint {
-                app: "Active window".into(),
-                window_title: pending.target_title.clone(),
-                window_id: pending.target_hwnd.unwrap_or(0) as u64,
-            };
+            let current = pending.controller.target.clone();
             match pending.controller.try_allow_once_with_physical_gate(&current) {
                 Ok(()) => {
+                    if let Some((review_id, presentation_id, tx)) = pending.bridge.clone() {
+                        *slot = None;
+                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
+                            review_id,
+                            presentation_id,
+                            allow: true,
+                            verified_physical: true,
+                        });
+                        if let Some(c) = conf_w.upgrade() {
+                            let _ = c.hide();
+                        }
+                        return;
+                    }
                     let cmd = pending.command_text.clone();
                     let hwnd = pending.target_hwnd;
                     let title = pending.target_title.clone();
@@ -1071,18 +1224,31 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     #[cfg(windows)]
     let surf_deny = surface.clone();
     confirm.on_deny_clicked(move || {
-        {
+        let was_bridge = {
             let mut slot = ac.lock().unwrap();
-            if let Some(pending) = slot.as_mut() {
-                pending.controller.deny_via_escape();
+            if let Some(pending) = slot.take() {
+                let mut ctrl = pending.controller;
+                ctrl.deny_via_escape();
+                if let Some((review_id, presentation_id, tx)) = pending.bridge {
+                    let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
+                        review_id,
+                        presentation_id,
+                        allow: false,
+                        verified_physical: false,
+                    });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            *slot = None;
-        }
+        };
         if let Some(c) = conf_w.upgrade() {
             let _ = c.hide();
         }
         #[cfg(windows)]
-        if let Some(ref s) = surf_deny {
+        if !was_bridge && let Some(ref s) = surf_deny {
             s.set_status(SurfaceState::Stopped, "Denied", "Action was denied.");
         }
     });
@@ -1669,9 +1835,39 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     Ok(())
 }
 
-/// Delegate a non-instant Pill request to the real Aries model loop (`aries run --text-only --headless`).
-/// Credentials are passed strictly via child process environment memory (never logged or written to TOML).
+/// Ask the bridged child runner to stop and exit cleanly (releasing held inputs),
+/// waiting up to 2 s before falling back to `kill()`.
+fn stop_model_child_gracefully(
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    tx_slot: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>>,
+) {
+    if let Some(tx) = tx_slot.lock().unwrap().take() {
+        let _ = tx.send(crate::overlay::bridge::BridgeCommand::Stop);
+        let _ = tx.send(crate::overlay::bridge::BridgeCommand::Quit);
+    }
+    if let Some(mut child) = child_slot.lock().unwrap().take() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Delegate a non-instant Pill request to the real Aries model loop (`aries run --text-only --headless`)
+/// with the stdio UI bridge enabled so confirmations (`ConfirmPromptWindow`), Stop, takeover pause,
+/// and the Aries cursor all reach the child process. Credentials pass strictly in memory (never logged/TOML).
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_model_task_from_pill(
     prompt: &str,
     provider_id: &str,
@@ -1680,7 +1876,12 @@ fn run_model_task_from_pill(
     data_dir: &std::path::Path,
     stop_flag: &Arc<AtomicBool>,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    tx_slot: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>>,
+    on_event: impl Fn(crate::overlay::bridge::BridgeEvent) + Send + 'static,
 ) -> Result<String, String> {
+    use crate::overlay::bridge::{BridgeCommand, BridgeEvent, PARENT_PID_ENV, UI_BRIDGE_ENV, parse_event_line};
+    use std::io::{BufRead, BufReader, Write};
+
     let val = toml::from_str::<toml::Value>(toml_text)
         .map_err(|_| "Could not parse config/models.toml.".to_string())?;
     let entry = val
@@ -1725,8 +1926,10 @@ fn run_model_task_from_pill(
     cmd.args(["run", "--text-only", "--headless", "--config"])
         .arg(&cfg_path)
         .args(["--prompt", &full_prompt])
+        .env(UI_BRIDGE_ENV, "1")
+        .env(PARENT_PID_ENV, std::process::id().to_string())
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
 
     // Inject API key from Windows Credential Manager strictly in memory if saved.
@@ -1735,18 +1938,65 @@ fn run_model_task_from_pill(
         cmd.env(env_name, secret.expose());
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start Aries model runner: {e}"))?;
+
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<BridgeCommand>();
+    *tx_slot.lock().unwrap() = Some(cmd_tx.clone());
     *child_slot.lock().unwrap() = Some(child);
 
-    loop {
-        if stop_flag.load(Ordering::Acquire) {
-            if let Some(mut c) = child_slot.lock().unwrap().take() {
-                let _ = c.kill();
-                let _ = c.wait();
+    if let Some(mut stdin) = child_stdin {
+        thread::spawn(move || {
+            for msg in cmd_rx {
+                if let Ok(json) = serde_json::to_string(&msg)
+                    && (writeln!(stdin, "{json}").is_err() || stdin.flush().is_err())
+                {
+                    break;
+                }
+                if matches!(msg, BridgeCommand::Quit) {
+                    break;
+                }
             }
+        });
+    }
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<BridgeEvent>();
+    if let Some(stdout) = child_stdout {
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(ev) = parse_event_line(&line)
+                    && ev_tx.send(ev).is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    let mut final_result: Option<Result<String, String>> = None;
+    loop {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let BridgeEvent::TaskDone { ok, message } = &ev {
+                final_result = Some(if *ok {
+                    Ok(format!("{message} ({model})"))
+                } else {
+                    Err(message.clone())
+                });
+                let _ = cmd_tx.send(BridgeCommand::Quit);
+            }
+            on_event(ev);
+        }
+        if stop_flag.load(Ordering::Acquire) {
+            stop_model_child_gracefully(child_slot, tx_slot);
             return Err("Cancelled immediately.".into());
+        }
+        if let Some(res) = final_result.take() {
+            let _ = cmd_tx.send(BridgeCommand::Quit);
+            stop_model_child_gracefully(child_slot, tx_slot);
+            return res;
         }
         let finished = {
             let mut guard = child_slot.lock().unwrap();
@@ -1762,17 +2012,21 @@ fn run_model_task_from_pill(
                         Some(false)
                     }
                 },
-                None => return Err("Cancelled.".into()),
+                None => {
+                    *tx_slot.lock().unwrap() = None;
+                    return Err("Cancelled.".into());
+                }
             }
         };
         if let Some(ok) = finished {
+            *tx_slot.lock().unwrap() = None;
             return if ok {
                 Ok(format!("Completed with {model}."))
             } else {
                 Err("Model task exited before finishing. Check Activity log.".into())
             };
         }
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(40));
     }
 }
 

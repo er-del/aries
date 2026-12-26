@@ -256,4 +256,29 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
   - `ActionHighlight` (`guide_only`) is stored in `src/overlay/hud_snapshot.rs` but not yet drawn in `src/ui/cursor_win32.rs`; per-step glide coords from `run_model_task_from_pill` are not yet pushed to `cursor_win32.rs`.
   - `run_model_task_from_pill` keeps `stdin` piped to `aries.exe run --text-only --headless --prompt ...` without sending `quit\n`; live test confirmed `aries.exe run` stays waiting in `Ready` (`EXITED=False` after 30 s).
   - Untested live / needs human check: Pill non-instant model task + follow-up steering, `Ctrl+Alt+Space` stopping an active task, double-Esc (1 s) during a live task, Settings new controls clicked live (`Custom instructions`, `Cursor speed`, `Reset memory`), visual eyeball of `Aries.Cursor` unchanged SVGs & translucent surface over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides them from BitBlt), `Enable Full…` / `Allow once` physical-input checks, `Models` key Save/Remove/Test, `Memory` JSON CRUD, `Activity` filter clicks, `Setup` wizard, tray right-click menu, `150%` DPI scaling, and repeat UI-memory action after moving a window.
-- **Next step:** Wire `TakeoverAutoResume` into `control/owner`, render `ActionHighlight` + per-step glide coords in `cursor_win32.rs`, send `quit\n` (or add single-shot exit) in `run_model_task_from_pill`, align CLI stderr `"Paused - you took over"` wording, and run the human-only checks above.
+### Phase 5.3: Pill confirmation bridge, plain-editor newlines, `stale_target`, 3 s auto-resume & clean exit — DONE
+- **Root cause of essay false confirmation:** `gate::has_control_key(text)` matching `\n` in `Update::Ready(Action::Text(text))` ([src/control/gate.rs](src/control/gate.rs)) — **not** `classify_text_risk` (which is why `risk_category` was absent from `action_log`).
+- **1. Confirmation bridge & cross-process own-window guard:**
+  - Added [src/overlay/bridge.rs](src/overlay/bridge.rs) (`BridgeOverlay`, enabled only when `ARIES_UI_BRIDGE=1` via [src/main.rs](src/main.rs), [src/interactive.rs](src/interactive.rs), [src/ui/app.rs](src/ui/app.rs)) forwarding `ConfirmRequest`/`ConfirmClear`/`Status`/`Cursor`/`TaskDone` to `ConfirmPromptWindow` (Allow once still verified by `physical_gate`), `SurfaceState`, and `Aries.Cursor`, and forwarding `Stop`/`Resume`/`Quit`/`ConfirmResponse` back to the child.
+  - `is_own_process_id` ([src/desktop/win32/focus.rs](src/desktop/win32/focus.rs)) blocks both `ARIES_PARENT_PID` and the exact `aries.exe` executable path, protecting Slint `MainWindow`, `ConfirmPromptWindow`, and `SetupWizardWindow` cross-process.
+- **2. Plain-editor newline fix (no weakened safety):**
+  - `is_plain_text_editor` allowlist (`notepad`, `wordpad`, `winword`, `soffice.bin`, `swriter`, `notepad++`, `typora` — strictly NOT terminals, `code.exe`, browsers, or unknown windows) checked against a **fresh** `risk_capture` ([src/control/owner/admission.rs](src/control/owner/admission.rs)). `\x08`, `\x7f`, `gate::shell`, `HardBlock`, `ProtectedEntry`, and all 7 `RiskCategory` rules remain 100% enforced.
+- **3. Cleanup:**
+  - `ResolvedStep::targets_existing_window()` ([src/control/mod.rs](src/control/mod.rs), [src/control/execution.rs](src/control/execution.rs)) skips previous-window anchor preflight for `LaunchApp`, `OpenUrl`, and `Wait`.
+  - Wired 3 s `TakeoverAutoResume` into [src/control/owner.rs](src/control/owner.rs) & [src/control/owner/intervention.rs](src/control/owner/intervention.rs) (re-checks no pending confirm, pointer off Aries, unchanged foreground window; cleared on Stop / double-Esc / `Ctrl+Alt+S` / `Ctrl+Alt+Space`).
+  - Child task exits immediately on `Ready`, `Terminated`, `TaskDone`, or `Quit`; Stop sends `Stop`+`Quit` with a 2 s graceful wait.
+- **Verified (automated + live `target\release\aries.exe ui`, Ask mode, backup 15/15 restored):**
+  - `cargo test --lib -- overlay::bridge desktop::win32::focus control::gate` → **12 passed** (`0.05s`)
+  - `cargo test --test phase4_permissions_suite` → **12 passed** (`7.01s`)
+  - `cargo test --test control_suite -- takeover_is_always_on` → **1 passed**
+  - `cargo clippy --all-targets -- -D warnings` → **No issues found**
+  - `cargo build --release` → **0 errors** (`4m 25s`)
+  - **Live essay through Pill (`gemini-live-1`, Ask mode):** launched `Notepad`, typed **696 chars** of `"Why Stars Twinkle"` with **`outcome: "allowed"`** (zero false confirmations, `decider_calls_saved: 1`, `images_sent: 3`, `micro_usd: 11392`), child exited cleanly on its own (**`T1_CHILD_EXITED_SELF=True`**, `47.5 s`).
+  - **Live Stop halfway (`Ctrl+Alt+S`):** second Pill task spawned (`PID 2156`), stopped cleanly in **`5 ms`** (`child_exited_on_stop=True`, `ui_alive=True`).
+- **Not seen live yet (honest list):**
+  - Live `ConfirmPromptWindow` popup triggered by a Pill model task with a real human Allow/Deny click (essay didn't need confirmation).
+  - Live 3 s `TakeoverAutoResume` after moving the mouse during a Pill task.
+  - Live re-run of `open_url` → `launch_app("Notepad")` (`stale_target` fix is unit-tested).
+  - Visual eyeball of `Aries.Cursor` over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides it from BitBlt).
+  - Minor polish seen in screenshot: `\n` inside `Action::Text` was dropped while typing into Notepad (`TwinkleWhen`, `air.As`, `fluctuate.In`).
+- **Next step:** Send `VK_RETURN` for `\n` inside text typing, re-run the live Wikipedia → Notepad test and a live confirmation-triggering Pill task (with human Allow/Deny click), then test 3 s auto-resume live.

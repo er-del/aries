@@ -158,6 +158,11 @@ pub(super) struct Owner {
     last_escape: Option<InputEvent>,
     motion: intervention::MotionWindow,
     takeover_until: Option<Instant>,
+    /// Deadline for Skydive 3 s auto-resume after a physical-input takeover pause.
+    takeover_resume_at: Option<Instant>,
+    /// Foreground window identity captured when physical takeover began; if it
+    /// changes before resume, auto-resume stays paused waiting for the user.
+    takeover_prev_window: Option<crate::desktop::WindowIdentity>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
     decider_calls_saved: u64,
@@ -368,6 +373,8 @@ impl Owner {
             last_escape: None,
             motion: Default::default(),
             takeover_until: None,
+            takeover_resume_at: None,
+            takeover_prev_window: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
             decider_calls_saved: 0,
@@ -473,6 +480,7 @@ impl Owner {
             let cleanup = self.holding.clone().filter(|_| self.attempt.is_none());
             let expiry = self.remote.registry.next_expiry(REGISTRATION_TIMEOUT);
             let hint_deadline = self.remote.hint.as_ref().map(|(_, until, _)| *until);
+            let takeover_resume_at = self.takeover_resume_at;
             let has_pending = self.pending.is_some();
             let can_request = self.job.is_none() && self.browser_check.is_none();
             let has_work = self.has_work();
@@ -486,6 +494,9 @@ impl Owner {
                     } else {
                         self.pause_failure(ModelError::DeadlineExceeded, FailureDetail::new(FailureStage::Brain, FailureKind::Deadline)).await;
                     }
+                }
+                _ = async { tokio::time::sleep_until(takeover_resume_at.unwrap()).await }, if takeover_resume_at.is_some() => {
+                    self.try_auto_resume_after_takeover().await;
                 }
                 Some(message) = adapter.next() => {
                     if matches!(message, crate::surface::AdapterMessage::Close) {

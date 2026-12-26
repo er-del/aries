@@ -258,6 +258,10 @@ pub trait DesktopBackend: Send + Sync {
     fn is_own_point(&self, _x: i32, _y: i32) -> bool {
         false
     }
+    /// Return true when the current desktop cursor lies over one of Aries's own windows.
+    fn is_own_cursor(&self) -> bool {
+        false
+    }
     /// The caller validates HTTP(S). Keep the full URL intact and recheck
     /// cancellation on the STA worker immediately before ShellExecuteExW.
     /// Cancellation across the OS call must return Uncertain.
