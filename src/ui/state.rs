@@ -278,16 +278,20 @@ impl SurfaceController {
             SurfaceState::Acting if full_mode => "Acting in Full mode".into(),
             SurfaceState::Acting => "Acting".into(),
             SurfaceState::WaitingConfirmation => "Needs confirmation".into(),
+            SurfaceState::WaitingForUser => "Waiting for you".into(),
             SurfaceState::Paused => "Paused".into(),
             SurfaceState::Done => "Done".into(),
             SurfaceState::Failed => "Couldn't complete".into(),
             SurfaceState::Stopped => "Stopped".into(),
         };
 
-        // Confirmation and errors open large enough to read in full.
+        // Confirmation, waiting, and errors open large enough to read in full.
         if matches!(
             self.state,
-            SurfaceState::WaitingConfirmation | SurfaceState::Failed | SurfaceState::Paused
+            SurfaceState::WaitingConfirmation
+                | SurfaceState::WaitingForUser
+                | SurfaceState::Failed
+                | SurfaceState::Paused
         ) && self.form == SurfaceForm::Orb
         {
             self.form = SurfaceForm::Pill;
@@ -326,6 +330,7 @@ impl SurfaceController {
                     | SurfaceState::Planning
                     | SurfaceState::Acting
                     | SurfaceState::WaitingConfirmation
+                    | SurfaceState::WaitingForUser
                     | SurfaceState::Paused
                     | SurfaceState::Failed
             )

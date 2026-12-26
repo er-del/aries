@@ -547,6 +547,9 @@ pub(in crate::models) fn instruction_parts(
     };
     let mut lines = vec![base.to_owned()];
     lines.push(
+        "Before launching any app, check whether it is already open. If Chrome (or another browser) is already open, reuse its last-used window and open a new tab (Ctrl+T) to work there — never start the browser again, replace the user's current tab, or close their tabs. Only launch an app when it is closed. For editors and document apps (such as Notepad), reuse the open window and open a new tab or blank document (Ctrl+N) so existing work is never overwritten.".to_owned(),
+    );
+    lines.push(
         "When browsing websites, if a benign cookie banner, consent prompt, or newsletter pop-up blocks the page, visually move the cursor and click its Dismiss/Close/Reject/Essential-only button (never accept downloads, payments, sign-ins, or deceptive ads) before continuing.".to_owned(),
     );
     for (kind, text) in prefix.anchors.entries() {

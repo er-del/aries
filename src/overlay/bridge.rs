@@ -72,6 +72,7 @@ pub enum BridgeCommand {
         verified_physical: bool,
     },
     Stop,
+    Pause,
     Resume,
     Quit,
 }
@@ -148,7 +149,7 @@ impl BridgeOverlay {
             PillState::Ready => ("ready", "Ready"),
             PillState::Listening => ("listening", "Listening"),
             PillState::Running => ("acting", "Working on task…"),
-            PillState::Paused => ("paused", "Paused - you took over"),
+            PillState::Paused => ("paused", "Paused"),
             PillState::Editing => ("planning", "Editing"),
             PillState::Reviewing(_) => ("confirm", "Waiting for your confirmation"),
             PillState::Terminated => ("stopped", "Stopped"),
@@ -299,6 +300,20 @@ impl Overlay for BridgeOverlay {
         }
     }
 
+    fn set_waiting_for_user(&self, waiting: bool) {
+        if waiting {
+            emit_event(&BridgeEvent::Status {
+                state: "waiting".into(),
+                message: "Waiting for you".into(),
+            });
+        } else {
+            emit_event(&BridgeEvent::Status {
+                state: "acting".into(),
+                message: "Continuing…".into(),
+            });
+        }
+    }
+
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
         let Some(rx) = self.rx.lock().unwrap().take() else {
             return Box::pin(futures::stream::pending());
@@ -405,6 +420,12 @@ impl Overlay for CursorOnlyOverlay {
         }
     }
 
+    fn set_waiting_for_user(&self, waiting: bool) {
+        if waiting {
+            eprintln!("Waiting for you");
+        }
+    }
+
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
         Box::pin(futures::stream::pending())
     }
@@ -445,6 +466,8 @@ mod tests {
         let cmd_json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(parse_command_line(&cmd_json), Some(cmd));
         assert_eq!(parse_command_line(r#"{"type":"stop"}"#), Some(BridgeCommand::Stop));
+        assert_eq!(parse_command_line(r#"{"type":"pause"}"#), Some(BridgeCommand::Pause));
+        assert_eq!(parse_command_line(r#"{"type":"resume"}"#), Some(BridgeCommand::Resume));
         assert_eq!(parse_command_line(r#"{"type":"quit"}"#), Some(BridgeCommand::Quit));
     }
 

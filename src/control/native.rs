@@ -80,8 +80,13 @@ pub(super) async fn reconcile_foreground(
             .ok_or_else(|| DesktopError::Unavailable("Window enumeration unavailable".into()))?;
         match win32_plan::pick_launch_window(&windows, target)? {
             FocusMatch::Unique(window) => break window.id.clone(),
-            FocusMatch::Ambiguous(_) => {
-                return Err(DesktopError::Backend("Ambiguous launch window".into()).into());
+            FocusMatch::Ambiguous(matches) => {
+                // EnumWindows returns windows in Z-order (most recently used first).
+                // Reuse the last-used window instead of failing when multiple exist.
+                if let Some(window) = matches.first() {
+                    break window.id.clone();
+                }
+                work.wait(poll()).await?
             }
             FocusMatch::None => work.wait(poll()).await?,
         }

@@ -170,7 +170,7 @@ impl Desktop {
     fn takeover(&self) {
         self.inputs.push(InputEvent {
             source: aries::desktop::InputSource::Physical,
-            kind: fixtures::key("a"),
+            kind: fixtures::key("Escape"),
             at: tokio::time::Instant::now(),
             server_time_ms: None,
         });
@@ -352,6 +352,16 @@ async fn wait_paused(rig: &Rig) {
     })
     .await
     .expect("expected revocation");
+}
+
+async fn wait_terminated(rig: &Rig) {
+    timeout(WAIT, async {
+        while rig.owner.status().await.unwrap().state != SessionState::Terminated {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected termination");
 }
 
 async fn stream_drop(
@@ -568,11 +578,12 @@ async fn exercise(
                             tracing::warn!(name:"backpressure",target:"aries::logging",position,index=i);
                         }
                         desktop.takeover();
-                        timeout(Duration::from_millis(250), wait_paused(rig))
+                        timeout(Duration::from_millis(250), wait_terminated(rig))
                             .await
                             .expect("revocation blocked by logging");
                         let status = rig.owner.status().await.unwrap();
-                        assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+                        assert_eq!(status.state, SessionState::Terminated);
+                        assert_eq!(status.pause_cause, None);
                         assert!(
                             status.execution_epoch > origin.epoch && status.grant_owner.is_none()
                         );
@@ -690,7 +701,10 @@ async fn cycle(fault: Fault, position: usize, log: &Path) -> Duration {
     }
     desktop.assert_clear();
     let effects = desktop.effects();
-    if rig.owner.status().await.unwrap().state != SessionState::Paused {
+    if !matches!(
+        rig.owner.status().await.unwrap().state,
+        SessionState::Paused | SessionState::Terminated
+    ) {
         rig.owner.pause().await.unwrap();
     }
     let paused = rig.owner.status().await.unwrap();

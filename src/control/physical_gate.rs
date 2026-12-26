@@ -7,7 +7,7 @@
 
 use std::{
     sync::{
-        OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
@@ -16,10 +16,18 @@ use std::{
 /// Maximum age of a real physical press accepted for privileged UI confirmations.
 pub const PHYSICAL_INPUT_WINDOW_MS: u64 = 500;
 
+/// Quiet window after a real physical key press before Aries resumes typing/acting.
+pub const USER_TYPING_QUIET_MS: u64 = 1200;
+
+type WaitingNotifier = Arc<dyn Fn(bool) + Send + Sync>;
+
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LAST_PHYSICAL_PRESS_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PHYSICAL_KEY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_INJECTED_MS: AtomicU64 = AtomicU64::new(0);
+static WAITING_FOR_USER: AtomicBool = AtomicBool::new(false);
+static WAITING_NOTIFIER: OnceLock<Mutex<Option<WaitingNotifier>>> = OnceLock::new();
 
 fn now_ms() -> u64 {
     let start = EPOCH.get_or_init(Instant::now);
@@ -40,6 +48,57 @@ pub fn is_hook_active() -> bool {
 /// Record a verified real physical key-down or mouse-button-down event from the OS hook.
 pub fn record_physical_press() {
     LAST_PHYSICAL_PRESS_MS.store(now_ms(), Ordering::Release);
+}
+
+/// Record a real physical non-stop, non-Escape key press from the user (never Aries's
+/// own synthetic keys). Used so Aries waits while the user is typing.
+pub fn record_physical_key() {
+    LAST_PHYSICAL_KEY_MS.store(now_ms(), Ordering::Release);
+}
+
+/// Clear the recorded user typing timestamp (used on stop/resume and tests).
+pub fn clear_physical_key() {
+    LAST_PHYSICAL_KEY_MS.store(0, Ordering::Release);
+}
+
+/// Pure validator checking whether the user has typed within `quiet_ms`.
+pub fn check_user_typing(last_physical_key_ms: u64, current_ms: u64, quiet_ms: u64) -> bool {
+    last_physical_key_ms != 0 && current_ms.saturating_sub(last_physical_key_ms) < quiet_ms
+}
+
+/// Returns true when the user pressed a real physical key within `quiet_ms`.
+pub fn is_user_typing_within(quiet_ms: u64) -> bool {
+    check_user_typing(
+        LAST_PHYSICAL_KEY_MS.load(Ordering::Acquire),
+        now_ms(),
+        quiet_ms,
+    )
+}
+
+/// Install a callback notified whenever Aries enters or leaves "Waiting for you".
+pub fn set_waiting_notifier(cb: Option<Arc<dyn Fn(bool) + Send + Sync>>) {
+    let slot = WAITING_NOTIFIER.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = cb;
+    }
+}
+
+/// Update the "Waiting for you" status and notify any listener on transition.
+pub fn set_waiting_for_user(waiting: bool) {
+    let prev = WAITING_FOR_USER.swap(waiting, Ordering::AcqRel);
+    if prev != waiting
+        && let Some(slot) = WAITING_NOTIFIER.get()
+        && let Ok(guard) = slot.lock()
+        && let Some(cb) = guard.as_ref().cloned()
+    {
+        drop(guard);
+        cb(waiting);
+    }
+}
+
+/// Returns true while Aries is waiting for the user to finish typing or return to the target window.
+pub fn is_waiting_for_user() -> bool {
+    WAITING_FOR_USER.load(Ordering::Acquire)
 }
 
 /// Record an injected or external-synthetic event so it supersedes any prior physical press.
@@ -97,5 +156,16 @@ mod tests {
         assert!(!check_physical_window(true, 1000, 1050, 1150, 500));
         // Stale physical press (older than window, e.g. UIA invoke with no click) -> refused
         assert!(!check_physical_window(true, 1000, 0, 1600, 500));
+    }
+
+    #[test]
+    fn user_typing_quiet_window_waits_then_allows_continuation() {
+        // Never typed -> safe
+        assert!(!check_user_typing(0, 5000, USER_TYPING_QUIET_MS));
+        // Typed 200 ms ago -> wait
+        assert!(check_user_typing(1000, 1200, USER_TYPING_QUIET_MS));
+        // Typed exactly quiet_ms ago -> safe to continue automatically
+        assert!(!check_user_typing(1000, 2200, USER_TYPING_QUIET_MS));
+        assert!(!check_user_typing(1000, 3500, USER_TYPING_QUIET_MS));
     }
 }

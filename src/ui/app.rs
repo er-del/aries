@@ -120,31 +120,60 @@ pub fn read_foreground_window_summary() -> String {
     }
 }
 
+type EscapeStopCallback = Arc<dyn Fn() + Send + Sync>;
+type EscapeStopSlot = Arc<Mutex<Option<EscapeStopCallback>>>;
+
 /// Install lightweight Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` hooks so
 /// `control::physical_gate` can attest real physical vs injected input.
 #[cfg(windows)]
-fn start_physical_input_hooks(stop_flag: Arc<AtomicBool>) -> bool {
+fn start_physical_input_hooks(
+    stop_flag: Arc<AtomicBool>,
+    active_task: Arc<AtomicBool>,
+    escape_stop: EscapeStopSlot,
+) -> bool {
     use windows_sys::Win32::{
         Foundation::{LPARAM, LRESULT, WPARAM},
         System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-            LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-            PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-            WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+        UI::{
+            Input::KeyboardAndMouse::VK_ESCAPE,
+            WindowsAndMessaging::{
+                CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+                LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+                PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+                WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+            },
         },
     };
+
+    static ESC_ACTIVE: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+    static ESC_STOP: std::sync::OnceLock<EscapeStopSlot> = std::sync::OnceLock::new();
+    let _ = ESC_ACTIVE.set(active_task);
+    let _ = ESC_STOP.set(escape_stop);
 
     unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if code == HC_ACTION as i32 {
             let ev = unsafe { &*(lp as *const KBDLLHOOKSTRUCT) };
             let pressed = ev.flags & LLKHF_UP == 0;
+            let own_synthetic = ev.dwExtraInfo == crate::desktop::win32::INPUT_MARKER;
             let injected = ev.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0;
-            if pressed {
+            if pressed && !own_synthetic {
                 if injected {
                     crate::control::physical_gate::record_injected_event();
                 } else {
                     crate::control::physical_gate::record_physical_press();
+                    if ev.vkCode == u32::from(VK_ESCAPE) {
+                        if ESC_ACTIVE
+                            .get()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                            && let Some(cb) = ESC_STOP
+                                .get()
+                                .and_then(|m| m.lock().ok().and_then(|g| g.clone()))
+                        {
+                            thread::spawn(move || cb());
+                        }
+                    } else {
+                        crate::control::physical_gate::record_physical_key();
+                    }
                 }
             }
         }
@@ -594,9 +623,15 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let task_stop_flag = Arc::new(AtomicBool::new(false));
+    let active_task = Arc::new(AtomicBool::new(false));
+    let escape_stop_slot: EscapeStopSlot = Arc::new(Mutex::new(None));
     tlog("starting physical input hooks");
     #[cfg(windows)]
-    let hooks_live = start_physical_input_hooks(stop_flag.clone());
+    let hooks_live = start_physical_input_hooks(
+        stop_flag.clone(),
+        active_task.clone(),
+        escape_stop_slot.clone(),
+    );
     #[cfg(not(windows))]
     let hooks_live = false;
     tlog(&format!("hooks_live={hooks_live}"));
@@ -713,7 +748,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let p = prefs.lock().unwrap();
         (p.orb_x, p.orb_y)
     };
-    let active_task = Arc::new(AtomicBool::new(false));
+    let manual_paused = Arc::new(AtomicBool::new(false));
     let active_model_child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
     let active_model_tx: Arc<
         Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>,
@@ -739,6 +774,26 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             "Could not start the floating Orb/Pill window. Check ARIES_UI_TRACE=1 for details."
                 .into(),
         );
+    }
+
+    #[cfg(windows)]
+    if let Some(ref s) = surface {
+        let surf_wait = s.clone();
+        let mp_wait = manual_paused.clone();
+        crate::control::physical_gate::set_waiting_notifier(Some(Arc::new(move |waiting| {
+            if mp_wait.load(Ordering::Acquire) {
+                return;
+            }
+            if waiting {
+                surf_wait.set_status(
+                    SurfaceState::WaitingForUser,
+                    "Waiting for you",
+                    "Will continue automatically when safe.",
+                );
+            } else {
+                surf_wait.set_status(SurfaceState::Acting, "Working…", "Continuing…");
+            }
+        })));
     }
 
     // Helper closure to refresh Activity & Panel recents from telemetry/
@@ -771,15 +826,18 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     };
 
-    // Real Stop handler (used by Ctrl+Alt+S, Ctrl+Alt+Space during task, Stop button, and Tray Stop)
+    // Real Stop handler (used by Ctrl+Alt+S, single Escape, Stop button, and Tray Stop)
     let trigger_stop = {
         let tsf = task_stop_flag.clone();
         let at = active_task.clone();
+        let mp = manual_paused.clone();
         let mc = active_model_child.clone();
         let mtx = active_model_tx.clone();
         let ac_stop = active_confirm.clone();
         let conf_stop = confirm.as_weak();
         let dd = data_dir.clone();
+        let tray_stop = tray.clone();
+        let init_route = init_pname.clone();
         #[cfg(windows)]
         let surf_h = surface.clone();
         let ui_w = ui.as_weak();
@@ -787,7 +845,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         Arc::new(move || {
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
+            mp.store(false, Ordering::Release);
+            super::executor::set_manual_paused(false);
+            crate::control::physical_gate::clear_physical_key();
+            crate::control::physical_gate::set_waiting_for_user(false);
             stop_model_child_gracefully(&mc, &mtx);
+            let _ = tray_stop.update(QuickPanel {
+                active_route: Some(init_route.clone()),
+                session_state: Some(crate::control::SessionState::Ready),
+                ..Default::default()
+            });
             {
                 let mut slot = ac_stop.lock().unwrap();
                 if let Some(pending) = slot.take()
@@ -835,6 +902,78 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 }
                 ref_fn();
             });
+        })
+    };
+    *escape_stop_slot.lock().unwrap() = Some(trigger_stop.clone());
+
+    // Real manual Pause & Resume handlers shared by Pill Resume button and Tray Pause/Resume.
+    let trigger_pause = {
+        let at = active_task.clone();
+        let mp = manual_paused.clone();
+        let mtx = active_model_tx.clone();
+        let tray_p = tray.clone();
+        let route_p = init_pname.clone();
+        #[cfg(windows)]
+        let surf_p = surface.clone();
+        Arc::new(move || {
+            if !at.load(Ordering::Acquire) {
+                return;
+            }
+            mp.store(true, Ordering::Release);
+            super::executor::set_manual_paused(true);
+            if let Some(tx) = mtx.lock().unwrap().as_ref() {
+                let _ = tx.send(crate::overlay::bridge::BridgeCommand::Pause);
+            }
+            let _ = tray_p.update(QuickPanel {
+                active_route: Some(route_p.clone()),
+                session_state: Some(crate::control::SessionState::Paused),
+                ..Default::default()
+            });
+            #[cfg(windows)]
+            if let Some(ref s) = surf_p {
+                s.set_status(
+                    SurfaceState::Paused,
+                    "Paused",
+                    "Click Resume to continue or Stop to end.",
+                );
+            }
+        })
+    };
+
+    let trigger_resume = {
+        let at = active_task.clone();
+        let mp = manual_paused.clone();
+        let mtx = active_model_tx.clone();
+        let tray_r = tray.clone();
+        let route_r = init_pname.clone();
+        #[cfg(windows)]
+        let surf_r = surface.clone();
+        Arc::new(move || {
+            let had_child = if let Some(tx) = mtx.lock().unwrap().as_ref() {
+                tx.send(crate::overlay::bridge::BridgeCommand::Resume).is_ok()
+            } else {
+                false
+            };
+            mp.store(false, Ordering::Release);
+            super::executor::set_manual_paused(false);
+            let running = had_child || at.load(Ordering::Acquire);
+            let _ = tray_r.update(QuickPanel {
+                active_route: Some(route_r.clone()),
+                session_state: Some(if running {
+                    crate::control::SessionState::Running
+                } else {
+                    crate::control::SessionState::Ready
+                }),
+                ..Default::default()
+            });
+            #[cfg(windows)]
+            if let Some(ref s) = surf_r {
+                if running {
+                    s.set_status(SurfaceState::Acting, "Working…", "Continuing task…");
+                } else {
+                    s.set_status(SurfaceState::Idle, "Ready", "");
+                }
+            }
         })
     };
 
@@ -981,8 +1120,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                     let mapped = match state.as_str() {
                                         "planning" => (SurfaceState::Planning, "Planning"),
                                         "acting" => (SurfaceState::Acting, "Working…"),
+                                        "waiting" => (SurfaceState::WaitingForUser, "Waiting for you"),
                                         "confirm" => (SurfaceState::WaitingConfirmation, "Waiting for confirmation"),
-                                        "paused" => (SurfaceState::Paused, "Paused - you took over"),
+                                        "paused" => (SurfaceState::Paused, "Paused"),
                                         "stopped" => (SurfaceState::Stopped, "Stopped"),
                                         "done" => (SurfaceState::Done, "Done"),
                                         _ => (SurfaceState::Acting, "Working…"),
@@ -1117,6 +1257,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let pr = prefs.clone();
         let pp = prefs_path.clone();
         let tstop = trigger_stop.clone();
+        let tresume = trigger_resume.clone();
         let disp = dispatch_cmd.clone();
         let tray_ev = tray.clone();
         let surf_h = surface.clone();
@@ -1131,6 +1272,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let pr = pr.clone();
                     let pp = pp.clone();
                     let tstop = tstop.clone();
+                    let tresume = tresume.clone();
                     let disp = disp.clone();
                     let tray_ev = tray_ev.clone();
                     let surf_h = surf_h.clone();
@@ -1141,11 +1283,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             target_title,
                         } => disp(text, target_hwnd, target_title, false),
                         SurfaceEvent::Stop => tstop(),
-                        SurfaceEvent::Resume => {
-                            if let Some(ref s) = surf_h {
-                                s.set_status(SurfaceState::Idle, "Ready", "");
-                            }
-                        }
+                        SurfaceEvent::Resume => tresume(),
                         SurfaceEvent::SwitchToAsk => {
                             let _ = store_ask_mode();
                             set_full_mode_indicator(false);
@@ -1271,17 +1409,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let surf_hk = surface.clone();
         let stop_hk = trigger_stop.clone();
-        let at_hk = active_task.clone();
-        let stop_hk_bar = trigger_stop.clone();
         if let Some(conflict) = start_global_hotkeys(
             &hotkey_label,
             stop_flag.clone(),
             move || {
-                // Skydive rule: Ctrl+Alt+Space during an active task ends the task immediately.
-                if at_hk.load(Ordering::Acquire) {
-                    stop_hk_bar();
-                    return;
-                }
                 let (hwnd, title) = capture_external_foreground();
                 if let Some(ref s) = surf_hk {
                     s.open_from_hotkey(hwnd, title);
@@ -1302,6 +1433,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let surf_tray = surface.clone();
     let stop_tray = stop_flag.clone();
     let tstop_tray = trigger_stop.clone();
+    let tpause_tray = trigger_pause.clone();
+    let tresume_tray = trigger_resume.clone();
     let _ = thread::Builder::new()
         .name("aries-tray-events".into())
         .spawn(move || {
@@ -1331,13 +1464,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             }
                         }
                         PanelAction::Pause => {
-                            tstop_tray();
+                            tpause_tray();
                         }
                         PanelAction::Resume => {
-                            #[cfg(windows)]
-                            if let Some(ref s) = surf_tray {
-                                s.set_status(SurfaceState::Idle, "Ready", "");
-                            }
+                            tresume_tray();
                         }
                         PanelAction::Stop => {
                             tstop_tray();

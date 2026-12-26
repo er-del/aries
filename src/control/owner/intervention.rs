@@ -10,67 +10,10 @@ pub(super) enum InputUse {
 }
 
 #[derive(Default)]
-pub(super) struct MotionWindow {
-    physical: MotionRing,
-    external: MotionRing,
-}
+pub(super) struct MotionWindow;
 
 impl MotionWindow {
-    pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    fn exceeds(&mut self, event: InputEvent, deadband_px: f64) -> bool {
-        let ring = match event.source {
-            InputSource::Physical => &mut self.physical,
-            InputSource::ExternalInjected => &mut self.external,
-            InputSource::Synthetic => return false,
-        };
-        ring.exceeds(event, deadband_px)
-    }
-}
-
-// Signed displacement in 10 ms bins. Advance only on eligible motion, so the
-// window needs neither a timer nor a sample limit at high polling rates.
-#[derive(Default)]
-struct MotionRing {
-    bins: [(f64, f64); 25],
-    slot: usize,
-    sum: (f64, f64),
-    last: Option<InputEvent>,
-    remainder: Duration,
-}
-
-impl MotionRing {
-    fn exceeds(&mut self, event: InputEvent, deadband_px: f64) -> bool {
-        const BIN: Duration = Duration::from_millis(10);
-        let InputKind::Motion { dx, dy } = event.kind else {
-            unreachable!("only motion enters the displacement window")
-        };
-        if let Some(last) = &self.last {
-            if event.server_time_ms.is_some() == last.server_time_ms.is_some()
-                && let Some(gap) = event.interval_since(last)
-                && gap < BIN * self.bins.len() as u32
-            {
-                self.remainder += gap;
-                while self.remainder >= BIN {
-                    self.remainder -= BIN;
-                    self.slot = (self.slot + 1) % self.bins.len();
-                    let (x, y) = std::mem::take(&mut self.bins[self.slot]);
-                    self.sum.0 -= x;
-                    self.sum.1 -= y;
-                }
-            } else {
-                *self = Self::default();
-            }
-        }
-        self.last = Some(event);
-        self.bins[self.slot].0 += dx;
-        self.bins[self.slot].1 += dy;
-        self.sum.0 += dx;
-        self.sum.1 += dy;
-        dx.hypot(dy) > deadband_px || self.sum.0.hypot(self.sum.1) > deadband_px
-    }
+    pub(super) fn clear(&mut self) {}
 }
 
 pub(super) struct Takeover {
@@ -395,31 +338,44 @@ impl Owner {
     }
 
     pub(super) async fn input(&mut self, event: InputEvent) {
-        // Global stop hotkeys (Ctrl+Alt+S, or Ctrl+Alt+Space during an active task)
-        // end the task immediately in both Ask and Full modes. A stopped task never resumes.
-        let ctrl_alt_space_during_task = event.source == InputSource::Physical
-            && matches!(&event.kind, InputKind::Key { key, pressed: true }
-                if key.eq_ignore_ascii_case("ctrl+alt+space"))
-            && self.active_automated_control(event.at);
-        // Clear auto-resume on any explicit stop hotkey; stopped tasks never resume.
-        if event.is_global_stop_hotkey() || ctrl_alt_space_during_task {
-            self.takeover_resume_at = None;
-            self.takeover_prev_window = None;
-            let event_at = event.at;
-        let running = self.active_automated_control(event_at);
-            let label = if ctrl_alt_space_during_task {
-                "Ctrl+Alt+Space"
-            } else {
-                "Ctrl+Alt+S"
-            };
+        // Synthetic keys sent by Aries itself NEVER stop or wait a task.
+        if event.source == InputSource::Synthetic {
+            return;
+        }
+        // Global stop hotkey (Ctrl+Alt+S) ends the task immediately in both Ask and Full modes.
+        // No Resume is needed.
+        if event.is_global_stop_hotkey() {
+            let running = self.active_automated_control(event.at);
             self.last_escape = None;
+            crate::control::physical_gate::clear_physical_key();
+            crate::control::physical_gate::set_waiting_for_user(false);
+            self.overlay.set_waiting_for_user(false);
             self.begin_takeover(event.source, "global_stop_hotkey", running);
             self.log_event(
                 ActionSource::Operator,
                 "stop",
-                label,
+                "Ctrl+Alt+S",
                 crate::telemetry::ActionOutcome::Stopped,
                 Some("Global stop hotkey pressed"),
+            );
+            let _ = self.interrupt(Terminated).await;
+            return;
+        }
+        let physical = event.source == InputSource::Physical;
+        // One physical press of Escape ends the task immediately (no double-Esc, no Resume).
+        if event.is_interrupting_escape(self.config.interrupt_on_external_input) {
+            let running = self.active_automated_control(event.at);
+            self.last_escape = None;
+            crate::control::physical_gate::clear_physical_key();
+            crate::control::physical_gate::set_waiting_for_user(false);
+            self.overlay.set_waiting_for_user(false);
+            self.begin_takeover(event.source, "escape", running);
+            self.log_event(
+                ActionSource::Operator,
+                "stop",
+                "escape",
+                crate::telemetry::ActionOutcome::Stopped,
+                Some("Escape pressed"),
             );
             let _ = self.interrupt(Terminated).await;
             return;
@@ -430,185 +386,40 @@ impl Owner {
         {
             return;
         }
-        let physical = event.source == InputSource::Physical;
         if physical && self.input_use != InputUse::Actuating && self.pointing_input(&event).await {
             self.motion.clear();
             return;
         }
-        let cause = if physical {
-            PauseCause::PhysicalTakeover
-        } else {
-            PauseCause::ExternalInput
-        };
-        // Physical events can queue while a local speech interruption drains.
-        let event_at = event.at;
-        let running = self.active_automated_control(event_at);
-        let key_down = matches!(event.kind, InputKind::Key { pressed: true, .. });
-        let source = event.source;
-        let input_class = match event.kind {
-            InputKind::Motion { .. } => "motion",
-            InputKind::Button { .. } => "button",
-            InputKind::Scroll { .. } => "scroll",
-            InputKind::Key { .. } => "keyboard",
-        };
-        let takeover = match event.kind {
-            InputKind::Key { key, pressed }
-                if physical
-                    && self.status.state == Reviewing
-                    && !key.eq_ignore_ascii_case("escape")
-                    && !key.eq_ignore_ascii_case("esc") =>
-            {
-                match key.to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" | "control_l" | "control_r" => {
-                        self.review_ctrl = pressed && self.job.is_none();
-                        return;
-                    }
-                    "enter" | "return" | "ctrl+enter"
-                        if pressed
-                            && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
-                    {
-                        self.review_ctrl = false;
-                        self.activate_review(
-                            self.status.review_id.unwrap(),
-                            ReviewOrigin::PhysicalShortcut,
-                        )
-                        .await;
-                        return;
-                    }
-                    _ => pressed,
-                }
-            }
-            _ if event.is_interrupting_escape(self.config.interrupt_on_external_input) => {
-                if self
-                    .last_escape
-                    .as_ref()
-                    .and_then(|last| event.interval_since(last))
-                    .is_some_and(|gap| gap <= self.config.double_escape_window)
-                {
-                    self.takeover_resume_at = None;
-                    self.takeover_prev_window = None;
-                    self.last_escape = None;
-                    self.begin_takeover(source, input_class, running);
-                    self.log_event(
-                        ActionSource::Operator,
-                        "stop",
-                        "double_escape",
-                        crate::telemetry::ActionOutcome::Stopped,
-                        Some("Double-Esc global stop"),
-                    );
-                    let _ = self.interrupt(Terminated).await;
+        // Keep physical review keyboard confirmation (Ctrl+Enter) intact.
+        if let InputKind::Key { key, pressed } = &event.kind
+            && physical
+            && self.status.state == Reviewing
+        {
+            match key.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "control_l" | "control_r" => {
+                    self.review_ctrl = *pressed && self.job.is_none();
                     return;
                 }
-                self.last_escape = Some(event);
-                if !matches!(self.status.state, Paused | Terminated) {
-                    // Single Escape pauses immediately and never auto-resumes;
-                    // pressing Escape again within double_escape_window terminates permanently.
-                    self.takeover_resume_at = None;
-                    self.takeover_prev_window = None;
-                    self.begin_takeover(source, input_class, running);
-                    self.log_event(
-                        ActionSource::Operator,
-                        "takeover",
-                        "escape",
-                        crate::telemetry::ActionOutcome::Takeover,
-                        Some("Paused by Escape - press Resume to continue or Esc again to stop"),
-                    );
-                    let _ = self.pause_for(cause).await;
-                }
-                return;
-            }
-            InputKind::Key { pressed, .. } => pressed,
-            // The user must be able to move the pointer to a trusted decision.
-            InputKind::Motion { .. } => {
-                if running
-                    && (self.pending.as_ref().is_some_and(Pending::rechecking)
-                        || self.overlay.active_trusted().is_none())
+                "enter" | "return" | "ctrl+enter"
+                    if *pressed
+                        && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
                 {
-                    self.motion.exceeds(event, self.config.deadband_px)
-                } else {
-                    self.motion.clear();
-                    false
+                    self.review_ctrl = false;
+                    self.activate_review(
+                        self.status.review_id.unwrap(),
+                        ReviewOrigin::PhysicalShortcut,
+                    )
+                    .await;
+                    return;
                 }
+                _ => {}
             }
-            InputKind::Button {
-                pressed,
-                on_overlay,
-                ..
-            } => pressed && !(physical && on_overlay),
-            InputKind::Scroll { delta } => {
-                let owned = physical
-                    && self.status.state == Reviewing
-                    && self.pending.as_ref().is_some_and(|pending| {
-                        !pending.withdrawn
-                            && pending.pin.is_some()
-                            && self.desktop.review_scroll_owner(&event)
-                                == Some(pending.prompt.presentation_id)
-                    });
-                delta != 0 && !owned
-            }
-        };
-        let key_takeover = key_down
-            && self.status.state == Running
-            && !self.remote.active()
-            && self.config.execution_mode != ExecutionMode::Guide;
-        if takeover && (running || key_takeover || self.status.state == Reviewing) {
-            let was_reviewing = self.status.state == Reviewing || self.pending.is_some();
-            self.begin_takeover(source, input_class, running);
-            self.log_event(
-                ActionSource::Operator,
-                "takeover",
-                input_class,
-                crate::telemetry::ActionOutcome::Takeover,
-                Some("Paused - you took over"),
-            );
-            let _ = self.pause_for(cause).await;
-            if physical && !was_reviewing && !self.status.error_pause {
-                self.takeover_prev_window = self
-                    .last
-                    .as_ref()
-                    .and_then(|obs| self.desktop.window_identity(obs));
-                self.takeover_resume_at = Some(event_at + Duration::from_secs(3));
-            } else {
-                self.takeover_resume_at = None;
-                self.takeover_prev_window = None;
-            }
-        } else if physical
-            && takeover
-            && self.status.state == Paused
-            && self.status.pause_cause == Some(PauseCause::PhysicalTakeover)
-            && self.pending.is_none()
-            && self.takeover_resume_at.is_some()
-        {
-            // Push the 3 s quiet timer forward while the user keeps interacting.
-            self.takeover_resume_at = Some(event_at + Duration::from_secs(3));
         }
-    }
-
-    /// Re-check safety conditions after 3 s without physical input and resume
-    /// automatically only if no confirmation is pending, the pointer is off
-    /// Aries's own windows, and the foreground window did not change.
-    pub(super) async fn try_auto_resume_after_takeover(&mut self) {
-        let saved_window = self.takeover_prev_window.take();
-        self.takeover_resume_at = None;
-        if self.status.state != Paused
-            || self.status.pause_cause != Some(PauseCause::PhysicalTakeover)
-            || self.pending.is_some()
-            || self.status.error_pause
-        {
-            return;
+        // Record physical typing so Aries waits ("Waiting for you") instead of
+        // typing into the wrong place or colliding with the user.
+        if physical && matches!(event.kind, InputKind::Key { pressed: true, .. }) {
+            crate::control::physical_gate::record_physical_key();
         }
-        if self.desktop.is_own_cursor() {
-            return;
-        }
-        let current_window = self
-            .desktop
-            .observe_passive(self.capture_request.clone())
-            .await
-            .ok()
-            .and_then(|frame| self.desktop.window_identity(&frame));
-        if current_window != saved_window {
-            return;
-        }
-        let _ = self.resume().await;
+        // User mouse movement, clicks, scrolling, and typing NEVER pause or stop a task.
     }
 }

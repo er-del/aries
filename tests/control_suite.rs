@@ -9889,36 +9889,59 @@ mod m1 {
 }
 
 #[tokio::test(start_paused = true)]
-async fn takeover_is_always_on_and_ctrl_alt_space_stops_active_task() {
+async fn user_input_never_pauses_and_esc_or_ctrl_alt_s_stops_task() {
     let io = Arc::new(Harness::default());
     let control = io
         .start_with_config(ControlConfig {
-            pause_on_user_input: false,
+            pause_on_user_input: true,
             ..config()
         })
         .await;
     control.command("observe".into()).await.unwrap();
 
-    // Physical mouse/keyboard input ALWAYS pauses immediately (even if pause_on_user_input=false).
+    // Physical mouse motion, click, scroll, and typing NEVER pause or stop a task,
+    // even if a saved config still has pause_on_user_input = true.
     io.physical(InputKind::Motion { dx: 120., dy: 80. });
-    let status = control.status().await.unwrap();
-    assert_eq!(status.state, SessionState::Paused);
-    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
-
-    // Ctrl+Alt+S global stop terminates immediately and never resumes.
+    io.physical(InputKind::Button {
+        button: MouseButton::Left,
+        pressed: true,
+        on_overlay: false,
+    });
+    io.physical(InputKind::Scroll { delta: -2 });
     io.physical(InputKind::Key {
-        key: "ctrl+alt+s".into(),
+        key: "Key".into(),
+        pressed: true,
+    });
+    let status = control.status().await.unwrap();
+    assert!(!matches!(
+        status.state,
+        SessionState::Paused | SessionState::Terminated
+    ));
+
+    // One physical Escape press terminates immediately (no Resume needed).
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
         pressed: true,
     });
     assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
 
-    // Ctrl+Alt+Space during an active task also terminates immediately.
+    // Ctrl+Alt+S global stop terminates immediately and never resumes.
     let io2 = Arc::new(Harness::default());
     let c2 = io2.start().await;
     c2.command("observe".into()).await.unwrap();
     io2.physical(InputKind::Key {
-        key: "ctrl+alt+space".into(),
+        key: "ctrl+alt+s".into(),
         pressed: true,
     });
     assert_eq!(c2.status().await.unwrap().state, SessionState::Terminated);
+
+    // Ctrl+Alt+Space during an active task does NOT terminate the task.
+    let io3 = Arc::new(Harness::default());
+    let c3 = io3.start().await;
+    c3.command("observe".into()).await.unwrap();
+    io3.physical(InputKind::Key {
+        key: "ctrl+alt+space".into(),
+        pressed: true,
+    });
+    assert_ne!(c3.status().await.unwrap().state, SessionState::Terminated);
 }

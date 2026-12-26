@@ -38,6 +38,7 @@ pub enum SurfaceState {
     Planning,
     Acting,
     WaitingConfirmation,
+    WaitingForUser,
     Paused,
     Done,
     Failed,

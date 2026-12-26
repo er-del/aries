@@ -15,7 +15,7 @@ use super::*;
 #[cfg(windows)]
 pub(crate) use native::*;
 
-const MARKER: usize = 0x4444_5645;
+pub(crate) const MARKER: usize = 0x4444_5645;
 const EVENT_CAPACITY: usize = 512;
 
 fn source(flags: u32, injected: u32, marker: usize) -> InputSource {
@@ -672,8 +672,20 @@ mod native {
                 if sample.source == InputSource::Physical {
                     if matches!(sample.kind, InputKind::Key { pressed: true, .. }) {
                         crate::control::physical_gate::record_physical_press();
+                        if !sample.is_global_stop_hotkey()
+                            && !matches!(
+                                &sample.kind,
+                                InputKind::Key { key, .. }
+                                    if key.eq_ignore_ascii_case("escape")
+                                        || key.eq_ignore_ascii_case("esc")
+                            )
+                        {
+                            crate::control::physical_gate::record_physical_key();
+                        }
                     }
-                } else if matches!(sample.kind, InputKind::Key { pressed: true, .. }) {
+                } else if matches!(sample.kind, InputKind::Key { pressed: true, .. })
+                    && sample.source == InputSource::ExternalInjected
+                {
                     crate::control::physical_gate::record_injected_event();
                 }
                 let _ = self.tx.send(Ok(sample));

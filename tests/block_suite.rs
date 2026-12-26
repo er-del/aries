@@ -362,7 +362,7 @@ async fn escape_drains_the_current_step_and_reports_only_applied_input() {
         ResultMsg::Block(BlockOutcome::Aborted {
             completed_steps: 1,
             planned_steps: 2,
-            state: SessionState::Paused,
+            state: SessionState::Terminated,
             ..
         })
     ));

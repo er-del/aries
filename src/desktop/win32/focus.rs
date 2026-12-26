@@ -506,6 +506,17 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
     win32_plan::activation_result(raw, accepted, foreground as usize)
 }
 
+pub(crate) fn find_open_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
+    let _pixels = PhysicalPixels::enter().map_err(|e| DesktopError::Backend(e.to_string()))?;
+    enumerate_visible_windows()
+}
+
+pub(crate) fn restore_and_focus_sync(id: &str) -> Result<bool, DesktopError> {
+    let raw = parse_hwnd_id(id)
+        .ok_or_else(|| DesktopError::InvalidInput(format!("Invalid Windows window ID: {id}")))?;
+    activate_hwnd(raw, id, &AtomicBool::new(false))
+}
+
 pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, DesktopError> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(cancelled.clone());

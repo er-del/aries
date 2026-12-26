@@ -91,10 +91,16 @@ async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoc
     let old = envelope(&owner.status().await.unwrap());
     let (ctx, stream) = io.brains.lock().unwrap().last().unwrap().clone();
     io.physical(InputKind::Motion { dx: 40., dy: 0. });
-    let paused = wait_for(SessionState::Paused, &owner).await;
+    // Mouse motion never pauses; explicit Escape stops and bumps the epoch.
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    let stopped = wait_for(SessionState::Terminated, &owner).await;
     assert!(ctx.cancellation_token.is_cancelled());
-    assert_eq!(paused.execution_epoch, ExecutionEpoch(13));
-    assert_eq!(paused.grant_owner, None);
+    assert_eq!(stopped.execution_epoch, ExecutionEpoch(13));
+    assert_eq!(stopped.grant_owner, None);
     assert!(owner.command("ordinary prompt".into()).await.is_err());
     owner.resume().await.unwrap();
     let renewed = owner
@@ -194,7 +200,7 @@ async fn old_confirmation_cannot_spend_the_new_review_grant() {
         key: "Escape".into(),
         pressed: true,
     });
-    wait_for(SessionState::Paused, &owner).await;
+    wait_for(SessionState::Terminated, &owner).await;
     owner.resume().await.unwrap();
     let fresh = open_review().await;
     assert_ne!(old.presentation_id, fresh.presentation_id);
@@ -389,25 +395,19 @@ async fn only_eligible_sources_can_pause_or_stop_and_only_physical_f8_has_edges(
             ..key("F8", false)
         };
         assert_eq!(io.review_scroll_owner(&scroll), None);
-        for expected in [SessionState::Paused, SessionState::Terminated] {
-            io.input.push(key("Escape", true));
-            io.input.push(key("Escape", false));
-            let status = owner.status().await.unwrap();
-            assert_eq!(
-                status.state,
-                if interrupts {
-                    expected
-                } else {
-                    SessionState::Ready
-                }
-            );
-            let cause = match (source, status.state) {
-                (Physical, SessionState::Paused) => Some(PauseCause::PhysicalTakeover),
-                (ExternalInjected, SessionState::Paused) => Some(PauseCause::ExternalInput),
-                _ => None,
-            };
-            assert_eq!(status.pause_cause, cause);
-        }
+        // Single eligible Escape terminates immediately (no second Esc needed).
+        io.input.push(key("Escape", true));
+        io.input.push(key("Escape", false));
+        let status = owner.status().await.unwrap();
+        assert_eq!(
+            status.state,
+            if interrupts {
+                SessionState::Terminated
+            } else {
+                SessionState::Ready
+            }
+        );
+        assert_eq!(status.pause_cause, None);
     }
 }
 
@@ -469,10 +469,9 @@ async fn only_physical_shortcuts_can_confirm_a_trusted_review() {
                     .is_ok()
             ),
             ExternalInjected if opt_in => {
-                assert_eq!(
-                    owner.status().await.unwrap().pause_cause,
-                    Some(PauseCause::ExternalInput)
-                );
+                // Non-Escape injected keys neither approve nor pause the review.
+                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+                assert_eq!(owner.status().await.unwrap().pause_cause, None);
             }
             Synthetic | ExternalInjected => {
                 assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
@@ -488,10 +487,9 @@ async fn only_physical_shortcuts_can_confirm_a_trusted_review() {
                     key: "Enter".into(),
                     pressed: true,
                 });
-                assert_eq!(
-                    owner.status().await.unwrap().pause_cause,
-                    Some(PauseCause::PhysicalTakeover)
-                );
+                // Physical Enter without physical Ctrl neither approves nor pauses.
+                assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+                assert_eq!(owner.status().await.unwrap().pause_cause, None);
             }
         }
         assert_eq!(desktop.recorded().is_empty(), source != Physical);
@@ -1076,8 +1074,13 @@ async fn disabled_brain_browser_focus_check_yields_to_physical_takeover() {
     .await
     .unwrap();
     io.physical(InputKind::Motion { dx: 40., dy: 0. });
-    let paused = wait_for(SessionState::Paused, &owner).await;
-    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+    // Mouse motion does not pause; single Escape cancels the stalled focus check.
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    let stopped = wait_for(SessionState::Terminated, &owner).await;
+    assert_eq!(stopped.pause_cause, None);
     assert!(pending.await.unwrap().is_err());
     assert!(io.applied.lock().unwrap().is_empty());
 }
@@ -1110,22 +1113,28 @@ async fn disabled_brain_preserves_running_mcp_work_until_physical_takeover() {
     assert_eq!(owner.status().await.unwrap(), running);
     assert!(!pending.is_finished());
 
+    // Mouse motion must leave MCP work running; Escape stops it immediately.
     io.physical(InputKind::Motion { dx: 40., dy: 0. });
-    let paused = wait_for(SessionState::Paused, &owner).await;
-    assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
-    assert_eq!(paused.grant_owner, None);
-    assert_ne!(paused.execution_epoch, running.execution_epoch);
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    let stopped = wait_for(SessionState::Terminated, &owner).await;
+    assert_eq!(stopped.pause_cause, None);
+    assert_eq!(stopped.grant_owner, None);
+    assert_ne!(stopped.execution_epoch, running.execution_epoch);
     assert!(matches!(
         pending.await.unwrap(),
-        Err(ControlError::Blocked(SessionState::Paused))
+        Err(ControlError::Blocked(SessionState::Terminated))
     ));
     for command in ["describe the screen", "scroll down"] {
         assert!(matches!(
             owner.command(command.into()).await,
-            Err(ControlError::Blocked(SessionState::Paused))
+            Err(ControlError::Blocked(SessionState::Terminated))
         ));
     }
-    assert_eq!(owner.status().await.unwrap(), paused);
+    assert_eq!(owner.status().await.unwrap(), stopped);
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
@@ -1939,8 +1948,8 @@ mod bounded_hold {
         assert!(!desktop.pressed.load(Ordering::SeqCst));
         takeover(&desktop);
         let pending = wait_phase(&owner, HoldState::ReleasePending).await;
-        assert_eq!(pending.state, SessionState::Paused);
-        assert_eq!(pending.pause_cause, Some(PauseCause::PhysicalTakeover));
+        assert_eq!(pending.state, SessionState::Terminated);
+        assert_eq!(pending.pause_cause, None);
         assert!(pending.execution_epoch > pressing.execution_epoch);
         assert_eq!(pending.grant_owner, None);
         assert!(
@@ -2091,10 +2100,10 @@ mod bounded_hold {
             assert_eq!(desktop.releases.load(Ordering::SeqCst), 1);
             assert_eq!(desktop.downs.load(Ordering::SeqCst), 1);
             assert!(desktop.held_inputs().unwrap().clear());
-            let paused = wait_phase(&owner, HoldState::Free).await;
-            assert_eq!(paused.state, SessionState::Paused);
-            assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
-            assert_eq!(paused.grant_owner, None);
+            let stopped = wait_phase(&owner, HoldState::Free).await;
+            assert_eq!(stopped.state, SessionState::Terminated);
+            assert_eq!(stopped.pause_cause, None);
+            assert_eq!(stopped.grant_owner, None);
             let (_, dispatch, inputs) = settlement(&reader);
             assert_eq!(dispatch, DispatchDisposition::Dispatched);
             assert_eq!(inputs, (&HeldInputs::default()).into());

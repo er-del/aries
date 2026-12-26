@@ -32,7 +32,8 @@ pub(super) use focus::excluded_class;
 pub(crate) use focus::foreground_identity;
 use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::{
-    ReviewScrollHit, release_all_modifiers, send_vk_chord, type_char, wheel,
+    MARKER as INPUT_MARKER, ReviewScrollHit, release_all_modifiers, send_vk_chord, type_char,
+    wheel,
 };
 #[cfg(test)]
 pub(crate) use input::{is_own_input, take_overlay_press, take_overlay_wheel};
@@ -545,14 +546,47 @@ impl Driver for Win32Desktop {
     }
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        if focus::is_own_foreground() {
+        let initial_hwnd = unsafe { GetForegroundWindow() } as usize;
+        if initial_hwnd == 0 {
+            return Err(DesktopError::Unavailable(
+                "No target window is focused.".into(),
+            ));
+        }
+        if focus::is_own_hwnd(initial_hwnd as HWND) {
             return Err(DesktopError::Backend(
                 "Blocked: Aries cannot type into its own window.".into(),
             ));
         }
+        struct WaitReset;
+        impl Drop for WaitReset {
+            fn drop(&mut self) {
+                crate::control::physical_gate::set_waiting_for_user(false);
+            }
+        }
+        let _reset = WaitReset;
         for (index, ch) in text.chars().enumerate() {
             if index > 0 {
                 tokio::time::sleep(TEXT_CHAR_GAP).await;
+            }
+            loop {
+                let target = initial_hwnd as HWND;
+                if unsafe { IsWindow(target) == 0 } {
+                    return Err(DesktopError::Backend(
+                        "The target window was closed while typing.".into(),
+                    ));
+                }
+                let fg = unsafe { GetForegroundWindow() };
+                let wrong_window = fg != target || focus::is_own_hwnd(fg);
+                let user_typing = crate::control::physical_gate::is_user_typing_within(
+                    crate::control::physical_gate::USER_TYPING_QUIET_MS,
+                );
+                if wrong_window || user_typing {
+                    crate::control::physical_gate::set_waiting_for_user(true);
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+                crate::control::physical_gate::set_waiting_for_user(false);
+                break;
             }
             input::type_char(ch)?;
         }

@@ -10,13 +10,10 @@ pub mod grounding;
 pub mod support;
 
 use aries::{
-    control::{ControlHandle, PauseCause, SessionState},
+    control::{ControlHandle, SessionState},
     desktop::{InputEvent, InputKind, InputSource},
 };
-use std::{
-    sync::Arc,
-    time::{Duration, Instant as Wall},
-};
+use std::{sync::Arc, time::Duration};
 use support::Harness;
 use tokio::time::Instant;
 
@@ -38,43 +35,27 @@ async fn watching() -> (Arc<Harness>, ControlHandle) {
 
 #[tokio::test(start_paused = true)]
 async fn slow_motion_259b() {
-    // Sample at the end of each period. Measure physical onset and threshold
-    // on the event clock, and threshold -> settled Owner on the wall clock.
-    let base = Instant::now();
+    // Mouse motion at any polling rate NEVER pauses or stops an active task.
     for speed in [45_u64, 50, 55, 89] {
         for khz in [1, 2, 4, 8] {
             let (io, owner) = watching().await;
-            let onset = Instant::now();
             let hz = khz * 1000;
             let period = Duration::from_micros(1_000_000 / hz);
-            let expected = 6 * hz / speed + 1;
-            let mut crossed = None;
-            for index in 1..=expected {
+            let samples = 6 * hz / speed + 1;
+            for index in 1..=samples {
                 tokio::time::advance(period).await;
-                let start = Wall::now();
-                // Derive deltas from absolute positions so the 50 units/s
-                // samples land exactly on six, without accumulated input drift.
                 let x = |i| (speed * i) as f64 / hz as f64;
                 motion(&io, Instant::now(), None, x(index) - x(index - 1));
                 let state = owner.status().await.unwrap();
-                if state.state == SessionState::Paused {
-                    let release = start.elapsed();
-                    assert_eq!(state.pause_cause, Some(PauseCause::PhysicalTakeover));
-                    assert!(io.trace.lock().unwrap().contains(&"release"));
-                    assert!(release <= Duration::from_millis(100));
-                    crossed = Some(index);
-                    println!(
-                        "259b speed={speed} hz={hz} onset_us={} event={index} crossing_us={} relinquish_us={}",
-                        (onset - base).as_micros(),
-                        (Instant::now() - onset).as_micros(),
-                        release.as_micros()
-                    );
-                    break;
-                }
-                assert_eq!(state.state, SessionState::Running);
+                assert_eq!(
+                    state.state,
+                    SessionState::Running,
+                    "{speed} units/s at {hz} Hz must not pause or stop"
+                );
             }
-            assert_eq!(crossed, Some(expected), "{speed} units/s at {hz} Hz");
+            // Stopping explicitly still works cleanly.
             owner.stop().await.unwrap();
+            assert_eq!(owner.status().await.unwrap().state, SessionState::Terminated);
         }
     }
 }
@@ -94,23 +75,17 @@ async fn jitter_opposition_expiry_wrap_and_backlog() {
     // A stalled single-thread executor has not consumed any of the queue.
     tokio::time::advance(Duration::from_millis(1500)).await;
     assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
-    for dx in [6., -6., 6.] {
+    for dx in [6., -6., 6., -7., 120.] {
         io.physical(InputKind::Motion { dx, dy: 0. });
         assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
     }
-    // Net displacement -1, but the individual step is outside the deadband.
-    io.physical(InputKind::Motion { dx: -7., dy: 0. });
-    assert_eq!(
-        owner.status().await.unwrap().pause_cause,
-        Some(PauseCause::PhysicalTakeover)
-    );
     owner.stop().await.unwrap();
 
-    for (us, server, crosses) in [
-        ([0, 125_500, 249_999], [None; 3], true),
-        ([0, 125_500, 250_000], [None; 3], false),
-        ([0, 0, 0], [Some(u32::MAX - 10), Some(5), Some(8)], true),
-        ([0, 0, 0], [Some(u32::MAX - 10), Some(5), Some(239)], false),
+    for (us, server) in [
+        ([0, 125_500, 249_999], [None; 3]),
+        ([0, 125_500, 250_000], [None; 3]),
+        ([0, 0, 0], [Some(u32::MAX - 10), Some(5), Some(8)]),
+        ([0, 0, 0], [Some(u32::MAX - 10), Some(5), Some(239)]),
     ] {
         let (io, owner) = watching().await;
         let start = Instant::now();
@@ -118,14 +93,9 @@ async fn jitter_opposition_expiry_wrap_and_backlog() {
             motion(&io, start + Duration::from_micros(offset), t, dx);
         }
         tokio::time::advance(Duration::from_millis(500)).await;
-        let status = owner.status().await.unwrap();
         assert_eq!(
-            status.state,
-            if crosses {
-                SessionState::Paused
-            } else {
-                SessionState::Running
-            },
+            owner.status().await.unwrap().state,
+            SessionState::Running,
             "{us:?} {server:?}"
         );
         owner.stop().await.unwrap();
@@ -141,10 +111,7 @@ async fn jitter_opposition_expiry_wrap_and_backlog() {
         );
     }
     tokio::time::advance(Duration::from_millis(650)).await;
-    assert_eq!(
-        owner.status().await.unwrap().pause_cause,
-        Some(PauseCause::PhysicalTakeover)
-    );
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
     owner.stop().await.unwrap();
 }
 
@@ -227,11 +194,8 @@ async fn motion_resets_on_pause_resume_and_physical_f8() {
     fixtures::until(|| io.pointing_cue.lock().unwrap().is_none()).await;
     edge(6.);
     assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
-    edge(1.);
-    assert_eq!(
-        owner.status().await.unwrap().pause_cause,
-        Some(PauseCause::PhysicalTakeover)
-    );
+    edge(10.);
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
     owner.stop().await.unwrap();
 }
 
@@ -278,10 +242,15 @@ async fn review_allows_motion_until_acceptance_then_both_rechecks_relinquish() {
         }
         edge(6.);
         assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
-        edge(1.);
-        let paused = owner.status().await.unwrap();
-        assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
-        assert!(paused.execution_epoch > review.execution_epoch && paused.grant_owner.is_none());
+        // Mouse motion never pauses; explicit Escape stops and relinquishes immediately.
+        io.physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        let stopped = owner.status().await.unwrap();
+        assert_eq!(stopped.state, SessionState::Terminated);
+        assert_eq!(stopped.pause_cause, None);
+        assert!(stopped.execution_epoch > review.execution_epoch && stopped.grant_owner.is_none());
         io.resume_capture.notify_one();
         let (id, _) = tokio::time::timeout(fixtures::WAIT, results.recv())
             .await

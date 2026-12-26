@@ -760,9 +760,9 @@ export component MainWindow inherits Window {
                             alignment: space-between; spacing: Theme.space-2;
                             VerticalLayout {
                                 horizontal-stretch: 1;
-                                Text { text: "Takeover safety"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Multitasking safety"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
                                 Text {
-                                    text: "Always on: moving your mouse or typing pauses Aries and releases held keys. Stop: " + root.stop-hotkey + " or Ctrl+Alt+Space during a task.";
+                                    text: "Mouse & typing never pause Aries. If you type or switch windows, Aries shows 'Waiting for you' and continues when safe. Stop: Esc, " + root.stop-hotkey + ", or Stop.";
                                     color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
                                 }
                             }

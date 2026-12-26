@@ -664,6 +664,9 @@ pub trait Overlay: Send + Sync {
     /// Stop accepting cues from a cancelled turn before input cleanup awaits.
     fn invalidate_feedback(&self, _generation_id: u64) {}
     fn feedback(&self, _cue: HudCue) {}
+    /// Notify the user surface that Aries is temporarily waiting for the user
+    /// to finish typing or return to the target window (never a Resume prompt).
+    fn set_waiting_for_user(&self, _waiting: bool) {}
     fn set_motion_trail(&self, _enabled: bool) {}
     fn start_visual_replay(
         &self,

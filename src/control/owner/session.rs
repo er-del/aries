@@ -212,8 +212,8 @@ impl Owner {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
-            self.takeover_resume_at = None;
-            self.takeover_prev_window = None;
+            crate::control::physical_gate::clear_physical_key();
+            crate::control::physical_gate::set_waiting_for_user(false);
             self.motion.clear();
             self.authority.reactivate();
             if let Some(pause_id) = self.pause.take() {

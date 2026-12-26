@@ -73,7 +73,34 @@ pub async fn run_with_bridge(
     let mut failed = false;
     let mut pending = false;
     let has_initial_prompt = prompt.is_some();
+    let initial_prompt_text = prompt.clone();
     let mut prompt_started = false;
+    let mut manually_paused = false;
+    if bridge.is_some() {
+        aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
+            |waiting| {
+                if waiting {
+                    emit_event(&BridgeEvent::Status {
+                        state: "waiting".into(),
+                        message: "Waiting for you".into(),
+                    });
+                } else {
+                    emit_event(&BridgeEvent::Status {
+                        state: "acting".into(),
+                        message: "Continuing…".into(),
+                    });
+                }
+            },
+        )));
+    } else {
+        aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
+            |waiting| {
+                if waiting {
+                    eprintln!("Waiting for you");
+                }
+            },
+        )));
+    }
     eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
     show(
         initial.state,
@@ -106,7 +133,7 @@ pub async fn run_with_bridge(
     }
     // Drain a command already accepted from stdin or --prompt. Continuous
     // voice input alone must never keep a closed terminal session running.
-    while !eof || pending {
+    while !eof || pending || manually_paused {
         tokio::select! {
             biased;
             event = events.recv() => match event? {
@@ -120,14 +147,9 @@ pub async fn run_with_bridge(
                         if status.state == state {
                             show(state, status.pause_cause, status.error_pause, locale);
                             if bridge.is_some() {
-                                let msg = if status.pause_cause == Some(aries::control::PauseCause::PhysicalTakeover) {
-                                    "Paused - you took over"
-                                } else {
-                                    "Paused"
-                                };
                                 emit_event(&BridgeEvent::Status {
                                     state: "paused".into(),
-                                    message: msg.into(),
+                                    message: "Paused".into(),
                                 });
                             }
                         }
@@ -156,7 +178,12 @@ pub async fn run_with_bridge(
                         }
                         break;
                     }
-                    if state == SessionState::Ready && bridge.is_some() && has_initial_prompt && prompt_started {
+                    if state == SessionState::Ready
+                        && bridge.is_some()
+                        && has_initial_prompt
+                        && prompt_started
+                        && !manually_paused
+                    {
                         emit_event(&BridgeEvent::TaskDone {
                             ok: !failed,
                             message: if failed {
@@ -229,10 +256,38 @@ pub async fn run_with_bridge(
                             }
                         }
                         BridgeCommand::Stop => {
+                            manually_paused = false;
                             b.push_event(OverlayEvent::StopClicked);
                         }
+                        BridgeCommand::Pause => {
+                            manually_paused = true;
+                            let _ = control.pause().await;
+                            emit_event(&BridgeEvent::Status {
+                                state: "paused".into(),
+                                message: "Paused".into(),
+                            });
+                        }
                         BridgeCommand::Resume => {
-                            b.push_event(OverlayEvent::ResumeClicked);
+                            let was_manual_pause = manually_paused;
+                            let _ = control.resume().await;
+                            manually_paused = false;
+                            if was_manual_pause
+                                && let Some(orig) = initial_prompt_text.as_deref()
+                            {
+                                emit_event(&BridgeEvent::Status {
+                                    state: "acting".into(),
+                                    message: "Continuing…".into(),
+                                });
+                                let cont = format!("Continue the paused task: {orig}");
+                                if control.command(cont).await.is_ok() {
+                                    pending = true;
+                                }
+                            } else {
+                                emit_event(&BridgeEvent::Status {
+                                    state: "ready".into(),
+                                    message: "Ready".into(),
+                                });
+                            }
                         }
                         BridgeCommand::Quit => {
                             emit_event(&BridgeEvent::TaskDone {

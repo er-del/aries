@@ -663,21 +663,24 @@ async fn ctrl_alt_s_and_double_esc_stop_in_both_ask_and_full_modes_and_release_i
                 .any(|r| r.outcome == ActionOutcome::Stopped)
         );
 
-        // Test double-Esc within 1.0 s (650 ms gap — verifies new 1000 ms window)
-        let (handle2, inner2, desktop2, _overlay2, _sink2) = start_with_mode(full).await;
+        // Test single physical Esc terminates immediately (no second Esc, no Resume).
+        let (handle2, inner2, desktop2, _overlay2, sink2) = start_with_mode(full).await;
         let _obs2 = handle2.observe(Default::default()).await.unwrap();
-        let before2 = desktop2.release_count();
-        inner2.inject_physical(InputKind::Key {
-            key: "Escape".into(),
-            pressed: true,
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            handle2.status().await.unwrap().state,
-            SessionState::Paused,
-            "Single Esc must pause in full={full}"
+        // Synthetic Esc sent by Aries itself MUST NOT stop the task.
+        inner2.inject(
+            aries::desktop::InputSource::Synthetic,
+            InputKind::Key {
+                key: "Escape".into(),
+                pressed: true,
+            },
         );
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_ne!(
+            handle2.status().await.unwrap().state,
+            SessionState::Terminated,
+            "Synthetic Esc from Aries must NOT terminate in full={full}"
+        );
+        let before2 = desktop2.release_count();
         inner2.inject_physical(InputKind::Key {
             key: "Escape".into(),
             pressed: true,
@@ -686,14 +689,20 @@ async fn ctrl_alt_s_and_double_esc_stop_in_both_ask_and_full_modes_and_release_i
         assert_eq!(
             handle2.status().await.unwrap().state,
             SessionState::Terminated,
-            "Double-Esc within 1.0 s (650 ms) must terminate in full={full}"
+            "Single physical Esc must terminate immediately in full={full}"
         );
         assert!(desktop2.release_count() > before2);
+        assert!(
+            sink2
+                .actions()
+                .iter()
+                .any(|r| r.outcome == ActionOutcome::Stopped)
+        );
     }
 }
 
 #[tokio::test]
-async fn ctrl_alt_s_terminates_after_ctrl_pause_in_both_modes() {
+async fn ctrl_alt_s_terminates_after_ctrl_down_without_pausing() {
     for full in [false, true] {
         let (handle, inner, desktop, _overlay, sink) = start_with_mode(full).await;
         desktop.set_apply_delay(Duration::from_millis(800));
@@ -708,29 +717,18 @@ async fn ctrl_alt_s_terminates_after_ctrl_pause_in_both_modes() {
                 .await;
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
-        // 1. Pressing Ctrl first triggers keyboard takeover and pauses Aries.
+        // 1. Pressing Ctrl first does NOT pause Aries.
         inner.inject_physical(InputKind::Key {
             key: "Key".into(),
             pressed: true,
         });
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_ne!(
             handle.status().await.unwrap().state,
             SessionState::Paused,
-            "Ctrl down before Alt+S must pause Aries in full={full}"
+            "Ctrl down before Alt+S must NOT pause Aries in full={full}"
         );
-        // 2. Pressing Alt while paused keeps Aries paused.
-        inner.inject_physical(InputKind::Key {
-            key: "Key".into(),
-            pressed: true,
-        });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert_eq!(
-            handle.status().await.unwrap().state,
-            SessionState::Paused,
-            "Alt down while paused must remain Paused in full={full}"
-        );
-        // 3. Completing Ctrl+Alt+S must still end the task (Paused -> Terminated).
+        // 2. Completing Ctrl+Alt+S ends the task immediately.
         let before_releases = desktop.release_count();
         inner.inject_physical(InputKind::Key {
             key: "Ctrl+Alt+S".into(),
@@ -740,27 +738,26 @@ async fn ctrl_alt_s_terminates_after_ctrl_pause_in_both_modes() {
         assert_eq!(
             handle.status().await.unwrap().state,
             SessionState::Terminated,
-            "Ctrl+Alt+S must terminate even when Aries is already Paused (full={full})"
+            "Ctrl+Alt+S must terminate in full={full}"
         );
         assert!(
             desktop.release_count() > before_releases,
-            "Ctrl+Alt+S from Paused must still call release_all_inputs()"
+            "Ctrl+Alt+S must call release_all_inputs()"
         );
         assert!(
             sink.actions()
                 .iter()
                 .any(|r| r.outcome == ActionOutcome::Stopped),
-            "Ctrl+Alt+S from Paused must log ActionOutcome::Stopped"
+            "Ctrl+Alt+S must log ActionOutcome::Stopped"
         );
         let _ = task.await;
     }
 }
 
 #[tokio::test]
-async fn physical_mouse_and_keyboard_takeover_pause_in_both_modes() {
+async fn physical_mouse_and_keyboard_never_pause_or_stop_in_both_modes() {
     for full in [false, true] {
-        // 1. Physical left click mid-actuation pauses Aries and releases held inputs.
-        let (handle, inner, desktop, _overlay, sink) = start_with_mode(full).await;
+        let (handle, inner, desktop, _overlay, _sink) = start_with_mode(full).await;
         desktop.set_apply_delay(Duration::from_millis(800));
         let _obs = handle.observe(Default::default()).await.unwrap();
         let handle_bg = handle.clone();
@@ -768,72 +765,30 @@ async fn physical_mouse_and_keyboard_takeover_pause_in_both_modes() {
             let _ = handle_bg
                 .submit(
                     env_for(&handle_bg).await,
-                    Update::Ready(Action::Text("typing while interrupted".into())),
+                    Update::Ready(Action::Text("typing while user interacts".into())),
                 )
                 .await;
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let before = desktop.release_count();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        inner.inject_physical(InputKind::Motion { dx: 120.0, dy: 90.0 });
         inner.inject_physical(InputKind::Button {
             button: MouseButton::Left,
             pressed: true,
             on_overlay: false,
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            handle.status().await.unwrap().state,
-            SessionState::Paused,
-            "Physical click must pause Aries in full={full}"
-        );
-        assert!(
-            desktop.release_count() > before,
-            "Physical click takeover must release held inputs in full={full}"
-        );
-        assert!(
-            sink.actions()
-                .iter()
-                .any(|r| r.outcome == ActionOutcome::Takeover)
-        );
-        handle.stop().await.unwrap();
-        let _ = task.await;
-
-        // 2. Physical key press mid-actuation pauses Aries and releases held inputs.
-        let (handle2, inner2, desktop2, _overlay2, sink2) = start_with_mode(full).await;
-        desktop2.set_apply_delay(Duration::from_millis(800));
-        let _obs2 = handle2.observe(Default::default()).await.unwrap();
-        let handle2_bg = handle2.clone();
-        let task2 = tokio::spawn(async move {
-            let _ = handle2_bg
-                .submit(
-                    env_for(&handle2_bg).await,
-                    Update::Ready(Action::Text("typing while key pressed".into())),
-                )
-                .await;
-        });
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let before2 = desktop2.release_count();
-        inner2.inject_physical(InputKind::Key {
+        inner.inject_physical(InputKind::Scroll { delta: -3 });
+        inner.inject_physical(InputKind::Key {
             key: "Key".into(),
             pressed: true,
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_eq!(
-            handle2.status().await.unwrap().state,
-            SessionState::Paused,
-            "Physical key press must pause Aries in full={full}"
-        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let state = handle.status().await.unwrap().state;
         assert!(
-            desktop2.release_count() > before2,
-            "Physical key takeover must release held inputs in full={full}"
+            !matches!(state, SessionState::Paused | SessionState::Terminated),
+            "User mouse/click/scroll/typing must NEVER pause or stop Aries in full={full}, got {state:?}"
         );
-        assert!(
-            sink2
-                .actions()
-                .iter()
-                .any(|r| r.outcome == ActionOutcome::Takeover)
-        );
-        handle2.stop().await.unwrap();
-        let _ = task2.await;
+        handle.stop().await.unwrap();
+        let _ = task.await;
     }
 }
 

@@ -456,6 +456,83 @@ fn browser(name: &str) -> Option<(&'static str, &'static [&'static str])> {
     }
 }
 
+/// How to open a fresh blank surface inside an already-open app window without
+/// replacing or overwriting the user's current tab or document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewSurfaceKind {
+    /// Open a new browser tab (`Ctrl+T`).
+    NewTab,
+    /// Open a new terminal tab (`Ctrl+Shift+T`).
+    NewTerminalTab,
+    /// Open a new blank document or editor tab (`Ctrl+N`).
+    NewDocument,
+}
+
+/// Return true if `exe` is a known desktop web browser executable.
+pub fn is_browser_exe(exe: &str) -> bool {
+    matches!(
+        exe.to_ascii_lowercase().as_str(),
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe"
+    )
+}
+
+/// Return the safe shortcut for opening a new tab/document inside an already-open
+/// app window without overwriting the user's existing work.
+pub fn new_surface_kind(exe: &str) -> Option<NewSurfaceKind> {
+    let lower = exe.to_ascii_lowercase();
+    if is_browser_exe(&lower) {
+        Some(NewSurfaceKind::NewTab)
+    } else if lower == "windowsterminal.exe" {
+        Some(NewSurfaceKind::NewTerminalTab)
+    } else if matches!(
+        lower.as_str(),
+        "notepad.exe"
+            | "notepad++.exe"
+            | "wordpad.exe"
+            | "winword.exe"
+            | "excel.exe"
+            | "powerpnt.exe"
+            | "soffice.bin"
+            | "swriter.exe"
+            | "code.exe"
+            | "typora.exe"
+    ) {
+        Some(NewSurfaceKind::NewDocument)
+    } else {
+        None
+    }
+}
+
+/// Resolve a launch target name or executable path to its normalized executable filename.
+pub fn resolve_target_exe(target: &str) -> Option<String> {
+    match app_target(target).ok()? {
+        AppTarget::Executable(path) => executable_basename(path),
+        AppTarget::Name(name) => executable_name(name),
+    }
+}
+
+/// Pick the most recently used open window matching `target_exe`.
+/// `EnumWindows` yields visible top-level windows in Z-order (most recent first).
+pub fn pick_most_recent_window<'a>(
+    windows: &'a [FocusCandidate],
+    target_exe: &str,
+) -> Option<&'a FocusCandidate> {
+    windows.iter().find(|w| {
+        w.app
+            .as_deref()
+            .is_some_and(|app| app.eq_ignore_ascii_case(target_exe))
+    })
+}
+
+/// Pick the most recently used open browser window, preferring Chrome if open.
+pub fn pick_most_recent_browser_window(windows: &[FocusCandidate]) -> Option<&FocusCandidate> {
+    pick_most_recent_window(windows, "chrome.exe").or_else(|| {
+        windows
+            .iter()
+            .find(|w| w.app.as_deref().is_some_and(is_browser_exe))
+    })
+}
+
 /// Standard per-user and machine installations can be absent from App Paths.
 pub fn installed_browser(name: &str, roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     let (exe, folders) = browser(name)?;
@@ -946,5 +1023,60 @@ mod tests {
         assert_eq!(start_app("EDITOR", &apps), Some("One!App"));
         assert_eq!(start_app("pho", &apps), None);
         assert_eq!(start_app("missing", &apps), None);
+    }
+
+    #[test]
+    fn smarter_open_app_reuse_and_new_surface_shortcuts() {
+        assert_eq!(new_surface_kind("chrome.exe"), Some(NewSurfaceKind::NewTab));
+        assert_eq!(new_surface_kind("msedge.exe"), Some(NewSurfaceKind::NewTab));
+        assert_eq!(new_surface_kind("firefox.exe"), Some(NewSurfaceKind::NewTab));
+        assert_eq!(
+            new_surface_kind("WindowsTerminal.exe"),
+            Some(NewSurfaceKind::NewTerminalTab)
+        );
+        assert_eq!(
+            new_surface_kind("notepad.exe"),
+            Some(NewSurfaceKind::NewDocument)
+        );
+        assert_eq!(new_surface_kind("WINWORD.EXE"), Some(NewSurfaceKind::NewDocument));
+        assert_eq!(new_surface_kind("calc.exe"), None);
+
+        let windows = vec![
+            FocusCandidate {
+                id: "0x1".into(),
+                title: "Inbox - Edge".into(),
+                app: Some("msedge.exe".into()),
+                class: Some("Chrome_WidgetWin_1".into()),
+            },
+            FocusCandidate {
+                id: "0x2".into(),
+                title: "Docs - Google Chrome".into(),
+                app: Some("chrome.exe".into()),
+                class: Some("Chrome_WidgetWin_1".into()),
+            },
+            FocusCandidate {
+                id: "0x3".into(),
+                title: "Older Tab - Google Chrome".into(),
+                app: Some("chrome.exe".into()),
+                class: Some("Chrome_WidgetWin_1".into()),
+            },
+        ];
+        // Z-order first matching Chrome window is selected (most recently used).
+        assert_eq!(
+            pick_most_recent_window(&windows, "chrome.exe").map(|w| w.id.as_str()),
+            Some("0x2")
+        );
+        // Prefers Chrome if open even when Edge is higher in Z-order.
+        assert_eq!(
+            pick_most_recent_browser_window(&windows).map(|w| w.id.as_str()),
+            Some("0x2")
+        );
+        // Falls back to Edge when Chrome is closed.
+        assert_eq!(
+            pick_most_recent_browser_window(&windows[..1]).map(|w| w.id.as_str()),
+            Some("0x1")
+        );
+        // Returns None when no browser is open.
+        assert!(pick_most_recent_browser_window(&[]).is_none());
     }
 }

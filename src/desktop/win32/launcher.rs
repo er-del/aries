@@ -12,16 +12,132 @@ use std::{
 
 use tokio::{process::Command, sync::OnceCell};
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::{
+    Input::KeyboardAndMouse::{VK_CONTROL, VK_RETURN, VK_SHIFT},
+    WindowsAndMessaging::SW_SHOWNORMAL,
+};
 
 use super::{
-    DesktopError,
+    DesktopError, focus, input,
     win32_plan::{
-        AppTarget, StartApp, app_target, executable, installed_browser, resolve_start_app,
-        shell_worker, start_path, web_url,
+        AppTarget, NewSurfaceKind, StartApp, app_target, executable, installed_browser,
+        new_surface_kind, pick_most_recent_browser_window, pick_most_recent_window,
+        resolve_start_app, resolve_target_exe, shell_worker, start_path, web_url,
     },
 };
 use crate::control::DispatchDisposition;
+
+fn open_new_surface_in_window(hwnd_id: &str, exe: &str) -> Result<(), DesktopError> {
+    let Some(kind) = new_surface_kind(exe) else {
+        return Ok(());
+    };
+    let focused = focus::foreground_identity()
+        .is_some_and(|(_, live)| live.id.eq_ignore_ascii_case(hwnd_id) && !focus::is_own_window_id(&live.id));
+    if !focused {
+        return Ok(());
+    }
+    let chord: &[u16] = match kind {
+        NewSurfaceKind::NewTab => &[VK_CONTROL, b'T' as u16],
+        NewSurfaceKind::NewTerminalTab => &[VK_CONTROL, VK_SHIFT, b'T' as u16],
+        NewSurfaceKind::NewDocument => &[VK_CONTROL, b'N' as u16],
+    };
+    input::send_vk_chord(chord)
+}
+
+fn reuse_open_app_if_present(target: &str) -> Result<bool, DesktopError> {
+    let Some(exe) = resolve_target_exe(target) else {
+        return Ok(false);
+    };
+    let Ok(windows) = focus::find_open_windows() else {
+        return Ok(false);
+    };
+    let Some(existing) = pick_most_recent_window(&windows, &exe) else {
+        return Ok(false);
+    };
+    let id = existing.id.clone();
+    if focus::is_own_window_id(&id) {
+        return Ok(false);
+    }
+    if !focus::restore_and_focus_sync(&id)? {
+        return Ok(false);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    open_new_surface_in_window(&id, &exe)?;
+    Ok(true)
+}
+
+fn reuse_open_browser_for_url(url: &str, cancel: &CancellationToken) -> Result<bool, DesktopError> {
+    let Ok(windows) = focus::find_open_windows() else {
+        return Ok(false);
+    };
+    let Some(existing) = pick_most_recent_browser_window(&windows) else {
+        return Ok(false);
+    };
+    let id = existing.id.clone();
+    let exe = existing.app.clone().unwrap_or_default();
+    if focus::is_own_window_id(&id) || !is_safe_browser_reuse(&exe) {
+        return Ok(false);
+    }
+    if !focus::restore_and_focus_sync(&id)? {
+        return Ok(false);
+    }
+    if cancel.is_cancelled() {
+        return Err(DesktopError::Cancelled);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    // Verify the browser window is still focused before opening a new tab.
+    let is_target_focused = || {
+        focus::foreground_identity()
+            .is_some_and(|(_, live)| live.id.eq_ignore_ascii_case(&id) && !focus::is_own_window_id(&live.id))
+    };
+    if !is_target_focused() {
+        return Ok(false);
+    }
+    // Open a NEW TAB so the user's current tab is never replaced or closed.
+    input::send_vk_chord(&[VK_CONTROL, b'T' as u16])?;
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    if cancel.is_cancelled() {
+        return Err(DesktopError::Cancelled);
+    }
+    // Wait briefly if the user started typing or switched away before typing the URL.
+    let wait_until_safe = || -> Result<(), DesktopError> {
+        let mut notified = false;
+        loop {
+            if cancel.is_cancelled() {
+                if notified {
+                    crate::control::physical_gate::set_waiting_for_user(false);
+                }
+                return Err(DesktopError::Cancelled);
+            }
+            let user_typing = crate::control::physical_gate::is_user_typing_within(
+                crate::control::physical_gate::USER_TYPING_QUIET_MS,
+            );
+            if is_target_focused() && !user_typing {
+                if notified {
+                    crate::control::physical_gate::set_waiting_for_user(false);
+                }
+                return Ok(());
+            }
+            if !notified {
+                notified = true;
+                crate::control::physical_gate::set_waiting_for_user(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    for ch in url.chars() {
+        wait_until_safe()?;
+        input::type_char(ch)?;
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    wait_until_safe()?;
+    input::send_vk_chord(&[VK_RETURN])?;
+    Ok(true)
+}
+
+fn is_safe_browser_reuse(exe: &str) -> bool {
+    super::win32_plan::is_browser_exe(exe)
+}
 
 pub(super) struct Launcher {
     search: Vec<PathBuf>,
@@ -40,6 +156,17 @@ pub(super) async fn dispatch_url(
     cancel: CancellationToken,
 ) -> Result<DispatchDisposition, DesktopError> {
     let url = web_url(url)?;
+    let url_reuse = url.clone();
+    let cancel_reuse = cancel.clone();
+    let reused = tokio::task::spawn_blocking(move || reuse_open_browser_for_url(&url_reuse, &cancel_reuse))
+        .await
+        .map_err(|e| DesktopError::Backend(e.to_string()))?;
+    match reused {
+        Ok(true) => return Ok(DispatchDisposition::Dispatched),
+        Err(DesktopError::Cancelled) => return Err(DesktopError::Cancelled),
+        Err(e) => return Err(e),
+        Ok(false) => {}
+    }
     shell_worker(cancel, move |ready| {
         shell_execute(Destination::Url(url), ready)
     })
@@ -67,6 +194,13 @@ impl Launcher {
     pub(super) async fn launch(&self, target: &str) -> Result<(), DesktopError> {
         let missing =
             || DesktopError::Unavailable(format!("Cannot resolve application {target:?}"));
+        let reuse_target = target.to_owned();
+        let reused = tokio::task::spawn_blocking(move || reuse_open_app_if_present(&reuse_target))
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))?;
+        if reused? {
+            return Ok(());
+        }
         let destination =
             match app_target(target)? {
                 AppTarget::Executable(path) => {

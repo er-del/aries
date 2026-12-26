@@ -1074,7 +1074,7 @@ mod win32_impl {
 
             let glow = if self.full_mode || matches!(self.state, SurfaceState::Failed | SurfaceState::Stopped) {
                 (0xdc, 0x26, 0x26, 86)
-            } else if matches!(self.state, SurfaceState::WaitingConfirmation | SurfaceState::Paused) {
+            } else if matches!(self.state, SurfaceState::WaitingConfirmation | SurfaceState::WaitingForUser | SurfaceState::Paused) {
                 (0xd9, 0x77, 0x06, 80)
             } else if self.state == SurfaceState::Done {
                 (0x16, 0xa3, 0x4a, 74)
@@ -1091,7 +1091,7 @@ mod win32_impl {
             let is_orb_like = self.morph < 0.25;
             let edge = if self.full_mode || self.state == SurfaceState::Failed {
                 rgba(0xef, 0x44, 0x44, 0xd4)
-            } else if matches!(self.state, SurfaceState::WaitingConfirmation | SurfaceState::Paused) {
+            } else if matches!(self.state, SurfaceState::WaitingConfirmation | SurfaceState::WaitingForUser | SurfaceState::Paused) {
                 rgba(0xf5, 0x9e, 0x0b, 0xcc)
             } else if self.state == SurfaceState::Done {
                 rgba(0x22, 0xc5, 0x5e, 0xc4)
@@ -1137,7 +1137,7 @@ mod win32_impl {
                         rgba(0xef, 0x44, 0x44, 0xff)
                     } else if self.state == SurfaceState::Done {
                         rgba(0x22, 0xc5, 0x5e, 0xff)
-                    } else if matches!(self.state, SurfaceState::Paused | SurfaceState::WaitingConfirmation) {
+                    } else if matches!(self.state, SurfaceState::Paused | SurfaceState::WaitingForUser | SurfaceState::WaitingConfirmation) {
                         rgba(0xf5, 0x9e, 0x0b, 0xff)
                     } else {
                         rgba(0x4c, 0xc2, 0xff, 0xff)
@@ -1215,6 +1215,7 @@ mod win32_impl {
                         SurfaceState::Planning
                             | SurfaceState::Acting
                             | SurfaceState::WaitingConfirmation
+                            | SurfaceState::WaitingForUser
                             | SurfaceState::Paused
                             | SurfaceState::Failed
                     );
@@ -1653,6 +1654,7 @@ mod win32_impl {
                         state,
                         SurfaceState::Failed
                             | SurfaceState::WaitingConfirmation
+                            | SurfaceState::WaitingForUser
                             | SurfaceState::Paused
                     ) && st.form == SurfaceForm::Orb
                     {
@@ -1892,6 +1894,7 @@ mod win32_impl {
                                 st.state,
                                 SurfaceState::Planning
                                     | SurfaceState::Acting
+                                    | SurfaceState::WaitingForUser
                                     | SurfaceState::Paused
                                     | SurfaceState::WaitingConfirmation
                             ) {
@@ -2068,6 +2071,11 @@ mod win32_impl {
                     let _ = ready_tx.send(None);
                     return;
                 }
+                SetPropW(
+                    hwnd,
+                    crate::desktop::win32::PILL_PROPERTY,
+                    1usize as windows_sys::Win32::Foundation::HANDLE,
+                );
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_VAL);
                 let _ = ready_tx.send(Some(hwnd as isize));
 

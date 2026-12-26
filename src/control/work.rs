@@ -512,6 +512,59 @@ impl Work {
                 guard.record(du);
             }
         }
+        let is_win32_live = self
+            .desktop
+            .capabilities()
+            .intervention
+            .is_some_and(|i| i.source == InterventionSource::Win32LowLevelHook);
+        if is_win32_live && dispatch_update.is_some() {
+            struct WaitReset<'a>(&'a dyn Overlay);
+            impl Drop for WaitReset<'_> {
+                fn drop(&mut self) {
+                    physical_gate::set_waiting_for_user(false);
+                    self.0.set_waiting_for_user(false);
+                }
+            }
+            let expected_id = frame.active_window.as_ref().map(|w| w.id.clone());
+            let mut notified = false;
+            let mut _reset: Option<WaitReset<'_>> = None;
+            loop {
+                let user_typing = physical_gate::is_user_typing_within(
+                    physical_gate::USER_TYPING_QUIET_MS,
+                );
+                let live_wrong_window = expected_id.as_deref().is_some_and(|exp| {
+                    #[cfg(windows)]
+                    {
+                        crate::desktop::win32::foreground_identity().is_some_and(|(_, live)| {
+                            !live.id.eq_ignore_ascii_case(exp)
+                                || crate::desktop::win32::is_own_window_id(&live.id)
+                        })
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = exp;
+                        false
+                    }
+                });
+                if !user_typing && !live_wrong_window {
+                    if notified {
+                        drop(_reset.take());
+                    }
+                    break;
+                }
+                if !notified {
+                    notified = true;
+                    _reset = Some(WaitReset(self.overlay.as_ref()));
+                    physical_gate::set_waiting_for_user(true);
+                    self.overlay.set_waiting_for_user(true);
+                }
+                self.wait(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    Ok::<_, DesktopError>(())
+                })
+                .await?;
+            }
+        }
         let action = self.desktop.apply_paced(
             id,
             primitive,

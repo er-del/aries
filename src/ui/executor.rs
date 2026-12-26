@@ -39,6 +39,18 @@ use crate::{
 
 use super::is_own_hotkey_chord;
 
+static MANUAL_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Set or clear manual pause state for instant typing commands.
+pub fn set_manual_paused(paused: bool) {
+    MANUAL_PAUSED.store(paused, Ordering::Release);
+}
+
+/// Return true while a user-initiated manual pause is active.
+pub fn is_manual_paused() -> bool {
+    MANUAL_PAUSED.load(Ordering::Acquire)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
     Done { title: String, detail: String, model_calls: u32 },
@@ -578,14 +590,41 @@ fn dispatch_instant_win32(
             ))
         }
         Intent::Type { text } => {
-            let _ = restore_foreground(target_hwnd)?;
+            let target = restore_foreground(target_hwnd)?;
+            let target_raw = target as windows_sys::Win32::Foundation::HWND;
             for ch in text.chars() {
-                if stop_flag.load(Ordering::Acquire) {
-                    return Err("Stopped during typing".into());
+                loop {
+                    if stop_flag.load(Ordering::Acquire) {
+                        crate::control::physical_gate::set_waiting_for_user(false);
+                        return Err("Stopped during typing".into());
+                    }
+                    unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::{
+                            GetForegroundWindow, IsWindow,
+                        };
+                        if IsWindow(target_raw) == 0 {
+                            crate::control::physical_gate::set_waiting_for_user(false);
+                            return Err("The target window was closed while typing.".into());
+                        }
+                        let fg = GetForegroundWindow();
+                        let wrong_win = fg != target_raw || is_own_window_raw(fg as isize);
+                        let user_typing = crate::control::physical_gate::is_user_typing_within(
+                            crate::control::physical_gate::USER_TYPING_QUIET_MS,
+                        );
+                        if is_manual_paused() || wrong_win || user_typing {
+                            if !is_manual_paused() {
+                                crate::control::physical_gate::set_waiting_for_user(true);
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        crate::control::physical_gate::set_waiting_for_user(false);
+                        break;
+                    }
                 }
                 crate::desktop::win32::type_char(ch)
                     .map_err(|e| format!("Typing failed: {e}"))?;
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(15));
             }
             Ok((
                 "type",

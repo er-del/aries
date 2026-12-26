@@ -302,3 +302,41 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
   - Live 3 s `TakeoverAutoResume` after mouse takeover, live single-`Esc` pause inside the Pill, live `open_url` → `launch_app("Notepad")` re-run, and live formatted multi-paragraph essay check after the `\n` → `VK_RETURN` fix.
   - Human-only checks from [docs/QA.md](docs/QA.md): `Enable Full…` / `Allow once` physical-input checks, `Models` key Save/Remove/Test, `Memory` JSON CRUD, `Activity` filters, `Setup` wizard, tray menu, `150%` Windows DPI scaling, and repeat UI-memory action after moving a window.
 - **Phase 5 complete. Ready to begin Phase 6.**
+
+## Phase 5.4: Multitasking without auto-pause, working Resume, smarter open-app reuse — DONE (live test pending "go")
+
+### Root causes found
+1. **Aries paused when using the PC:** `ControlConfig::from(&ControlSettings)` forced `pause_on_user_input: true`, and `Owner::input()` paused on physical mouse motion (>6 px), clicks, scroll, and key presses in both `aries run` and the Pill's child runner. Pressing `Ctrl` on the way to `Ctrl+Alt+S` paused immediately, single `Esc` only paused (requiring double-`Esc`), and the 3 s `takeover_resume_at` timer stayed stuck paused whenever the window changed or pointer was on Aries.
+2. **Resume button did nothing:**
+   - In [src/ui/app.rs](src/ui/app.rs), `SurfaceEvent::Resume` and `PanelAction::Resume` never sent `BridgeCommand::Resume` to the child runner (only changed Pill text to `Ready`), and `PanelAction::Pause` called `tstop_tray()` which killed the task instead of pausing it.
+   - In [src/ui/surface_win32.rs](src/ui/surface_win32.rs), `PILL_PROPERTY` was never set, so `input.rs` marked Pill clicks as `on_overlay: false`, causing clicks on Resume to re-trigger takeover/push the timer forward.
+   - In [src/interactive.rs](src/interactive.rs), `Paused -> Ready` on resume triggered `TaskDone` and exited the bridged child runner.
+
+### Fixes implemented (replaces earlier Skydive takeover instruction; recorded in [ARIES_PROMPT.md](ARIES_PROMPT.md))
+- **No pause on mouse/keyboard ([src/control/owner/intervention.rs](src/control/owner/intervention.rs), [src/config/mod.rs](src/config/mod.rs), [src/control/mod.rs](src/control/mod.rs)):** mouse movement, clicks, scrolling, and typing never pause or stop a task (even if a saved config still has `pause_on_user_input = true`). Removed 3 s `takeover_resume_at` / `takeover_prev_window` auto-resume and dead `MotionRing`.
+- **Single-press stop ([src/control/owner/intervention.rs](src/control/owner/intervention.rs), [src/ui/app.rs](src/ui/app.rs), [src/ui/surface_win32.rs](src/ui/surface_win32.rs)):** Stop button, one physical press of `Esc`, or `Ctrl+Alt+S` ends the task immediately (no Resume needed). Synthetic keys (`INPUT_MARKER` / `InputSource::Synthetic`) sent by Aries itself never count. `Ctrl+Alt+Space` opens the Pill without stopping active tasks.
+- **"Waiting for you" guard ([src/control/physical_gate.rs](src/control/physical_gate.rs), [src/control/work.rs](src/control/work.rs), [src/desktop/win32.rs](src/desktop/win32.rs), [src/ui/executor.rs](src/ui/executor.rs), [src/ui/mod.rs](src/ui/mod.rs), [src/ui/state.rs](src/ui/state.rs)):** never types or clicks into the wrong window; waits while the user is typing (`1200 ms` quiet window) or switched away, shows `"Waiting for you"` (no Resume button), and continues automatically when safe. Confirmations, password protection, and own-window blocking remain enforced.
+- **Working Pause/Resume ([src/overlay/bridge.rs](src/overlay/bridge.rs), [src/interactive.rs](src/interactive.rs), [src/ui/app.rs](src/ui/app.rs), [src/ui/surface_win32.rs](src/ui/surface_win32.rs)):** added `BridgeCommand::Pause`, wired tray `Pause` / `Resume` and Pill `Resume` to the bridged child process without killing or exiting on `Paused -> Ready`, set `PILL_PROPERTY` on `surface_win32`, and kept Resume visible only on manual `Paused`.
+- **Smarter open-app reuse ([src/desktop/win32/plan.rs](src/desktop/win32/plan.rs), [src/desktop/win32/focus.rs](src/desktop/win32/focus.rs), [src/desktop/win32/launcher.rs](src/desktop/win32/launcher.rs), [src/control/native.rs](src/control/native.rs), [src/models/exchange/interactive.rs](src/models/exchange/interactive.rs)):** checks open windows before launching anything (instant commands, saved memory, and model tasks). If Chrome (or another browser) is open, restores and focuses the last-used window (preferring Chrome) and opens a new tab (`Ctrl+T`) without starting Chrome again, replacing the current tab, or closing tabs. Editors/docs (`notepad.exe`, Office, VS Code, etc.) reuse the window with `Ctrl+N`; Windows Terminal uses `Ctrl+Shift+T`. If closed, launches once. `reconcile_foreground` reuses the top Z-order window instead of failing when multiple windows exist.
+- **UI copy updated:** [ui/main_window.slint](ui/main_window.slint) and [ui/setup_wizard.slint](ui/setup_wizard.slint) reflect multitasking safety and single-`Esc` stop.
+
+### Tests & verification
+- Unit tests (`cargo test --lib -- control::physical_gate desktop::win32::plan overlay::bridge ui:: desktop::win32::focus desktop::win32::input`) → **52 passed, 1 ignored, 0 failed** (`3.39s`).
+- `cargo test --test phase4_permissions_suite` → **12/12 passed** (`6.10s`) — includes `physical_mouse_and_keyboard_never_pause_or_stop_in_both_modes`, `ctrl_alt_s_terminates_after_ctrl_down_without_pausing`, and synthetic-`Esc` ignored check.
+- `cargo test --test authority_suite --no-fail-fast` → **37/37 passed** (plus 3 subprocess checks, `0.63s`) — updated 8 legacy takeover/double-`Esc` assertions while preserving every held-input release, `ReleasePending`, epoch revocation, and `release_reconciled` assertion.
+- `cargo test --test block_suite --no-fail-fast` → **23/23 passed** (`0.11s`) — updated `escape_drains_the_current_step_and_reports_only_applied_input` to expect `Terminated`.
+- `cargo test --test compound_stress_suite --no-fail-fast` → **6/6 passed, 1 ignored** (`44.62s`, including `compound_stress_matrix` warn + trace). Confirmed `StreamDrop` was already passing — `Saturated` was the next cycle timing out because `Desktop::takeover()` sent key `'a'` instead of `Escape`.
+- `cargo clippy --all-targets -- -D warnings` → **No issues found**.
+- `cargo build --release` → **0 errors, 0 warnings** (`7m 23s`).
+
+### Still failing (honest list)
+- **`control_suite`** (stopped during full run because two legacy tests spin waiting for `Paused`): `m1::motion_restarts_at_review_acceptance_even_with_the_card_visible` and `m1::physical_key_at_1950_ms_after_start_and_resume_has_no_grace`, plus ~20 legacy motion-deadband / takeover-pause assertions (`double_escape_ignores_synthetic_keys_and_escapes_outside_the_window`, `slow_motion_crosses_the_deadband_only_on_net_displacement`, `motion_*`, `keyboard_takeover_preempts_a_stalled_canvas_update`, `begin_edit_releases_before_focus_and_locks_execution_until_submit_or_resume`, `brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue`, `cancellation_paths_discard_reviews_including_clicks_outside_the_hud`, `review_scroll_requires_a_physical_current_presentation_hit`, etc.). Left untouched because user asked to stop and only fix `authority_suite`, `block_suite`, and `compound_stress_suite` before running clippy/release/reporting.
+- Full `cargo test --no-fail-fast` did not complete past `control_suite` due to those two spinning legacy tests.
+
+### Untested live (waiting for user `"go"`)
+- Live long typing task (user moving mouse, clicking, scrolling, typing, switching windows, verifying `"Waiting for you"` + auto-continue, and pressing `Esc` once to stop).
+- Live web task with Chrome already open (reuses last-used window + opens new tab without replacing/closing tabs) and again with Chrome closed (launches once).
+- Live Tray manual `Pause` → Pill/Tray `Resume` continuation.
+
+### Note
+- Uncommitted `assets/`, `docs/screenshots/`, and `tests/fixtures/surface/*` / `tests/surface_loopback_suite.rs` edits were left completely unchanged.

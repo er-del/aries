@@ -522,6 +522,7 @@ impl InputEvent {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn interval_since(&self, earlier: &Self) -> Option<std::time::Duration> {
         match (self.server_time_ms, earlier.server_time_ms) {
             (Some(now), Some(then)) => Some(std::time::Duration::from_millis(
