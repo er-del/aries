@@ -1,7 +1,10 @@
 //! Retained HUD surface snapshot and capture exclusion state.
 //! Never affects `WDA_EXCLUDEFROMCAPTURE` or AI/MCP/review observations.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use tiny_skia::Pixmap;
 
@@ -68,6 +71,29 @@ static HUD: Mutex<State> = Mutex::new(State {
     aries_cursor: None,
     highlight: None,
 });
+
+static CURSOR_MOTION_TRAILS: AtomicBool = AtomicBool::new(true);
+static CURSOR_GLIDE_MS: AtomicU64 = AtomicU64::new(60);
+
+/// Enable or disable the tapered ice-blue cursor ribbon trail.
+pub fn set_cursor_motion_trails(enabled: bool) {
+    CURSOR_MOTION_TRAILS.store(enabled, Ordering::Release);
+}
+
+/// Return whether cursor motion trails are enabled (default: true).
+pub fn cursor_motion_trails_enabled() -> bool {
+    CURSOR_MOTION_TRAILS.load(Ordering::Acquire)
+}
+
+/// Set the cursor glide duration in milliseconds (0 = Instant, 60 = Fast, 120 = Smooth).
+pub fn set_cursor_glide_ms(ms: u64) {
+    CURSOR_GLIDE_MS.store(ms.min(500), Ordering::Release);
+}
+
+/// Return the active cursor glide duration in milliseconds.
+pub fn cursor_glide_ms() -> u64 {
+    CURSOR_GLIDE_MS.load(Ordering::Acquire)
+}
 
 /// Publish or hide the click-through highlight box showing where Aries will act.
 pub fn set_action_highlight(highlight: Option<ActionHighlight>) {

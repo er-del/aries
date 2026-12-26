@@ -1,0 +1,210 @@
+import { Theme } from "theme.slint";
+
+/// Cancelable "Ask First" action button matching the Aries launch film theme.
+/// - Idle: cobalt blue (#247BCB) pill button.
+/// - Pending: deep blue (#084886) radial progress ring starting at 12 o'clock (-90deg),
+///   sweeping smoothly over `hold-ms` (default: 2250 ms) at ~60 fps, with an anchored
+///   ink-dark (#0E1A2B) floating tooltip + ice-blue (#B9DBFF) border & downward notch.
+/// - Pressing Esc or clicking again immediately aborts and emits `cancelled()`.
+/// - `confirmed()` fires strictly once progress reaches 100% uninterrupted.
+export component ConfirmSendButton inherits Rectangle {
+    in property <string> label: "Send";
+    in property <string> prompt: "Send this?";
+    in property <bool> timer-enabled: true;
+    in property <int> hold-ms: 2250;
+    in property <bool> enabled-btn: true;
+    in-out property <bool> pending: false;
+    in-out property <float> progress: 0.0;
+    in-out property <string> announcement: "";
+
+    callback start-requested();
+    callback confirmed();
+    callback cancelled();
+
+    width: 112px;
+    height: 36px;
+
+    public function begin-countdown() {
+        root.progress = 0.0;
+        root.pending = true;
+        root.announcement = root.prompt + " Press Escape or click Cancel to abort.";
+    }
+
+    public function abort-countdown(reason: string) {
+        if (root.pending) {
+            root.pending = false;
+            root.progress = 0.0;
+            root.announcement = reason == "" ? "Action cancelled." : reason;
+            root.cancelled();
+        }
+    }
+
+    public function take-focus() {
+        fs.focus();
+    }
+
+    // 60 fps radial ring sweep (respects reduce-motion while preserving delay).
+    ring-timer := Timer {
+        interval: 16ms;
+        running: root.pending;
+        triggered => {
+            if (!root.pending) {
+                return;
+            }
+            if (root.progress + (16.0 / max(500, root.hold-ms)) >= 1.0) {
+                root.pending = false;
+                root.progress = 0.0;
+                root.announcement = "Action confirmed.";
+                root.confirmed();
+            } else {
+                root.progress = root.progress + (16.0 / max(500, root.hold-ms));
+            }
+        }
+    }
+
+    // Floating dark confirmation tooltip directly above the button with downward notch.
+    if (root.pending): Rectangle {
+        y: -50px;
+        x: (root.width - self.width) / 2;
+        width: tip-row.preferred-width + 24px;
+        height: 34px;
+        border-radius: 10px;
+        background: Theme.film-ink;
+        border-width: 1px;
+        border-color: Theme.film-ice-border;
+        accessible-role: text;
+        accessible-label: root.announcement;
+
+        tip-row := HorizontalLayout {
+            x: 12px;
+            y: 0px;
+            height: parent.height;
+            spacing: 8px;
+            alignment: center;
+            Text {
+                text: root.prompt;
+                color: Theme.film-cloud;
+                font-family: Theme.font-family;
+                font-size: 12px;
+                font-weight: 500;
+                vertical-alignment: center;
+            }
+            Text {
+                text: "Esc";
+                color: Theme.film-ice;
+                opacity: 0.85;
+                font-family: "Consolas";
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+
+        // Downward notch pointing at the button.
+        Path {
+            width: 12px;
+            height: 6px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 1px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 12;
+            viewbox-height: 6;
+            fill: Theme.film-ink;
+            MoveTo { x: 0; y: 0; }
+            LineTo { x: 12; y: 0; }
+            LineTo { x: 6; y: 6; }
+            Close {}
+        }
+    }
+
+    // Deep-blue radial progress ring starting at 12 o'clock (-90deg), sweeping clockwise.
+    if (root.pending && !Theme.reduce-motion): Path {
+        width: 96px;
+        height: 96px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 96;
+        viewbox-height: 96;
+        fill: transparent;
+        stroke: Theme.film-deep;
+        stroke-width: 5px;
+        stroke-line-cap: round;
+        MoveTo { x: 48; y: 6; }
+        ArcTo {
+            radius-x: 42;
+            radius-y: 42;
+            x-rotation: 0;
+            large-arc: root.progress > 0.5;
+            sweep: true;
+            x: 48 + 42 * cos(-90deg + min(0.999, root.progress) * 359.9deg);
+            y: 48 + 42 * sin(-90deg + min(0.999, root.progress) * 359.9deg);
+        }
+    }
+
+    // Pill button (cobalt blue idle -> deep blue Cancel while pending).
+    Rectangle {
+        width: root.width;
+        height: root.height;
+        border-radius: Theme.radius-pill;
+        opacity: root.enabled-btn ? 1.0 : 0.5;
+        background: root.pending
+            ? Theme.film-deep
+            : (ta.has-hover && root.enabled-btn ? Theme.film-cobalt-hover : Theme.film-cobalt);
+        border-width: fs.has-focus ? 2px : 0px;
+        border-color: Theme.film-ice;
+        animate background { duration: Theme.anim-fast; }
+
+        accessible-role: button;
+        accessible-label: root.pending ? "Cancel" : root.label;
+
+        Text {
+            text: root.pending ? "Cancel" : root.label;
+            color: Theme.film-cloud;
+            font-family: Theme.font-family;
+            font-size: Theme.font-sm;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        fs := FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Escape && root.pending) {
+                    root.abort-countdown("Action cancelled (Escape).");
+                    return accept;
+                }
+                if (root.enabled-btn && (e.text == Key.Return || e.text == " ")) {
+                    if (root.pending) {
+                        root.abort-countdown("Action cancelled.");
+                    } else if (root.timer-enabled) {
+                        root.start-requested();
+                    } else {
+                        root.confirmed();
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        ta := TouchArea {
+            mouse-cursor: root.enabled-btn ? pointer : default;
+            clicked => {
+                if (!root.enabled-btn) {
+                    return;
+                }
+                if (root.pending) {
+                    root.abort-countdown("Action cancelled.");
+                } else if (root.timer-enabled) {
+                    root.start-requested();
+                } else {
+                    root.confirmed();
+                }
+            }
+        }
+    }
+
+    forward-focus: fs;
+}

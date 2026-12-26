@@ -687,7 +687,20 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     ui.set_mouse_pauses(prefs.lock().unwrap().mouse_pauses);
     ui.set_keyboard_pauses(prefs.lock().unwrap().keyboard_pauses);
     ui.set_custom_instructions(prefs.lock().unwrap().custom_instructions.as_str().into());
-    ui.set_cursor_speed_label(prefs.lock().unwrap().cursor_speed.label().into());
+    let (init_cursor_speed, init_cursor_trails, init_action_timer, init_action_timer_ms) = {
+        let p = prefs.lock().unwrap();
+        (
+            p.cursor_speed,
+            p.cursor_motion_trails,
+            p.action_timer_enabled,
+            p.action_timer_ms,
+        )
+    };
+    crate::overlay::hud_snapshot::set_cursor_glide_ms(init_cursor_speed.glide_ms());
+    crate::overlay::hud_snapshot::set_cursor_motion_trails(init_cursor_trails);
+    ui.set_cursor_speed_label(init_cursor_speed.label().into());
+    ui.set_cursor_motion_trails(init_cursor_trails);
+    ui.set_action_timer_enabled(init_action_timer);
     ui.set_full_mode_active(initial_full);
     ui.set_full_switch_allowed(hooks_live);
     ui.set_active_tab(MainTab::Home);
@@ -721,6 +734,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     tlog("creating ConfirmPromptWindow");
     // Confirmation prompt (Ask mode)
     let confirm = ConfirmPromptWindow::new()?;
+    confirm.set_action_timer_enabled(init_action_timer);
+    confirm.set_action_timer_ms(init_action_timer_ms.clamp(500, 10_000) as i32);
     confirm.set_dark_mode(initial_dark);
     tlog("ConfirmPromptWindow created");
     type McpReplySlot = (
@@ -740,6 +755,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>,
         )>,
         mcp_reply: Option<McpReplySlot>,
+        timer_attested: bool,
     }
     let active_confirm: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
 
@@ -773,11 +789,13 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     controller: ctrl.clone(),
                     bridge: None,
                     mcp_reply: Some((req.review_id, req.presentation_id, tx_slot)),
+                    timer_attested: false,
                 });
                 let c_w = conf_mcp.clone();
                 let category = req.category.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(c) = c_w.upgrade() {
+                        c.invoke_cancel_allow_timer();
                         c.set_action_summary(ctrl.action_summary.as_str().into());
                         c.set_target_app(ctrl.target.app.as_str().into());
                         c.set_target_window(ctrl.target.window_title.as_str().into());
@@ -787,6 +805,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         c.set_password_refused(ctrl.password_refused);
                         c.set_decision_notice("".into());
                         let _ = c.show();
+                        c.invoke_focus_deny();
                     }
                 });
             },
@@ -1146,6 +1165,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         controller: ctrl.clone(),
                                         bridge: Some((review_id, presentation_id, tx)),
                                         mcp_reply: None,
+                                        timer_attested: false,
                                     });
                                     let s_c = s_ev.clone();
                                     let c_c = c_ev.clone();
@@ -1158,6 +1178,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                             );
                                         }
                                         if let Some(c) = c_c.upgrade() {
+                                            c.invoke_cancel_allow_timer();
                                             c.set_action_summary(ctrl.action_summary.as_str().into());
                                             c.set_target_app(ctrl.target.app.as_str().into());
                                             c.set_target_window(ctrl.target.window_title.as_str().into());
@@ -1183,6 +1204,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         let c_c = c_ev.clone();
                                         let _ = slint::invoke_from_event_loop(move || {
                                             if let Some(c) = c_c.upgrade() {
+                                                c.invoke_cancel_allow_timer();
                                                 let _ = c.hide();
                                             }
                                         });
@@ -1295,6 +1317,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 controller: ctrl.clone(),
                                 bridge: None,
                                 mcp_reply: None,
+                                timer_attested: false,
                             });
                             if let Some(ref s) = s_bg {
                                 s.set_status(
@@ -1304,6 +1327,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 );
                             }
                             if let Some(c) = c_bg.upgrade() {
+                                c.invoke_cancel_allow_timer();
                                 c.set_action_summary(ctrl.action_summary.as_str().into());
                                 c.set_target_app(ctrl.target.app.as_str().into());
                                 c.set_target_window(ctrl.target.window_title.as_str().into());
@@ -1387,7 +1411,46 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             });
     }
 
-    // Confirmation Allow once -> strictly verified by physical_gate, then dispatches approved action!
+    // Starting the "Ask First" countdown ring requires real physical input AT t=0
+    // so injected/UIA clicks can never even start the ring.
+    {
+        let conf_w = confirm.as_weak();
+        let ac = active_confirm.clone();
+        confirm.on_allow_timer_triggered(move || {
+            let mut slot = ac.lock().unwrap();
+            if let Some(pending) = slot.as_mut() {
+                let current = pending.controller.target.clone();
+                let mut probe = pending.controller.clone();
+                match probe.try_allow_once_with_physical_gate(&current) {
+                    Ok(()) => {
+                        pending.timer_attested = true;
+                        if let Some(c) = conf_w.upgrade() {
+                            c.set_decision_notice("".into());
+                            c.invoke_begin_allow_timer();
+                        }
+                    }
+                    Err(err) => {
+                        pending.timer_attested = false;
+                        if let Some(c) = conf_w.upgrade() {
+                            c.set_decision_notice(err.plain_message().into());
+                        }
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ac = active_confirm.clone();
+        confirm.on_allow_timer_cancelled(move || {
+            let mut slot = ac.lock().unwrap();
+            if let Some(pending) = slot.as_mut() {
+                pending.timer_attested = false;
+            }
+        });
+    }
+
+    // Confirmation Allow once -> strictly verified by physical_gate (or bound t=0 timer attestation),
+    // then dispatches the approved action once!
     let conf_w = confirm.as_weak();
     let ac = active_confirm.clone();
     #[cfg(windows)]
@@ -1396,7 +1459,19 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let mut slot = ac.lock().unwrap();
         if let Some(pending) = slot.as_mut() {
             let current = pending.controller.target.clone();
-            match pending.controller.try_allow_once_with_physical_gate(&current) {
+            let attested = pending.timer_attested;
+            pending.timer_attested = false;
+            let result = if attested {
+                pending
+                    .controller
+                    .try_allow_once(
+                        crate::ui::confirm::ConfirmationInputOrigin::PhysicalMouse,
+                        &current,
+                    )
+            } else {
+                pending.controller.try_allow_once_with_physical_gate(&current)
+            };
+            match result {
                 Ok(()) => {
                     if let Some((review_id, presentation_id, tx_slot)) = pending.mcp_reply.clone() {
                         *slot = None;
@@ -1985,8 +2060,46 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 let _ = p.save_to(&pp);
                 p.cursor_speed
             };
+            crate::overlay::hud_snapshot::set_cursor_glide_ms(next.glide_ms());
             if let Some(u) = ui_w.upgrade() {
                 u.set_cursor_speed_label(next.label().into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_cursor_motion_trails(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                p.cursor_motion_trails = !p.cursor_motion_trails;
+                let _ = p.save_to(&pp);
+                p.cursor_motion_trails
+            };
+            crate::overlay::hud_snapshot::set_cursor_motion_trails(next);
+            if let Some(u) = ui_w.upgrade() {
+                u.set_cursor_motion_trails(next);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let conf_w = confirm.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_action_timer(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                p.action_timer_enabled = !p.action_timer_enabled;
+                let _ = p.save_to(&pp);
+                p.action_timer_enabled
+            };
+            if let Some(c) = conf_w.upgrade() {
+                c.set_action_timer_enabled(next);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_action_timer_enabled(next);
             }
         });
     }

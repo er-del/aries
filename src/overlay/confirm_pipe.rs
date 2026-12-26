@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::{
-    HudContext, Overlay, OverlayError, OverlayEvent, PresentationSlot, ReviewActivation, Scene,
-    TrustedPresentation,
+    HudContext, HudCue, Overlay, OverlayError, OverlayEvent, PresentationSlot, ReviewActivation,
+    Scene, TrustedPresentation,
 };
 
 /// Default confirmation timeout for MCP actions awaiting local user approval.
@@ -286,6 +286,7 @@ type OverlayEventRx = mpsc::UnboundedReceiver<Result<OverlayEvent, OverlayError>
 pub struct McpConfirmOverlay {
     endpoint: PathBuf,
     slot: PresentationSlot,
+    cursor: super::bridge::CursorOnlyOverlay,
     active: Arc<Mutex<Option<TrustedPresentation>>>,
     tx: mpsc::UnboundedSender<Result<OverlayEvent, OverlayError>>,
     rx: Arc<Mutex<Option<OverlayEventRx>>>,
@@ -303,6 +304,7 @@ impl McpConfirmOverlay {
         Self {
             endpoint,
             slot: PresentationSlot::default(),
+            cursor: super::bridge::CursorOnlyOverlay::new(),
             active: Arc::new(Mutex::new(None)),
             tx,
             rx: Arc::new(Mutex::new(Some(rx))),
@@ -401,8 +403,16 @@ impl Overlay for McpConfirmOverlay {
         Box::pin(async { Ok(()) })
     }
 
-    fn present(&self, _scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
-        Box::pin(async { Ok(()) })
+    fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.cursor.present(scene)
+    }
+
+    fn feedback(&self, cue: HudCue) {
+        self.cursor.feedback(cue);
+    }
+
+    fn set_waiting_for_user(&self, waiting: bool) {
+        self.cursor.set_waiting_for_user(waiting);
     }
 
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {

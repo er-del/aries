@@ -464,6 +464,59 @@ fn restore_foreground(target_hwnd: Option<isize>) -> Result<isize, String> {
 }
 
 #[cfg(windows)]
+struct InstantCursorGuard;
+
+#[cfg(windows)]
+impl InstantCursorGuard {
+    fn show_at_hwnd(hwnd: isize, typing: bool, clicking: bool) -> Self {
+        use windows_sys::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::GetWindowRect,
+        };
+        let mut r = RECT::default();
+        unsafe {
+            if GetWindowRect(hwnd as windows_sys::Win32::Foundation::HWND, &mut r) != 0 {
+                let cx = (r.left + r.right) / 2;
+                let cy = (r.top + r.bottom) / 2;
+                crate::overlay::hud_snapshot::set_aries_cursor(Some(
+                    crate::overlay::hud_snapshot::AriesCursorSnapshot {
+                        x: cx,
+                        y: cy,
+                        clicking,
+                        typing,
+                        scale_factor: 1.0,
+                    },
+                ));
+                let w = r.right.saturating_sub(r.left) as u32;
+                let h = r.bottom.saturating_sub(r.top) as u32;
+                if w > 0 && h > 0 {
+                    crate::overlay::hud_snapshot::set_action_highlight(Some(
+                        crate::overlay::hud_snapshot::ActionHighlight {
+                            rect: crate::desktop::Rect {
+                                x: r.left,
+                                y: r.top,
+                                width: w,
+                                height: h,
+                            },
+                            guide_only: false,
+                        },
+                    ));
+                }
+            }
+        }
+        Self
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InstantCursorGuard {
+    fn drop(&mut self) {
+        crate::overlay::hud_snapshot::set_aries_cursor(None);
+        crate::overlay::hud_snapshot::set_action_highlight(None);
+    }
+}
+
+#[cfg(windows)]
 fn dispatch_instant_win32(
     intent: &Intent,
     target_hwnd: Option<isize>,
@@ -480,6 +533,7 @@ fn dispatch_instant_win32(
 
     match intent {
         Intent::Open { target } => {
+            let _cursor = target_hwnd.map(|hwnd| InstantCursorGuard::show_at_hwnd(hwnd, false, false));
             let t = target.clone();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -503,6 +557,7 @@ fn dispatch_instant_win32(
         }
         Intent::Minimize => {
             let hwnd = restore_foreground(target_hwnd)?;
+            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, false);
             let id = format!("0x{:x}", hwnd as usize);
             crate::control::native::gated_window_op(mode, "minimize_window", &id)
                 .map_err(|e| format!("Could not minimize window: {e}"))?;
@@ -514,6 +569,7 @@ fn dispatch_instant_win32(
         }
         Intent::Close => {
             let hwnd = restore_foreground(target_hwnd)?;
+            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, false);
             let id = format!("0x{:x}", hwnd as usize);
             crate::control::native::gated_window_op(mode, "close_window", &id)
                 .map_err(|e| format!("Could not close window: {e}"))?;
@@ -525,6 +581,7 @@ fn dispatch_instant_win32(
         }
         Intent::Scroll { dx: _, dy, pages } => {
             let hwnd = restore_foreground(target_hwnd)?;
+            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, false);
             let mut r = RECT::default();
             unsafe {
                 if GetWindowRect(hwnd as windows_sys::Win32::Foundation::HWND, &mut r) != 0 {
@@ -549,7 +606,8 @@ fn dispatch_instant_win32(
             ))
         }
         Intent::CloseTab => {
-            let _ = restore_foreground(target_hwnd)?;
+            let hwnd = restore_foreground(target_hwnd)?;
+            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, true);
             crate::desktop::win32::send_vk_chord(&[VK_CONTROL, b'W' as u16])
                 .map_err(|e| format!("Key chord failed: {e}"))?;
             Ok((
@@ -559,7 +617,8 @@ fn dispatch_instant_win32(
             ))
         }
         Intent::Press { keys } => {
-            let _ = restore_foreground(target_hwnd)?;
+            let hwnd = restore_foreground(target_hwnd)?;
+            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, true, false);
             let mut vks = Vec::new();
             for k in keys {
                 let vk = match k.to_ascii_lowercase().as_str() {
@@ -591,6 +650,7 @@ fn dispatch_instant_win32(
         }
         Intent::Type { text } => {
             let target = restore_foreground(target_hwnd)?;
+            let _cursor = InstantCursorGuard::show_at_hwnd(target, true, false);
             let target_raw = target as windows_sys::Win32::Foundation::HWND;
             for ch in text.chars() {
                 loop {

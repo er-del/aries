@@ -443,3 +443,30 @@ Phase 7: Voice (push-to-talk with hosted or local speech-to-text).
 - Live risky MCP action triggering `ConfirmPromptWindow` in `aries ui` over `\\.\pipe\aries-confirm-<sid>` with a real physical Allow/Deny click.
 - Live `Esc` stopping a running task while keeping an attached `aries mcp` stdio connection alive.
 - Live `run_command` hitting a real saved UI memory entry (`source: "memory"`).
+
+
+## Phase 6.2: Universal Aries Cursor + `update.txt` Launch Film Features — APPLIED (NOT REBUILT)
+
+Applied per user request **without rebuilding** (`cargo build`/`check`/`test` intentionally skipped; ready to compile, test, and live-verify next session).
+
+### Done (code applied)
+- **Universal Aries cursor across all execution paths:**
+  - `aries mcp` & `aries daemon run` ([src/overlay/confirm_pipe.rs](src/overlay/confirm_pipe.rs), [src/main.rs](src/main.rs)): embedded `CursorOnlyOverlay` in `McpConfirmOverlay` (forwarding `present`, `feedback`, `set_waiting_for_user`) and spawned `cursor_win32::spawn_cursor_overlay()` in both `Command::Mcp { headless: false, .. }` and `Command::Daemon(DaemonCommand::Run)`.
+  - `aries ui` instant commands ([src/ui/executor.rs](src/ui/executor.rs)): added RAII `InstantCursorGuard` so `Open`, `Minimize`, `Close`, `Scroll`, `CloseTab`, `Press`, and `Type` publish `aries_cursor` and `action_highlight` on the target window and clear cleanly on exit.
+  - `cursor_speed` setting now actually drives `cursor_win32.rs` glide duration via `hud_snapshot::set_cursor_glide_ms` / `cursor_glide_ms` (`Instant` 0 ms / `Fast` 60 ms / `Smooth` 120 ms).
+  - Rendered `ActionHighlight` rounded frame (ice `#B9DBFF` for `guide_only`, cobalt `#247BCB` for active) inside [src/overlay/aries_cursor.rs](src/overlay/aries_cursor.rs) and [src/ui/cursor_win32.rs](src/ui/cursor_win32.rs).
+  - Committed user-updated stacked-depth cursor SVGs (`assets/ui/cursor/aries_cursor{,_click,_glow}.svg`).
+- **`update.txt` Feature 1 — Cancelable Action Timer ("Ask First" Send Ring):**
+  - Launch film tokens added to [ui/theme.slint](ui/theme.slint) (`#247BCB`, `#084886`, `#B9DBFF`, `#F7FAFF`, `#0E1A2B`).
+  - Pure-Rust state machine & unit tests in [src/ui/action_timer.rs](src/ui/action_timer.rs) (default `2250 ms`, cancel on `Esc`, second click, voice phrases `"Wait. Not yet."` / `"Cancel"` / `"Stop"`, complete only at 100%, accessible status announcements).
+  - New 60 fps Slint component [ui/confirm_send.slint](ui/confirm_send.slint) integrated into [ui/confirm_prompt.slint](ui/confirm_prompt.slint) (deep-blue radial ring starting at 12 o'clock `-90deg`, ink-dark tooltip with ice-blue border & downward notch, `Esc` cancels countdown before denying dialog, focus starts on `Deny`).
+  - Wired into [src/ui/app.rs](src/ui/app.rs) with **t=0 physical-input attestation** (`on_allow_timer_triggered` checks `physical_gate` before starting the ring; `timer_attested` is bound to that exact pending action and cleared on cancel/deny/new prompt). Also added missing `c.invoke_focus_deny()` on MCP confirmation pipe prompts.
+- **`update.txt` Feature 2 — Tapered Luminous Cursor Trail:**
+  - Added `TrailPoint`, `tick_trail` (`260 ms` lifetime, max `12` points), `push_trail_point`, `composite_motion_trail` (`rgba(185, 219, 255, 0.42)`, `LineCap::Round`, `frac * frac * 0.65` alpha, tapered width `max_width * frac`, `max_width = 10`), and unit tests in [src/overlay/aries_cursor.rs](src/overlay/aries_cursor.rs).
+  - Wired into [src/ui/cursor_win32.rs](src/ui/cursor_win32.rs) respecting `SPI_GETCLIENTAREAANIMATION` and `hud_snapshot::cursor_motion_trails_enabled()`.
+- **Settings toggles & persistence:** Added `cursor_motion_trails` (default `true`), `action_timer_enabled` (default `true`), and `action_timer_ms` (default `2250`) to `UiPreferences` ([src/ui/state.rs](src/ui/state.rs)), added **Cursor motion trails** and **Ask First action timer** toggles in [ui/main_window.slint](ui/main_window.slint), and wired live updates in [src/ui/app.rs](src/ui/app.rs).
+
+### Not done / untested
+- **Not compiled, clipped, tested, or rebuilt** (skipped per explicit user instruction: "Do not rebuild it currently").
+- Run `cargo test --lib -- ui::action_timer overlay::aries_cursor`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` next session, then live-check the Send Ring, ice-blue cursor trail, `ActionHighlight`, and MCP confirmation pipe.
+- User's uncommitted `tests/fixtures/surface/*` and `tests/surface_loopback_suite.rs` were left untouched and uncommitted.

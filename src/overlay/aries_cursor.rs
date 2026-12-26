@@ -3,12 +3,149 @@
 //! Parses each SVG once via `resvg::usvg` and renders onto a premultiplied `tiny-skia`
 //! pixmap aligned to the tilted apex hotspot `(22.75, 15.43)` in 64×64 space.
 
-use std::sync::OnceLock;
+use std::{collections::VecDeque, sync::OnceLock, time::Instant};
 
 use resvg::{tiny_skia, usvg};
-use tiny_skia::{Pixmap, Transform};
+use tiny_skia::{Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use super::hud_snapshot::AriesCursorSnapshot;
+use super::hud_snapshot::{ActionHighlight, AriesCursorSnapshot};
+
+/// Maximum lifetime of a cursor ribbon trail point before fading out (ms).
+pub const TRAIL_LIFETIME_MS: u64 = 260;
+/// Maximum number of retained cursor ribbon trail points.
+pub const MAX_TRAIL_POINTS: usize = 12;
+/// Base maximum stroke width of the tapered cursor ribbon trail (logical px).
+pub const TRAIL_MAX_WIDTH: f32 = 10.0;
+
+/// One timestamped screen-space point in the tapered ice-blue cursor trail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrailPoint {
+    pub x: f32,
+    pub y: f32,
+    pub t: Instant,
+}
+
+/// Prune points older than [`TRAIL_LIFETIME_MS`] and cap length to [`MAX_TRAIL_POINTS`].
+pub fn tick_trail(trail: &mut VecDeque<TrailPoint>, now: Instant) {
+    while let Some(front) = trail.front() {
+        if now.saturating_duration_since(front.t).as_millis() > u128::from(TRAIL_LIFETIME_MS) {
+            trail.pop_front();
+        } else {
+            break;
+        }
+    }
+    while trail.len() > MAX_TRAIL_POINTS {
+        trail.pop_front();
+    }
+}
+
+/// Push a new trail point and prune stale entries.
+pub fn push_trail_point(trail: &mut VecDeque<TrailPoint>, x: f32, y: f32, now: Instant) {
+    if let Some(last) = trail.back()
+        && (x - last.x).hypot(y - last.y) < 1.5
+    {
+        return;
+    }
+    trail.push_back(TrailPoint { x, y, t: now });
+    tick_trail(trail, now);
+}
+
+/// Draw the tapered luminous ice-blue ribbon trail (`rgba(185, 219, 255, 0.42)`)
+/// with rounded caps, quadratic opacity fade (`frac * frac * 0.65`), and tapered
+/// width (`(max_width * frac).max(1.0)`), offset by `(origin_x, origin_y)`.
+pub fn composite_motion_trail(
+    canvas: &mut Pixmap,
+    origin_x: i32,
+    origin_y: i32,
+    trail: &VecDeque<TrailPoint>,
+    scale_factor: f32,
+) {
+    if trail.len() < 2 {
+        return;
+    }
+    let scale = scale_factor.clamp(0.5, 4.0);
+    let max_width = TRAIL_MAX_WIDTH * scale;
+    let len = trail.len() as f32;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    for i in 1..trail.len() {
+        let p0 = trail[i - 1];
+        let p1 = trail[i];
+        let frac = i as f32 / len;
+        let alpha = (0.42 * frac * frac * 0.65).clamp(0.0, 1.0);
+        if alpha <= 0.002 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0.x - origin_x as f32, p0.y - origin_y as f32);
+        pb.line_to(p1.x - origin_x as f32, p1.y - origin_y as f32);
+        let Some(path) = pb.finish() else {
+            continue;
+        };
+        paint.set_color(Color::from_rgba8(185, 219, 255, (alpha * 255.0).round() as u8));
+        let stroke = Stroke {
+            width: (max_width * frac).max(1.0),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Draw the click-through rounded target highlight box around `highlight.rect`
+/// in the launch film ice/cobalt palette, offset by `(origin_x, origin_y)`.
+pub fn composite_action_highlight(
+    canvas: &mut Pixmap,
+    origin_x: i32,
+    origin_y: i32,
+    highlight: ActionHighlight,
+    scale_factor: f32,
+) {
+    let r = highlight.rect;
+    if r.width == 0 || r.height == 0 {
+        return;
+    }
+    let scale = scale_factor.clamp(0.5, 4.0);
+    let x = (r.x - origin_x) as f32;
+    let y = (r.y - origin_y) as f32;
+    let w = r.width as f32;
+    let h = r.height as f32;
+    let rad = (8.0 * scale).min(w / 4.0).min(h / 4.0).max(2.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + rad, y);
+    pb.line_to(x + w - rad, y);
+    pb.quad_to(x + w, y, x + w, y + rad);
+    pb.line_to(x + w, y + h - rad);
+    pb.quad_to(x + w, y + h, x + w - rad, y + h);
+    pb.line_to(x + rad, y + h);
+    pb.quad_to(x, y + h, x, y + h - rad);
+    pb.line_to(x, y + rad);
+    pb.quad_to(x, y, x + rad, y);
+    pb.close();
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    let (cr, cg, cb, alpha) = if highlight.guide_only {
+        (185, 219, 255, 210) // ice blue (#B9DBFF)
+    } else {
+        (36, 123, 203, 225) // cobalt blue (#247BCB)
+    };
+    paint.set_color(Color::from_rgba8(cr, cg, cb, alpha));
+    let stroke = Stroke {
+        width: (2.0 * scale).max(1.5),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
 
 const CURSOR_IDLE_SVG: &[u8] = include_bytes!("../../assets/ui/cursor/aries_cursor.svg");
 const CURSOR_GLOW_SVG: &[u8] = include_bytes!("../../assets/ui/cursor/aries_cursor_glow.svg");
@@ -130,5 +267,48 @@ mod tests {
             assert_eq!(pm.width(), 66);
             assert!(pm.data().iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn trail_prunes_stale_points_caps_length_and_renders() {
+        let t0 = Instant::now();
+        let mut trail = VecDeque::new();
+        for i in 0..20 {
+            trail.push_back(TrailPoint {
+                x: 10.0 + i as f32 * 6.0,
+                y: 20.0 + i as f32 * 3.0,
+                t: t0,
+            });
+        }
+        tick_trail(&mut trail, t0 + std::time::Duration::from_millis(100));
+        assert_eq!(trail.len(), MAX_TRAIL_POINTS);
+
+        let mut canvas = Pixmap::new(200, 120).unwrap();
+        composite_motion_trail(&mut canvas, 0, 0, &trail, 1.0);
+        assert!(canvas.data().iter().any(|&b| b != 0));
+
+        tick_trail(&mut trail, t0 + std::time::Duration::from_millis(TRAIL_LIFETIME_MS + 10));
+        assert!(trail.is_empty());
+    }
+
+    #[test]
+    fn action_highlight_renders_rounded_frame() {
+        let mut canvas = Pixmap::new(200, 120).unwrap();
+        composite_action_highlight(
+            &mut canvas,
+            0,
+            0,
+            ActionHighlight {
+                rect: crate::desktop::Rect {
+                    x: 20,
+                    y: 20,
+                    width: 100,
+                    height: 50,
+                },
+                guide_only: false,
+            },
+            1.0,
+        );
+        assert!(canvas.data().iter().any(|&b| b != 0));
     }
 }

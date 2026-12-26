@@ -179,6 +179,8 @@ export component MainWindow inherits Window {
     in-out property <bool> start-with-windows: false;
     in-out property <string> custom-instructions: "";
     in-out property <string> cursor-speed-label: "Fast";
+    in-out property <bool> cursor-motion-trails: true;
+    in-out property <bool> action-timer-enabled: true;
     in-out property <bool> confirm-reset-memory: false;
     in-out property <string> theme-choice: "System";
     in-out property <string> screenshot-consent-label: "Not set (text-only)";
@@ -202,6 +204,8 @@ export component MainWindow inherits Window {
     callback open-setup-wizard();
     callback save-custom-instructions(string);
     callback cycle-cursor-speed();
+    callback toggle-cursor-motion-trails();
+    callback toggle-action-timer();
     callback confirm-reset-memory-action();
     callback toggle-mouse-pauses();
     callback toggle-keyboard-pauses();
@@ -826,6 +830,26 @@ export component MainWindow inherits Window {
                                 Text { text: "Short glide so visuals never delay actions (Instant 0 ms · Fast 60 ms · Smooth 120 ms)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
                             }
                             VerticalLayout { alignment: center; Btn { label: root.cursor-speed-label; clicked => { root.cycle-cursor-speed(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Cursor motion trails"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Subtle ice-blue ribbon trail behind the Aries cursor (fades in 260 ms, respects reduce motion)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; Btn { label: root.cursor-motion-trails ? "On" : "Off"; primary: root.cursor-motion-trails; clicked => { root.toggle-cursor-motion-trails(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Ask First action timer"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Cancelable radial countdown ring (2.25 s) on confirmation actions. Press Esc or Cancel to abort."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; Btn { label: root.action-timer-enabled ? "On" : "Off"; primary: root.action-timer-enabled; clicked => { root.toggle-action-timer(); } } }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
                         HorizontalLayout {

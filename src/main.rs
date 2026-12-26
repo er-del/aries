@@ -340,7 +340,10 @@ async fn launch(
         && matches!(command, Command::Run { .. });
     let use_mcp_confirm = cfg!(windows)
         && bridge_overlay.is_none()
-        && matches!(command, Command::Mcp { headless: false, .. });
+        && matches!(
+            command,
+            Command::Mcp { headless: false, .. } | Command::Daemon(DaemonCommand::Run)
+        );
     let overlay: Arc<dyn Overlay> = if let Some(b) = bridge_overlay.clone() {
         b as Arc<dyn Overlay>
     } else if use_cli_cursor {
@@ -1203,6 +1206,8 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         let process = LocalDaemonProcess::from_cli(&cli, app.clone(), config_path);
         let hud_locale = process.hud.locale;
         if matches!(cli.command, Some(Command::Daemon(DaemonCommand::Run))) {
+            let _daemon_cursor =
+                cfg!(windows).then(aries::ui::cursor_win32::spawn_cursor_overlay);
             match process.run_until_signal(bootstrap).await {
                 Ok(Some(code)) => {
                     return Err(Box::new(ExitCodeError {
@@ -1354,7 +1359,9 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                     print_result_localized(&serde_json::json!({"path":output}), false, hud_locale)?;
                 }
             }
-            Command::Mcp { .. } => {
+            Command::Mcp { headless, .. } => {
+                let _mcp_cursor = (cfg!(windows) && !headless && bridge_overlay.is_none())
+                    .then(aries::ui::cursor_win32::spawn_cursor_overlay);
                 tracing::info!(target: "aries::cli", "MCP ready on standard I/O");
                 mcp::serve_stdio(host.unwrap()).await?;
             }

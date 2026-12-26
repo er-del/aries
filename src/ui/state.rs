@@ -19,8 +19,16 @@ use super::{
     RecentRequestItem, SubmissionOrigin, SurfaceForm, SurfaceState, command_bar_accepts_submission,
 };
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_action_timer_ms() -> u64 {
+    super::action_timer::DEFAULT_ACTION_TIMER_MS
+}
+
 /// Persisted UI preferences (orb position, theme override, reduce-motion override).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
     pub orb_x: Option<i32>,
     pub orb_y: Option<i32>,
@@ -44,11 +52,44 @@ pub struct UiPreferences {
     pub custom_instructions: String,
     #[serde(default)]
     pub cursor_speed: CursorSpeed,
+    /// Tapered luminous ice-blue ribbon trail behind the Aries cursor.
+    #[serde(default = "default_true")]
+    pub cursor_motion_trails: bool,
+    /// Cancelable "Ask First" radial progress ring on confirmation actions.
+    #[serde(default = "default_true")]
+    pub action_timer_enabled: bool,
+    /// Radial countdown delay in milliseconds (default: 2250 ms).
+    #[serde(default = "default_action_timer_ms")]
+    pub action_timer_ms: u64,
     /// "What interrupts Aries" — both default to false (off).
     #[serde(default)]
     pub mouse_pauses: bool,
     #[serde(default)]
     pub keyboard_pauses: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            orb_x: None,
+            orb_y: None,
+            dark_mode_override: None,
+            reduce_motion: false,
+            high_contrast: false,
+            command_bar_hotkey: None,
+            setup_completed: false,
+            setup_skipped: false,
+            hosted_screenshot_consent: None,
+            active_provider: None,
+            custom_instructions: String::new(),
+            cursor_speed: CursorSpeed::default(),
+            cursor_motion_trails: true,
+            action_timer_enabled: true,
+            action_timer_ms: default_action_timer_ms(),
+            mouse_pauses: false,
+            keyboard_pauses: false,
+        }
+    }
 }
 
 /// Cursor glide duration setting — kept short so visuals never delay real actions much.

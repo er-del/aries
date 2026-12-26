@@ -6,6 +6,7 @@
 #[cfg(windows)]
 mod win32_impl {
     use std::{
+        collections::VecDeque,
         ffi::c_void,
         ptr::null_mut,
         sync::{
@@ -15,6 +16,8 @@ mod win32_impl {
         thread,
         time::{Duration, Instant},
     };
+
+    use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
     use windows_sys::Win32::{
         Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
@@ -36,8 +39,14 @@ mod win32_impl {
     };
 
     use crate::overlay::{
-        aries_cursor::{cursor_screen_origin, render_aries_cursor},
-        hud_snapshot::{AriesCursorSnapshot, aries_cursor},
+        aries_cursor::{
+            TRAIL_MAX_WIDTH, TrailPoint, composite_action_highlight, composite_motion_trail,
+            cursor_screen_origin, push_trail_point, render_aries_cursor, tick_trail,
+        },
+        hud_snapshot::{
+            ActionHighlight, AriesCursorSnapshot, action_highlight, aries_cursor, cursor_glide_ms,
+            cursor_motion_trails_enabled,
+        },
     };
 
     const CLASS_NAME: &[u16] = &[
@@ -46,8 +55,9 @@ mod win32_impl {
     ];
     const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x11;
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
-    const GLIDE_DURATION_MS: f32 = 120.0;
     const CLICK_HOLD_MS: u64 = 200;
+    const MAX_CANVAS_W: i32 = 1280;
+    const MAX_CANVAS_H: i32 = 960;
 
     fn system_scale_factor() -> f32 {
         let dpi = unsafe { GetDpiForSystem() };
@@ -131,11 +141,12 @@ mod win32_impl {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_VAL);
 
                 let mut visible = false;
-                let mut last_drawn: Option<AriesCursorSnapshot> = None;
+                let mut last_drawn: Option<(AriesCursorSnapshot, Option<ActionHighlight>, usize)> = None;
                 let mut current_pos: Option<(f32, f32)> = None;
                 let mut target_pos: Option<(i32, i32)> = None;
                 let mut glide_start: Option<(f32, f32, Instant)> = None;
                 let mut click_until: Option<Instant> = None;
+                let mut trail: VecDeque<TrailPoint> = VecDeque::new();
                 let dpi_scale = system_scale_factor();
 
                 while !stop_bg.load(Ordering::Acquire) {
@@ -143,6 +154,12 @@ mod win32_impl {
                         Some(raw_snap) => {
                             let now = Instant::now();
                             let animate = animations_enabled();
+                            let glide_ms = if animate {
+                                cursor_glide_ms() as f32
+                            } else {
+                                0.0
+                            };
+                            let trails_on = animate && cursor_motion_trails_enabled();
                             if raw_snap.clicking {
                                 click_until = Some(now + Duration::from_millis(CLICK_HOLD_MS));
                             }
@@ -151,7 +168,7 @@ mod win32_impl {
                             if target_pos != Some(dest) {
                                 target_pos = Some(dest);
                                 if let Some((cx, cy)) = current_pos
-                                    && animate
+                                    && glide_ms > 0.0
                                     && ((dest.0 as f32 - cx).hypot(dest.1 as f32 - cy) > 2.0)
                                 {
                                     glide_start = Some((cx, cy, now));
@@ -161,7 +178,7 @@ mod win32_impl {
                                 }
                             }
                             let (draw_x, draw_y) = if let Some((sx, sy, t0)) = glide_start {
-                                let t = (t0.elapsed().as_secs_f32() * 1000.0 / GLIDE_DURATION_MS)
+                                let t = (t0.elapsed().as_secs_f32() * 1000.0 / glide_ms.max(1.0))
                                     .clamp(0.0, 1.0);
                                 // Cubic ease-out for lively, instant-feeling arrival.
                                 let e = 1.0 - (1.0 - t).powi(3);
@@ -175,6 +192,13 @@ mod win32_impl {
                             } else {
                                 (dest.0, dest.1)
                             };
+                            if trails_on {
+                                push_trail_point(&mut trail, draw_x as f32, draw_y as f32, now);
+                                tick_trail(&mut trail, now);
+                            } else {
+                                trail.clear();
+                            }
+                            let hl = action_highlight();
                             let snap = AriesCursorSnapshot {
                                 x: draw_x,
                                 y: draw_y,
@@ -182,12 +206,80 @@ mod win32_impl {
                                 typing: raw_snap.typing,
                                 scale_factor: dpi_scale,
                             };
-                            if last_drawn != Some(snap)
+                            let draw_key = (snap, hl, trail.len());
+                            if last_drawn != Some(draw_key)
                                 && let Some(pix) = render_aries_cursor(snap)
                             {
-                                let (ox, oy, _) = cursor_screen_origin(snap);
-                                let w = pix.width() as i32;
-                                let h = pix.height() as i32;
+                                let (ox, oy, csize) = cursor_screen_origin(snap);
+                                let mut min_x = ox;
+                                let mut min_y = oy;
+                                let mut max_x = ox + csize as i32;
+                                let mut max_y = oy + csize as i32;
+
+                                // Include tapered ice-blue trail points in the layered window bounds.
+                                if trails_on && trail.len() >= 2 {
+                                    let tpad = ((TRAIL_MAX_WIDTH * dpi_scale) / 2.0).ceil() as i32 + 2;
+                                    for p in &trail {
+                                        min_x = min_x.min(p.x.floor() as i32 - tpad);
+                                        min_y = min_y.min(p.y.floor() as i32 - tpad);
+                                        max_x = max_x.max(p.x.ceil() as i32 + tpad);
+                                        max_y = max_y.max(p.y.ceil() as i32 + tpad);
+                                    }
+                                }
+
+                                // Include ActionHighlight box when it fits inside the fast DIB budget.
+                                let draw_hl = hl.filter(|h| {
+                                    let hpad = (4.0 * dpi_scale).ceil() as i32 + 2;
+                                    let u_min_x = min_x.min(h.rect.x - hpad);
+                                    let u_min_y = min_y.min(h.rect.y - hpad);
+                                    let u_max_x = max_x.max(h.rect.x + h.rect.width as i32 + hpad);
+                                    let u_max_y = max_y.max(h.rect.y + h.rect.height as i32 + hpad);
+                                    if (u_max_x - u_min_x) <= MAX_CANVAS_W
+                                        && (u_max_y - u_min_y) <= MAX_CANVAS_H
+                                    {
+                                        min_x = u_min_x;
+                                        min_y = u_min_y;
+                                        max_x = u_max_x;
+                                        max_y = u_max_y;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+
+                                let w = (max_x - min_x).clamp(1, MAX_CANVAS_W);
+                                let h = (max_y - min_y).clamp(1, MAX_CANVAS_H);
+                                let Some(mut canvas) = Pixmap::new(w as u32, h as u32) else {
+                                    thread::sleep(Duration::from_millis(16));
+                                    continue;
+                                };
+                                if let Some(active_hl) = draw_hl {
+                                    composite_action_highlight(
+                                        &mut canvas,
+                                        min_x,
+                                        min_y,
+                                        active_hl,
+                                        dpi_scale,
+                                    );
+                                }
+                                if trails_on && trail.len() >= 2 {
+                                    composite_motion_trail(
+                                        &mut canvas,
+                                        min_x,
+                                        min_y,
+                                        &trail,
+                                        dpi_scale,
+                                    );
+                                }
+                                canvas.draw_pixmap(
+                                    ox - min_x,
+                                    oy - min_y,
+                                    pix.as_ref(),
+                                    &PixmapPaint::default(),
+                                    Transform::identity(),
+                                    None,
+                                );
+
                                 let screen_dc = GetDC(null_mut());
                                 let mem_dc = CreateCompatibleDC(screen_dc);
                                 let bi = BITMAPINFO {
@@ -217,7 +309,7 @@ mod win32_impl {
                                         bits as *mut u8,
                                         (w * h * 4) as usize,
                                     );
-                                    for (src, dst) in pix
+                                    for (src, dst) in canvas
                                         .data()
                                         .as_chunks::<4>()
                                         .0
@@ -230,7 +322,7 @@ mod win32_impl {
                                         dst[3] = src[3];
                                     }
                                     let old: HGDIOBJ = SelectObject(mem_dc, dib as HGDIOBJ);
-                                    let dst_pt = POINT { x: ox, y: oy };
+                                    let dst_pt = POINT { x: min_x, y: min_y };
                                     let src_pt = POINT { x: 0, y: 0 };
                                     let size = SIZE { cx: w, cy: h };
                                     let blend = BLENDFUNCTION {
@@ -259,7 +351,9 @@ mod win32_impl {
                                     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                                     visible = true;
                                 }
-                                last_drawn = Some(snap);
+                                last_drawn = Some(draw_key);
+                            } else if trails_on && !trail.is_empty() {
+                                tick_trail(&mut trail, now);
                             }
                             thread::sleep(Duration::from_millis(16));
                         }
@@ -272,6 +366,7 @@ mod win32_impl {
                                 target_pos = None;
                                 glide_start = None;
                                 click_until = None;
+                                trail.clear();
                             }
                             thread::sleep(Duration::from_millis(60));
                         }
