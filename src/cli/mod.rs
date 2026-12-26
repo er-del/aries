@@ -146,7 +146,7 @@ pub enum Command {
     },
     /// Check capture, HUD and input monitoring locally.
     SelfCheck,
-    /// Start an interactive session. Type quit or press Escape twice to stop.
+    /// Start an interactive session. Type quit or press Escape to stop.
     ///
     /// With no configuration file, voice uses Gemini Live when available.
     /// Typed sessions prefer DeepSeek. Set GEMINI_API_KEY or DEEPSEEK_API_KEY

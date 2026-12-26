@@ -178,7 +178,7 @@ mod tests {
                 "full_mode_acting",
                 BarPhase::Acting,
                 "Install helper update from winget",
-                "Full mode is active. Press Ctrl+Alt+S or double-Esc to stop immediately.",
+                "Full mode is active. Press Ctrl+Alt+S or Esc to stop immediately.",
                 false,
                 true,
             ),

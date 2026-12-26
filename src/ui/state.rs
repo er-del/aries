@@ -44,6 +44,11 @@ pub struct UiPreferences {
     pub custom_instructions: String,
     #[serde(default)]
     pub cursor_speed: CursorSpeed,
+    /// "What interrupts Aries" — both default to false (off).
+    #[serde(default)]
+    pub mouse_pauses: bool,
+    #[serde(default)]
+    pub keyboard_pauses: bool,
 }
 
 /// Cursor glide duration setting — kept short so visuals never delay real actions much.

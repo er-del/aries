@@ -131,7 +131,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ablehnen",
         ],
         HintDoubleEsc => [
-            "Double-Esc to stop",
+            "Esc to stop",
             "连按两次 Esc 停止",
             "Esc 2回で停止",
             "Esc 두 번으로 중지",
@@ -4475,7 +4475,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Deny", "Jujue", "Kyohi", "Geobu", "Denegar", "Negar", "Otklonit", "Ablehnen",
         ],
         HintDoubleEsc => [
-            "Double-Esc to stop",
+            "Esc to stop",
             "Lian an liangci Esc tingzhi",
             "Esc 2-kai de teishi",
             "Esc du beon-euro jungji",

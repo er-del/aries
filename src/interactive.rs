@@ -289,6 +289,18 @@ pub async fn run_with_bridge(
                                 });
                             }
                         }
+                        BridgeCommand::InterruptSettings {
+                            mouse_pauses,
+                            keyboard_pauses,
+                        } => {
+                            aries::control::physical_gate::set_pause_settings(
+                                mouse_pauses,
+                                keyboard_pauses,
+                            );
+                            let _ = control
+                                .set_interrupt_prefs(mouse_pauses, keyboard_pauses)
+                                .await;
+                        }
                         BridgeCommand::Quit => {
                             emit_event(&BridgeEvent::TaskDone {
                                 ok: !failed,

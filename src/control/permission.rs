@@ -191,7 +191,7 @@ pub fn prompt_and_authorize_full_mode() -> Result<FullModeToken, ModeSwitchError
          controlling Aries's own windows, and switching mode via model/MCP/tools/files.\n\
          Full mode CANNOT protect against prompt injection that stays inside allowed\n\
          actions, accidental destructive commands, or malware running as your user.\n\
-         Press Ctrl+Alt+S or double-Esc at any time to stop Aries.\n"
+         Press Ctrl+Alt+S or Esc at any time to stop Aries.\n"
     );
     let _ = write!(stderr, "Type {FULL_MODE_CONFIRM_PHRASE} to confirm: ");
     let _ = stderr.flush();

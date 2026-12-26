@@ -936,6 +936,12 @@ impl Owner {
                 self.refresh_local_panel();
                 let _ = reply.send(Ok(()));
             }
+            Control::SetInterruptPrefs(mouse_pauses, keyboard_pauses, reply) => {
+                self.config.mouse_pauses = mouse_pauses;
+                self.config.keyboard_pauses = keyboard_pauses;
+                self.motion.clear();
+                let _ = reply.send(Ok(()));
+            }
             Control::SetMuted(muted, reply) => {
                 self.set_muted(muted).await;
                 self.refresh_local_panel();

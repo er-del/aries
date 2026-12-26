@@ -172,7 +172,9 @@ export component MainWindow inherits Window {
     in-out property <string> active-model: "gemini-3.5-flash-lite";
     in-out property <bool> active-is-local: false;
     in-out property <string> bar-hotkey: "Ctrl+Alt+Space";
-    in-out property <string> stop-hotkey: "Ctrl+Alt+S / double-Esc";
+    in-out property <string> stop-hotkey: "Ctrl+Alt+S / Esc";
+    in-out property <bool> mouse-pauses: false;
+    in-out property <bool> keyboard-pauses: false;
     in-out property <string> data-dir: "%LOCALAPPDATA%\\Aries";
     in-out property <bool> start-with-windows: false;
     in-out property <string> custom-instructions: "";
@@ -201,6 +203,8 @@ export component MainWindow inherits Window {
     callback save-custom-instructions(string);
     callback cycle-cursor-speed();
     callback confirm-reset-memory-action();
+    callback toggle-mouse-pauses();
+    callback toggle-keyboard-pauses();
     callback toggle-screenshot-consent();
     callback test-provider(string);
     callback select-provider(string);
@@ -756,17 +760,42 @@ export component MainWindow inherits Window {
                             VerticalLayout { alignment: center; SmallPill { label: root.bar-hotkey; bg: Theme.surface-bg; fg: Theme.text-primary; } }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Multitasking safety"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text {
-                                    text: "Mouse & typing never pause Aries. If you type or switch windows, Aries shows 'Waiting for you' and continues when safe. Stop: Esc, " + root.stop-hotkey + ", or Stop.";
-                                    color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+                        VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                alignment: space-between; spacing: Theme.space-2;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: "What interrupts Aries"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                    Text {
+                                        text: "Stop button, Esc, and Ctrl+Alt+S always end the task.";
+                                        color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+                                    }
                                 }
+                                VerticalLayout { alignment: center; SmallPill { label: "Always on"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: Theme.ok-fg; } }
                             }
-                            VerticalLayout { alignment: center; SmallPill { label: "Always on"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: Theme.ok-fg; } }
+                            HorizontalLayout {
+                                alignment: space-between; spacing: Theme.space-2;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: "Mouse also pauses"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; }
+                                    Text { text: "Off by default. When on, clicks or deliberate moves pause and release held keys until Resume."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                                }
+                                VerticalLayout { alignment: center; Btn { label: root.mouse-pauses ? "On" : "Off"; primary: root.mouse-pauses; clicked => { root.toggle-mouse-pauses(); } } }
+                            }
+                            HorizontalLayout {
+                                alignment: space-between; spacing: Theme.space-2;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    Text { text: "Keyboard also pauses"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; }
+                                    Text { text: "Off by default. When on, typing pauses and releases held keys until Resume."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                                }
+                                VerticalLayout { alignment: center; Btn { label: root.keyboard-pauses ? "On" : "Off"; primary: root.keyboard-pauses; clicked => { root.toggle-keyboard-pauses(); } } }
+                            }
+                            Text {
+                                text: "When both are off, Aries shows 'Waiting for you' if you type or switch windows so nothing goes to the wrong window.";
+                                color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+                            }
                         }
                         Rectangle { height: 1px; background: Theme.border; }
                         VerticalLayout {

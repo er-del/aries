@@ -10,10 +10,67 @@ pub(super) enum InputUse {
 }
 
 #[derive(Default)]
-pub(super) struct MotionWindow;
+pub(super) struct MotionWindow {
+    physical: MotionRing,
+    external: MotionRing,
+}
 
 impl MotionWindow {
-    pub(super) fn clear(&mut self) {}
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn exceeds(&mut self, event: InputEvent, deadband_px: f64) -> bool {
+        let ring = match event.source {
+            InputSource::Physical => &mut self.physical,
+            InputSource::ExternalInjected => &mut self.external,
+            InputSource::Synthetic => return false,
+        };
+        ring.exceeds(event, deadband_px)
+    }
+}
+
+// Signed displacement in 10 ms bins. Advance only on eligible motion, so the
+// window needs neither a timer nor a sample limit at high polling rates.
+#[derive(Default)]
+struct MotionRing {
+    bins: [(f64, f64); 25],
+    slot: usize,
+    sum: (f64, f64),
+    last: Option<InputEvent>,
+    remainder: Duration,
+}
+
+impl MotionRing {
+    fn exceeds(&mut self, event: InputEvent, deadband_px: f64) -> bool {
+        const BIN: Duration = Duration::from_millis(10);
+        let InputKind::Motion { dx, dy } = event.kind else {
+            unreachable!("only motion enters the displacement window")
+        };
+        if let Some(last) = &self.last {
+            if event.server_time_ms.is_some() == last.server_time_ms.is_some()
+                && let Some(gap) = event.interval_since(last)
+                && gap < BIN * self.bins.len() as u32
+            {
+                self.remainder += gap;
+                while self.remainder >= BIN {
+                    self.remainder -= BIN;
+                    self.slot = (self.slot + 1) % self.bins.len();
+                    let (x, y) = std::mem::take(&mut self.bins[self.slot]);
+                    self.sum.0 -= x;
+                    self.sum.1 -= y;
+                }
+            } else {
+                *self = Self::default();
+            }
+        }
+        self.last = Some(event);
+        self.bins[self.slot].0 += dx;
+        self.bins[self.slot].1 += dy;
+        self.sum.0 += dx;
+        self.sum.1 += dy;
+        dx.hypot(dy) > deadband_px || self.sum.0.hypot(self.sum.1) > deadband_px
+    }
 }
 
 pub(super) struct Takeover {
@@ -415,11 +472,83 @@ impl Owner {
                 _ => {}
             }
         }
-        // Record physical typing so Aries waits ("Waiting for you") instead of
-        // typing into the wrong place or colliding with the user.
-        if physical && matches!(event.kind, InputKind::Key { pressed: true, .. }) {
-            crate::control::physical_gate::record_physical_key();
+
+        let running = self.active_automated_control(event.at);
+        let cause = if physical {
+            PauseCause::PhysicalTakeover
+        } else {
+            PauseCause::ExternalInput
+        };
+        let (should_pause, input_class, reason) = match &event.kind {
+            InputKind::Key { pressed: true, .. } => {
+                if self.config.keyboard_pauses {
+                    (true, "keyboard", "Paused - you pressed a key")
+                } else {
+                    if physical {
+                        crate::control::physical_gate::record_physical_key();
+                    }
+                    (false, "keyboard", "")
+                }
+            }
+            InputKind::Motion { .. } => {
+                if self.config.mouse_pauses
+                    && running
+                    && (self.pending.as_ref().is_some_and(Pending::rechecking)
+                        || self.overlay.active_trusted().is_none())
+                {
+                    (
+                        self.motion.exceeds(event.clone(), self.config.deadband_px),
+                        "motion",
+                        "Paused - you moved the mouse",
+                    )
+                } else {
+                    self.motion.clear();
+                    (false, "motion", "")
+                }
+            }
+            InputKind::Button {
+                pressed: true,
+                on_overlay,
+                ..
+            } => (
+                self.config.mouse_pauses && !(physical && *on_overlay),
+                "button",
+                "Paused - you clicked the mouse",
+            ),
+            InputKind::Scroll { delta } => {
+                let owned = physical
+                    && self.status.state == Reviewing
+                    && self.pending.as_ref().is_some_and(|pending| {
+                        !pending.withdrawn
+                            && pending.pin.is_some()
+                            && self.desktop.review_scroll_owner(&event)
+                                == Some(pending.prompt.presentation_id)
+                    });
+                (
+                    self.config.mouse_pauses && *delta != 0 && !owned,
+                    "scroll",
+                    "Paused - you scrolled the mouse",
+                )
+            }
+            _ => (false, "other", ""),
+        };
+        let key_pause = matches!(event.kind, InputKind::Key { pressed: true, .. })
+            && self.config.keyboard_pauses
+            && self.status.state == Running
+            && !self.remote.active()
+            && self.config.execution_mode != ExecutionMode::Guide;
+        if should_pause && (running || key_pause || self.status.state == Reviewing) {
+            crate::control::physical_gate::set_waiting_for_user(false);
+            self.overlay.set_waiting_for_user(false);
+            self.begin_takeover(event.source, input_class, running);
+            self.log_event(
+                ActionSource::Operator,
+                "takeover",
+                input_class,
+                crate::telemetry::ActionOutcome::Takeover,
+                Some(reason),
+            );
+            let _ = self.pause_for(cause).await;
         }
-        // User mouse movement, clicks, scrolling, and typing NEVER pause or stop a task.
     }
 }

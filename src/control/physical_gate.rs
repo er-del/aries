@@ -27,7 +27,35 @@ static LAST_PHYSICAL_PRESS_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PHYSICAL_KEY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_INJECTED_MS: AtomicU64 = AtomicU64::new(0);
 static WAITING_FOR_USER: AtomicBool = AtomicBool::new(false);
+static MOUSE_PAUSES: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_PAUSES: AtomicBool = AtomicBool::new(false);
 static WAITING_NOTIFIER: OnceLock<Mutex<Option<WaitingNotifier>>> = OnceLock::new();
+
+/// Set whether physical mouse input pauses Aries (default: false).
+pub fn set_mouse_pauses(enabled: bool) {
+    MOUSE_PAUSES.store(enabled, Ordering::Release);
+}
+
+/// Return whether physical mouse input pauses Aries.
+pub fn mouse_pauses() -> bool {
+    MOUSE_PAUSES.load(Ordering::Acquire)
+}
+
+/// Set whether physical keyboard input pauses Aries (default: false).
+pub fn set_keyboard_pauses(enabled: bool) {
+    KEYBOARD_PAUSES.store(enabled, Ordering::Release);
+}
+
+/// Return whether physical keyboard input pauses Aries.
+pub fn keyboard_pauses() -> bool {
+    KEYBOARD_PAUSES.load(Ordering::Acquire)
+}
+
+/// Update both interrupt pause preferences at once.
+pub fn set_pause_settings(mouse: bool, keyboard: bool) {
+    set_mouse_pauses(mouse);
+    set_keyboard_pauses(keyboard);
+}
 
 fn now_ms() -> u64 {
     let start = EPOCH.get_or_init(Instant::now);

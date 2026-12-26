@@ -1,1 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#1b1b1b" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15"/><path d="M9 7V4.8h6V7"/><path d="M7 7l1 12.5a1.5 1.5 0 001.5 1.4h5a1.5 1.5 0 001.5-1.4L17 7"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="trash">
+  <defs>
+    <linearGradient id="ariesOuterGrad" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#E3ECFF"/>
+      <stop offset="82%" stop-color="#A3C9FF"/>
+      <stop offset="100%" stop-color="#4CC2FF"/>
+    </linearGradient>
+    <linearGradient id="ariesInnerGrad" x1="4" y1="6" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFF0FF"/>
+      <stop offset="55%" stop-color="#4CC2FF"/>
+      <stop offset="100%" stop-color="#0F6CBD"/>
+    </linearGradient>
+    <filter id="ariesDepthShadow" filterUnits="userSpaceOnUse" x="-4" y="-4" width="32" height="32">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="0.85" flood-color="#02172E" flood-opacity="0.58"/>
+    </filter>
+  </defs>
+  <g filter="url(#ariesDepthShadow)">
+    <path d="M10 11V16.5M14 11V16.5" stroke="url(#ariesInnerGrad)" stroke-width="1.75" stroke-linecap="round"/>
+    <path d="M3.5 6.5H20.5M8.5 6.5V4.5C8.5 3.7 9.2 3 10 3H14C14.8 3 15.5 3.7 15.5 4.5V6.5M6 6.5L7 19.5C7.1 20.3 7.8 21 8.6 21H15.4C16.2 21 16.9 20.3 17 19.5L18 6.5" stroke="url(#ariesOuterGrad)" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

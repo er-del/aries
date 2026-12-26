@@ -1,1 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="#1b1b1b" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="12" r="1.6" fill="#1b1b1b" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="#1b1b1b" stroke="none"/><circle cx="17.5" cy="12" r="1.6" fill="#1b1b1b" stroke="none"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="mic-transcribing">
+  <defs>
+    <linearGradient id="ariesOuterGrad" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="48%" stop-color="#E3ECFF"/>
+      <stop offset="82%" stop-color="#A3C9FF"/>
+      <stop offset="100%" stop-color="#4CC2FF"/>
+    </linearGradient>
+    <linearGradient id="ariesInnerGrad" x1="4" y1="6" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DFF0FF"/>
+      <stop offset="55%" stop-color="#4CC2FF"/>
+      <stop offset="100%" stop-color="#0F6CBD"/>
+    </linearGradient>
+    <radialGradient id="ariesDotGrad" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#A3C9FF"/>
+      <stop offset="100%" stop-color="#4CC2FF"/>
+    </radialGradient>
+    <filter id="ariesDepthShadow" filterUnits="userSpaceOnUse" x="-4" y="-4" width="32" height="32">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="0.85" flood-color="#02172E" flood-opacity="0.58"/>
+    </filter>
+  </defs>
+  <g filter="url(#ariesDepthShadow)">
+    <rect x="6" y="4" width="5" height="9" rx="2.5" stroke="url(#ariesOuterGrad)" stroke-width="1.85"/>
+    <path d="M3.5 10.5C3.5 13.5 5.8 15.8 8.5 15.8C11.2 15.8 13.5 13.5 13.5 10.5M8.5 15.8V19.5" stroke="url(#ariesInnerGrad)" stroke-width="1.75" stroke-linecap="round"/>
+    <circle cx="16.5" cy="12" r="1.2" fill="url(#ariesDotGrad)"/>
+    <circle cx="20" cy="12" r="1.2" fill="url(#ariesDotGrad)"/>
+  </g>
+</svg>

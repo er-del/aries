@@ -610,8 +610,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Apply persisted hosted-screenshot consent immediately before any model call.
-    set_hosted_screenshot_consent(prefs.lock().unwrap().hosted_screenshot_consent);
+    // Apply persisted hosted-screenshot consent and interrupt preferences immediately.
+    {
+        let p = prefs.lock().unwrap();
+        set_hosted_screenshot_consent(p.hosted_screenshot_consent);
+        crate::control::physical_gate::set_pause_settings(p.mouse_pauses, p.keyboard_pauses);
+    }
 
     let initial_full = load_authorized_mode() == PermissionMode::Full;
     set_full_mode_indicator(initial_full);
@@ -680,6 +684,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     );
     ui.set_high_contrast(prefs.lock().unwrap().high_contrast);
     ui.set_reduce_motion(prefs.lock().unwrap().reduce_motion);
+    ui.set_mouse_pauses(prefs.lock().unwrap().mouse_pauses);
+    ui.set_keyboard_pauses(prefs.lock().unwrap().keyboard_pauses);
     ui.set_custom_instructions(prefs.lock().unwrap().custom_instructions.as_str().into());
     ui.set_cursor_speed_label(prefs.lock().unwrap().cursor_speed.label().into());
     ui.set_full_mode_active(initial_full);
@@ -1773,6 +1779,56 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
+    // "What interrupts Aries" toggles (saved to ui_state.json, applied live to Pill, aries run & running child).
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let mtx = active_model_tx.clone();
+        ui.on_toggle_mouse_pauses(move || {
+            let (mouse, keyboard) = {
+                let mut p = pr.lock().unwrap();
+                p.mouse_pauses = !p.mouse_pauses;
+                let _ = p.save_to(&pp);
+                (p.mouse_pauses, p.keyboard_pauses)
+            };
+            crate::control::physical_gate::set_pause_settings(mouse, keyboard);
+            if let Some(tx) = mtx.lock().unwrap().as_ref() {
+                let _ = tx.send(crate::overlay::bridge::BridgeCommand::InterruptSettings {
+                    mouse_pauses: mouse,
+                    keyboard_pauses: keyboard,
+                });
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_mouse_pauses(mouse);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let mtx = active_model_tx.clone();
+        ui.on_toggle_keyboard_pauses(move || {
+            let (mouse, keyboard) = {
+                let mut p = pr.lock().unwrap();
+                p.keyboard_pauses = !p.keyboard_pauses;
+                let _ = p.save_to(&pp);
+                (p.mouse_pauses, p.keyboard_pauses)
+            };
+            crate::control::physical_gate::set_pause_settings(mouse, keyboard);
+            if let Some(tx) = mtx.lock().unwrap().as_ref() {
+                let _ = tx.send(crate::overlay::bridge::BridgeCommand::InterruptSettings {
+                    mouse_pauses: mouse,
+                    keyboard_pauses: keyboard,
+                });
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_keyboard_pauses(keyboard);
+            }
+        });
+    }
+
     // Hosted-screenshot consent toggle in Settings
     {
         let ui_w = ui.as_weak();
@@ -1885,7 +1941,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 if let Some(ui) = ui_w.upgrade() {
                     ui.set_full_mode_active(true);
                     ui.set_key_feedback(
-                        "Full mode enabled. Press Ctrl+Alt+S or double-Esc to stop at any time."
+                        "Full mode enabled. Press Ctrl+Alt+S or Esc to stop at any time."
                             .into(),
                     );
                 }

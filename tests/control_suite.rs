@@ -421,7 +421,12 @@ async fn until_logged(io: &Harness, entry: &str) {
 #[tokio::test]
 async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = io
+        .start_with_config(ControlConfig {
+            mouse_pauses: true,
+            ..config()
+        })
+        .await;
     submit(
         &control,
         Update::Ready(Action::Circle {
@@ -467,7 +472,12 @@ async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator(
 #[tokio::test(start_paused = true)]
 async fn slow_motion_crosses_the_deadband_only_on_net_displacement() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = io
+        .start_with_config(ControlConfig {
+            mouse_pauses: true,
+            ..config()
+        })
+        .await;
     control.command("observe".into()).await.unwrap();
     for dx in [3., -3., -3., 3., 2., 2., 2.] {
         io.physical(InputKind::Motion { dx, dy: 0. });
@@ -491,6 +501,7 @@ async fn physical_and_external_motion_accumulate_independently() {
         let control = io
             .start_with_config(ControlConfig {
                 interrupt_on_external_input: true,
+                mouse_pauses: true,
                 ..config()
             })
             .await;
@@ -529,7 +540,12 @@ async fn motion_window_uses_elapsed_time_including_fractional_milliseconds() {
         ([0; 3], [None, None, Some(30)], false),
     ] {
         let io = Arc::new(Harness::default());
-        let control = io.start().await;
+        let control = io
+            .start_with_config(ControlConfig {
+                mouse_pauses: true,
+                ..config()
+            })
+            .await;
         control.command("watch".into()).await.unwrap();
         let base = Instant::now();
         for ((us, server_time_ms), dx) in times.into_iter().zip(server).zip([3., 3., 1.]) {
@@ -557,7 +573,12 @@ async fn motion_window_uses_elapsed_time_including_fractional_milliseconds() {
 async fn motion_has_no_sample_cap_and_preserves_large_opposing_steps() {
     for final_dx in [0.125, -7.] {
         let io = Arc::new(Harness::default());
-        let control = io.start().await;
+        let control = io
+            .start_with_config(ControlConfig {
+                mouse_pauses: true,
+                ..config()
+            })
+            .await;
         control.command("watch".into()).await.unwrap();
         for _ in 0..768 {
             io.physical(InputKind::Motion {
@@ -589,7 +610,12 @@ async fn motion_has_no_sample_cap_and_preserves_large_opposing_steps() {
 #[tokio::test(start_paused = true)]
 async fn motion_does_not_carry_across_turns_cancel_pause_or_resume() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = io
+        .start_with_config(ControlConfig {
+            mouse_pauses: true,
+            ..config()
+        })
+        .await;
     let edge = || io.physical(InputKind::Motion { dx: 6., dy: 0. });
     control.command("watch".into()).await.unwrap();
     until_inputs(&io, 2).await;
@@ -619,9 +645,6 @@ async fn motion_does_not_carry_across_turns_cancel_pause_or_resume() {
     control.command("watch".into()).await.unwrap();
     edge();
     io.physical(key("Escape"));
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    edge();
-    io.physical(key("Escape"));
     assert_eq!(
         control.status().await.unwrap().state,
         SessionState::Terminated
@@ -634,6 +657,7 @@ async fn motion_in_idle_gaps_clears_displacement_and_external_motion_requires_op
     let control = io
         .start_with_config(ControlConfig {
             interrupt_on_external_input: true,
+            mouse_pauses: true,
             ..config()
         })
         .await;
@@ -679,20 +703,15 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let mut events = control.events().await.unwrap();
-    io.physical(key("Escape"));
+    // Synthetic Esc sent by Aries itself must NEVER stop or pause.
     io.input.push(InputEvent {
         server_time_ms: None,
         kind: key("Escape"),
         source: InputSource::Synthetic,
         at: Instant::now(),
     });
-    tokio::time::advance(config().double_escape_window + Duration::from_millis(1)).await;
-    io.physical(key("Escape"));
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert!(matches!(
-        events.try_recv(),
-        Ok(SessionEvent::State(SessionState::Paused))
-    ));
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    // One physical press of Escape ends the task immediately (no second Esc needed).
     io.physical(key("Escape"));
     until_state(&control, SessionState::Terminated).await;
     assert!(matches!(
@@ -759,8 +778,11 @@ async fn begin_edit_releases_before_focus_and_locks_execution_until_submit_or_re
     io.hud.push(OverlayEvent::ResumeClicked);
     until_state(&control, SessionState::Ready).await;
     submit(&control, Update::Begin(Kind::Action)).await.unwrap();
+    // Default keyboard_pauses=false: plain key does not pause; Escape terminates.
     io.physical(key("a"));
-    until_state(&control, SessionState::Paused).await;
+    assert_ne!(control.status().await.unwrap().state, SessionState::Paused);
+    io.physical(key("Escape"));
+    until_state(&control, SessionState::Terminated).await;
 }
 
 fn delete() -> Update {
@@ -1016,6 +1038,7 @@ async fn review_scroll_requires_a_physical_current_presentation_hit() {
         let control = io
             .start_with_config(ControlConfig {
                 interrupt_on_external_input: true,
+                mouse_pauses: true,
                 ..config()
             })
             .await;
@@ -1595,15 +1618,30 @@ async fn cancellation_paths_discard_reviews_including_clicks_outside_the_hud() {
         match event {
             0 => control.cancel_review(id).await.unwrap(),
             1 => io.hud.push(OverlayEvent::CancelClicked(id)),
-            2 => io.physical(InputKind::Button {
-                button: MouseButton::Left,
-                pressed: true,
-                on_overlay: false,
-            }),
-            3 => io.physical(InputKind::Scroll { delta: 1 }),
+            2 => {
+                // Default mouse_pauses=false: click outside HUD does NOT approve or pause.
+                io.physical(InputKind::Button {
+                    button: MouseButton::Left,
+                    pressed: true,
+                    on_overlay: false,
+                });
+                assert_eq!(control.status().await.unwrap().state, SessionState::Reviewing);
+                control.cancel_review(id).await.unwrap();
+            }
+            3 => {
+                // Default mouse_pauses=false: scroll does NOT approve or pause.
+                io.physical(InputKind::Scroll { delta: 1 });
+                assert_eq!(control.status().await.unwrap().state, SessionState::Reviewing);
+                control.cancel_review(id).await.unwrap();
+            }
             _ => io.physical(key("Escape")),
         }
-        let status = until_state(&control, SessionState::Paused).await;
+        let expected = if event == 4 {
+            SessionState::Terminated
+        } else {
+            SessionState::Paused
+        };
+        let status = until_state(&control, expected).await;
         assert_eq!(status.review_id, None);
         control.resume().await.unwrap();
         assert!(click_confirm(&io, &control, id).await.is_err());
@@ -1797,7 +1835,11 @@ async fn grounded_click_confirms_a_change_inside_its_box_without_a_visual_worker
     let profile: ProfileConfig =
         toml::from_str("adapter='systemone'\nendpoint='http://127.0.0.1:1'").unwrap();
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         None,
@@ -2063,8 +2105,11 @@ async fn timed_trajectory_applies_button_edges_and_scroll_once_at_capture_offset
 #[tokio::test(start_paused = true)]
 async fn physical_takeover_drops_remaining_motor_rows_during_held_drag() {
     let (io, control, pending) = trajectory().await;
+    control.set_interrupt_prefs(true, false).await.unwrap();
     io.physical(InputKind::Motion { dx: -10., dy: 0. });
-    until_state(&control, SessionState::Paused).await;
+    timeout(Duration::from_secs(2), until_state(&control, SessionState::Paused))
+        .await
+        .expect("expected Paused when mouse_pauses is enabled");
     assert!(pending.await.unwrap().is_err());
     assert!(io.trace.lock().unwrap().contains(&"release"));
     assert!(
@@ -2388,8 +2433,11 @@ async fn new_command_fences_old_brain_and_tool_result_returns_to_active_stream()
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     events.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
     until_logged(&io, "play").await;
+    // Default keyboard_pauses=false: Space does not pause; Escape terminates immediately.
     io.physical(key("Space"));
-    until_state(&control, SessionState::Paused).await;
+    assert_ne!(control.status().await.unwrap().state, SessionState::Paused);
+    io.physical(key("Escape"));
+    until_state(&control, SessionState::Terminated).await;
     assert!(ctx.cancellation_token.is_cancelled());
 }
 
@@ -2481,7 +2529,12 @@ async fn duplex_speech_forwards_pcm_and_barge_in_flushes_playback() {
 #[tokio::test]
 async fn brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue() {
     let io = duplex_harness();
-    let control = io.start().await;
+    let control = io
+        .start_with_config(ControlConfig {
+            keyboard_pauses: true,
+            ..config()
+        })
+        .await;
     let mic = io.microphones.lock().unwrap()[0].clone();
     mic.unbounded_send(voiced_onset()).unwrap();
     until_inputs(&io, 2).await;
@@ -2835,7 +2888,11 @@ async fn with_stalled_audio(
         fail_flush,
     });
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         Some(audio.clone()),
@@ -3031,7 +3088,12 @@ async fn a_wait_action_cannot_outlive_the_action_deadline() {
 #[tokio::test]
 async fn keyboard_takeover_preempts_a_stalled_canvas_update() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = io
+        .start_with_config(ControlConfig {
+            keyboard_pauses: true,
+            ..config()
+        })
+        .await;
     io.stall_canvas.store(true, Ordering::Relaxed);
     let active = control.clone();
     let draw = tokio::spawn(async move {
@@ -3753,7 +3815,11 @@ async fn brain_error_during_local_review_reports_error_without_cancelling_review
     let io = Arc::new(Harness::default());
     let brain_tx = Arc::new(std::sync::Mutex::new(None));
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         None,
@@ -3833,7 +3899,11 @@ async fn targeted_live_cancellation_during_playback_keeps_sibling_deferred_call(
         gate: gate.clone(),
     });
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         Some(audio),
@@ -3974,7 +4044,11 @@ async fn brain_eof_during_playback_preserves_active_microphone_recognizer() {
     let drop_first = Arc::new(tokio::sync::Notify::new());
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         Some(Arc::new(GatedAudio {
@@ -6003,7 +6077,11 @@ async fn ready_cancellation_beats_draining_a_queued_tool_when_active_job_complet
         cancel: Default::default(),
     });
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         Some(io.clone()),
@@ -6162,7 +6240,11 @@ async fn exhausted_coop_budget_cancellation_still_beats_draining_a_queued_tool()
         budget_exhausted: budget_exhausted.clone(),
     });
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         Some(io.clone()),
@@ -7056,7 +7138,11 @@ async fn barge_in_samples_the_active_output_before_flushing() {
     let io = duplex_harness();
     let audio = Arc::new(MockAudio::new());
     let control = start_control(
-        config(),
+        ControlConfig {
+            mouse_pauses: true,
+            keyboard_pauses: true,
+            ..config()
+        },
         io.clone(),
         io.clone(),
         Some(audio.clone()),
@@ -8309,6 +8395,8 @@ mod m1 {
     fn settings() -> ControlConfig {
         let mut cfg = config();
         cfg.session_events.enabled = true;
+        cfg.mouse_pauses = true;
+        cfg.keyboard_pauses = true;
         cfg
     }
 
@@ -9944,4 +10032,85 @@ async fn user_input_never_pauses_and_esc_or_ctrl_alt_s_stops_task() {
         pressed: true,
     });
     assert_ne!(c3.status().await.unwrap().state, SessionState::Terminated);
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_switches_all_four_combinations_and_resume() {
+    for (mouse_pauses, keyboard_pauses) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+    ] {
+        let io = Arc::new(Harness::default());
+        let control = io
+            .start_with_config(ControlConfig {
+                mouse_pauses,
+                keyboard_pauses,
+                ..config()
+            })
+            .await;
+        control.command("watch".into()).await.unwrap();
+
+        // Synthetic input and clicks on Aries's own buttons NEVER pause.
+        io.input.push(InputEvent {
+            source: InputSource::Synthetic,
+            at: Instant::now(),
+            server_time_ms: None,
+            kind: InputKind::Motion { dx: 100., dy: 100. },
+        });
+        io.physical(InputKind::Button {
+            button: MouseButton::Left,
+            pressed: true,
+            on_overlay: true,
+        });
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+        // Tiny accidental mouse bump (within 6 px deadband) NEVER pauses.
+        io.physical(InputKind::Motion { dx: 3., dy: 0. });
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+        // Deliberate mouse move pauses ONLY when mouse_pauses is on.
+        io.physical(InputKind::Motion { dx: 20., dy: 0. });
+        if mouse_pauses {
+            assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+            assert!(io.trace.lock().unwrap().contains(&"release"));
+            control.resume().await.unwrap();
+            assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+            control.command("watch".into()).await.unwrap();
+        } else {
+            assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        }
+
+        // Physical key pauses ONLY when keyboard_pauses is on.
+        io.physical(InputKind::Key {
+            key: "Key".into(),
+            pressed: true,
+        });
+        if keyboard_pauses {
+            assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+            assert!(io.trace.lock().unwrap().contains(&"release"));
+            control.resume().await.unwrap();
+            assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+            control.command("watch".into()).await.unwrap();
+        } else {
+            assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        }
+
+        // Live toggle applies immediately to a running task.
+        control.set_interrupt_prefs(false, false).await.unwrap();
+        io.physical(InputKind::Motion { dx: 40., dy: 0. });
+        io.physical(InputKind::Key {
+            key: "Key".into(),
+            pressed: true,
+        });
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+        // Single physical Escape ALWAYS ends the task regardless of switch state.
+        io.physical(InputKind::Key {
+            key: "Escape".into(),
+            pressed: true,
+        });
+        assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+    }
 }

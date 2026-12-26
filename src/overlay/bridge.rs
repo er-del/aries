@@ -74,6 +74,10 @@ pub enum BridgeCommand {
     Stop,
     Pause,
     Resume,
+    InterruptSettings {
+        mouse_pauses: bool,
+        keyboard_pauses: bool,
+    },
     Quit,
 }
 

@@ -817,8 +817,14 @@ pub struct ControlConfig {
     pub screenshots: crate::config::ScreenshotSettings,
     pub interrupt_on_external_input: bool,
     /// Legacy field kept for config compatibility; user mouse/keyboard input
-    /// never auto-pauses a task (Aries waits safely instead of pausing).
+    /// pauses only when the user enables `mouse_pauses` / `keyboard_pauses`.
     pub pause_on_user_input: bool,
+    /// When true, physical mouse movement (> deadband), clicks (outside Aries),
+    /// or scrolling pause the active task until the user presses Resume.
+    pub mouse_pauses: bool,
+    /// When true, physical key presses pause the active task until the user
+    /// presses Resume.
+    pub keyboard_pauses: bool,
     pub unknown_text_focus: UnknownTextFocus,
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
@@ -883,6 +889,8 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             memory: Default::default(),
             interrupt_on_external_input: settings.interrupt_on_external_input,
             pause_on_user_input: false,
+            mouse_pauses: false,
+            keyboard_pauses: false,
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,
@@ -1008,6 +1016,7 @@ enum Control {
     SetPermissionModeFull(FullModeToken, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
+    SetInterruptPrefs(bool, bool, Reply<()>),
     SetMuted(bool, Reply<()>),
     ReloadMemory(Reply<()>),
     Stop(Reply<()>),
@@ -1380,6 +1389,18 @@ impl ControlHandle {
 
     pub async fn set_motion_trail(&self, enabled: bool) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::SetMotionTrail(enabled, tx)).await
+    }
+
+    /// Update live "What interrupts Aries" pause toggles on a running owner.
+    pub async fn set_interrupt_prefs(
+        &self,
+        mouse_pauses: bool,
+        keyboard_pauses: bool,
+    ) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| {
+            Control::SetInterruptPrefs(mouse_pauses, keyboard_pauses, tx)
+        })
+        .await
     }
 
     pub async fn set_muted(&self, muted: bool) -> Result<(), ControlError> {

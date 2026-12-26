@@ -382,14 +382,20 @@ async fn launch(
             overlay.clone(),
         )
     });
-    // Load saved hosted-screenshot consent so `aries run` matches the user's UI choice.
+    // Load saved hosted-screenshot consent and interrupt preferences so `aries run` matches the UI.
     let saved_prefs = aries::ui::state::UiPreferences::load_from(
         &aries::ui::state::UiPreferences::default_path(),
     );
     aries::ui::setup::set_hosted_screenshot_consent(saved_prefs.hosted_screenshot_consent);
+    aries::control::physical_gate::set_pause_settings(
+        saved_prefs.mouse_pauses,
+        saved_prefs.keyboard_pauses,
+    );
     let mut control_config = control::ControlConfig::from(&app);
     // Load permission mode ONLY from sealed local Credential Manager consent, never from config.toml.
     control_config.permission_mode = aries::control::permission::load_authorized_mode();
+    control_config.mouse_pauses = saved_prefs.mouse_pauses;
+    control_config.keyboard_pauses = saved_prefs.keyboard_pauses;
     aries::overlay::hud_snapshot::set_full_mode_indicator(control_config.permission_mode.is_full());
     control_config.ui_memory_enabled = true;
     let control = ControlHandle::start_with_runtime(
