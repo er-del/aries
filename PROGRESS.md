@@ -155,9 +155,7 @@ After reviewing the command bar screenshots in `docs/screenshots/command_bar/`, 
   - `cargo build --release` → **0 errors**.
 
 ### Still unconnected / untested after Phase 5 (honest list)
-- Live `AriesMorphSurface` (`Orb/Pill/Panel`) window is currently available via `cargo run --example preview_surface`; `aries.exe` hotkey currently raises `MainWindow` instead of a separate borderless hidden `Pill` window.
-- `MainWindow` **Memory** tab CRUD (`edit`/`delete`/`export`) is unit-tested in `src/ui/memory_vm.rs` but not yet connected to the live `MemoryStore` file callbacks inside `src/ui/app.rs`.
-- `SetupWizardWindow` is not yet auto-launched on first run inside `src/ui/app.rs`, and hosted-screenshot consent is stored in `SetupProgress` but not yet enforced inside the live model-routing pipeline.
+- See `Phase 5.2 Live QA (a9a7aa2)` at the bottom of this file for the current up-to-date list of un-wired and untested items.
 - `ConfirmPromptWindow` is not yet wired to live `ControlRuntime` reviewing state or `WH_KEYBOARD_LL`/`WH_MOUSE_LL` physical-input event timestamps (Settings `Enable Full mode` currently trusts the UI button click callback).
 - Interactive desktop benchmarks (hotkey→visible p50, idle CPU/RAM) and 150% Windows display-scaling visual check were not run automatically (no mouse/keyboard taken).
 - `surface_loopback_suite::ipc::gate_02_evaluator_escalates` was previously verified passing on clean `HEAD` without the uncommitted `tests/fixtures/surface/*` edits (left untouched).
@@ -235,7 +233,7 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
   4. Multi-step Gemini Live loop not yet wired into floating Pill; Settings `"Pause when I use mouse or keyboard"` toggle not yet synced to live `ControlConfig`.
   5. Human-only visual/physical checks listed in `docs/QA.md`.
 
-### Skydive-style takeover & features implemented (awaiting `"go"` for live release test)
+### Skydive-style takeover & features implemented (`a9a7aa2`) — Live QA DONE
 - **Why app was in Full mode:** Left persisted in Windows Credential Manager (`aries/permission_mode`) from the Phase 4 live stop test (noted in `PROGRESS.md` line 55). Only `authorize_full_mode_from_ui` / `prompt_and_authorize_full_mode` can store Full mode; switched back to **`ask`**.
 - **Always-on takeover (Pause switch removed):**
   - Removed `"Pause when I use mouse or keyboard"` toggle from Settings; replaced with `"Always on"` badge and plain note.
@@ -247,4 +245,15 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
   - Pill now shows concise model ID (e.g. `gemini-live-1`), Panel `Dark`/`Light` label is centered, `Ctrl+Alt+Space` terminates active tasks, and non-instant Pill commands delegate to `aries.exe run --text-only --headless` (API key from `CredManStore` in memory only, cancelled on Stop / follow-up steering).
 - **Fixed `aries run` screenshot consent:** [src/main.rs](src/main.rs) loads `UiPreferences::default_path().hosted_screenshot_consent` into `set_hosted_screenshot_consent(...)` before starting `ControlHandle`.
 - **Verified (automated):** `ui::` + `overlay::aries_cursor` **34/34**, `phase4_permissions_suite` **12/12**, `control_suite -- takeover_is_always_on` **1/1**, `cargo clippy --all-targets -- -D warnings` **No issues found**, `cargo build --release` **0 errors, 0 warnings** (`7m 41s`).
-- **Untested live (waiting for `"go"`):** Always-on takeover + `"Paused - you took over"` on real desktop, `Ctrl+Alt+Space` stopping an active task, follow-up steering during a Pill model task, `aries run` sending images with consent enabled, live `resvg` cursor rendering during tasks, click-through highlight/guide-only drawing, Settings `Custom instructions` / `Cursor speed` / `Reset memory`, and 3 s auto-resume after screen re-check.
+- **Phase 5.2 Live QA (`a9a7aa2`, Ask mode, backup restored — see [docs/QA.md](docs/QA.md)):**
+  - `%LOCALAPPDATA%\Aries` backed up (`15` files) and restored (`15` files, `MODE=ask`). `0` test `Notepad` windows left open.
+  - **Verified live (`aries.exe ui`):** `33.4 MB` RAM, `HOVER_OPENED_PILL=False`, `CLICK_PILL=True FOCUSED=True`, `PANEL_OPENED=True`, `"open Notepad"` (`0 -> 1`), `Ctrl+Alt+S` stop (`ALIVE_AFTER_STOP=True`, `action_log`: `stopped`). Visually inspected `surface_orb.png`, `surface_pill.png` (short **`gemini-live-1`** label), and `surface_panel.png` (centered **`Dark`** label, `"Ask mode (safe)"`, real `0 calls` recents).
+  - **Verified live (`aries.exe run`, `gemini-live-1`, Ask mode, default always-on takeover):**
+    - **Hosted screenshot consent respected:** zero `hosted_screenshot_omitted_no_consent` warnings; `usage-2026-12-26.jsonl` recorded `images_sent: 2`, `input_tokens: 10635`, `output_tokens: 69`, `micro_usd: 8287`.
+    - **Always-on Skydive takeover fired live:** both runs paused immediately on physical mouse motion and logged `"reason":"Paused - you took over"` in `action_log-2026-12-26.jsonl` (Run 2 launched & focused Notepad before pausing). CLI stderr prints `"Physical input paused automation."` (minor wording mismatch).
+- **Still un-wired / untested live:**
+  - `TakeoverAutoResume` (3 s screen re-check auto-resume) is unit-tested in `src/ui/state.rs` but not yet connected to `control/owner`'s live timer.
+  - `ActionHighlight` (`guide_only`) is stored in `src/overlay/hud_snapshot.rs` but not yet drawn in `src/ui/cursor_win32.rs`; per-step glide coords from `run_model_task_from_pill` are not yet pushed to `cursor_win32.rs`.
+  - `run_model_task_from_pill` keeps `stdin` piped to `aries.exe run --text-only --headless --prompt ...` without sending `quit\n`; live test confirmed `aries.exe run` stays waiting in `Ready` (`EXITED=False` after 30 s).
+  - Untested live / needs human check: Pill non-instant model task + follow-up steering, `Ctrl+Alt+Space` stopping an active task, double-Esc (1 s) during a live task, Settings new controls clicked live (`Custom instructions`, `Cursor speed`, `Reset memory`), visual eyeball of `Aries.Cursor` unchanged SVGs & translucent surface over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides them from BitBlt), `Enable Full…` / `Allow once` physical-input checks, `Models` key Save/Remove/Test, `Memory` JSON CRUD, `Activity` filter clicks, `Setup` wizard, tray right-click menu, `150%` DPI scaling, and repeat UI-memory action after moving a window.
+- **Next step:** Wire `TakeoverAutoResume` into `control/owner`, render `ActionHighlight` + per-step glide coords in `cursor_win32.rs`, send `quit\n` (or add single-shot exit) in `run_model_task_from_pill`, align CLI stderr `"Paused - you took over"` wording, and run the human-only checks above.
