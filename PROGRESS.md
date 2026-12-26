@@ -333,10 +333,15 @@ Phase 5 is complete for this conversation. **Stop before Phase 6.**
 - **`control_suite`** (stopped during full run because two legacy tests spin waiting for `Paused`): `m1::motion_restarts_at_review_acceptance_even_with_the_card_visible` and `m1::physical_key_at_1950_ms_after_start_and_resume_has_no_grace`, plus ~20 legacy motion-deadband / takeover-pause assertions (`double_escape_ignores_synthetic_keys_and_escapes_outside_the_window`, `slow_motion_crosses_the_deadband_only_on_net_displacement`, `motion_*`, `keyboard_takeover_preempts_a_stalled_canvas_update`, `begin_edit_releases_before_focus_and_locks_execution_until_submit_or_resume`, `brain_barge_in_keeps_both_halves_of_the_utterance_on_one_dialogue`, `cancellation_paths_discard_reviews_including_clicks_outside_the_hud`, `review_scroll_requires_a_physical_current_presentation_hit`, etc.). Left untouched because user asked to stop and only fix `authority_suite`, `block_suite`, and `compound_stress_suite` before running clippy/release/reporting.
 - Full `cargo test --no-fail-fast` did not complete past `control_suite` due to those two spinning legacy tests.
 
-### Untested live (waiting for user `"go"`)
-- Live long typing task (user moving mouse, clicking, scrolling, typing, switching windows, verifying `"Waiting for you"` + auto-continue, and pressing `Esc` once to stop).
-- Live web task with Chrome already open (reuses last-used window + opens new tab without replacing/closing tabs) and again with Chrome closed (launches once).
-- Live Tray manual `Pause` → Pill/Tray `Resume` continuation.
+### Live tests verified (Ask mode, real user input — no simulated input)
+- **Web task with Chrome already open (`open https://example.com`, 0 model calls):** `BEFORE Chrome windows: 1` (`PID 15008`, Claude tab) → `AFTER Chrome windows: 1` (`PID 15008`, `Example Domain - Google Chrome`). User confirmed original Claude tab stayed open next to `Example Domain` (reused window + new tab, no second Chrome launched).
+- **Long typing task in Notepad (~1,100 chars, 0 model calls):** reused existing Notepad window (`PID 15224`, `verified`), printed **`Waiting for you`** twice without pausing or showing a Resume prompt, user confirmed Aries kept out of other windows while switching/typing and continued automatically when returning to Notepad, and one press of **`Esc`** stopped immediately (`action_log-2026-12-26.jsonl`: `source: "operator"`, `action_kind: "stop"`, `target_summary: "escape"`, `outcome: "stopped"`, `reason: "Escape pressed"`).
+- **Web task with Chrome closed (`open https://example.com`, 0 model calls):** `BEFORE Chrome windows: 0` → `AFTER Chrome windows: 1` (`PID 1004`, `Example Domain - Google Chrome`). Launched once and exited cleanly.
+
+### Untested live (honest list)
+- Manual tray **`Pause` → Pill/tray `Resume`** continuation (wired and unit-tested, not clicked live in this pass).
+- Minor cosmetic: CLI stdout still prints `"Double-Esc to stop."` (`HINT_DOUBLE_ESC` in `src/ui_copy.rs`).
+- `control_suite` legacy takeover/motion-deadband tests (listed above) still need updating.
 
 ### Note
 - Uncommitted `assets/`, `docs/screenshots/`, and `tests/fixtures/surface/*` / `tests/surface_loopback_suite.rs` edits were left completely unchanged.
