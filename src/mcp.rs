@@ -1946,6 +1946,51 @@ impl Dispatcher<'_> {
     }
 
     async fn find_element_tool(&self, args: FindElementArgs) -> Result<Value, Value> {
+        let hwnd = if let Some(raw_id) = args.window_id.as_deref() {
+            let Some(parsed) = Self::parse_hwnd(Some(raw_id)) else {
+                return Ok(tool_result(
+                    json!({
+                        "status": "error",
+                        "code": "invalid_window_id",
+                        "matches": [],
+                        "reason": format!("Requested window_id '{raw_id}' is invalid; refusing to search another window."),
+                    }),
+                    true,
+                ));
+            };
+            match self.host.list_windows().await {
+                Ok(Some(wins)) => {
+                    let exists = wins
+                        .iter()
+                        .any(|w| Self::parse_hwnd(Some(w.id.as_str())) == Some(parsed));
+                    if !exists {
+                        return Ok(tool_result(
+                            json!({
+                                "status": "error",
+                                "code": "window_not_found",
+                                "matches": [],
+                                "reason": format!("Requested window_id '{raw_id}' was not found; refusing to search another window."),
+                            }),
+                            true,
+                        ));
+                    }
+                }
+                _ => {
+                    return Ok(tool_result(
+                        json!({
+                            "status": "error",
+                            "code": "window_not_found",
+                            "matches": [],
+                            "reason": format!("Could not verify requested window_id '{raw_id}'; refusing to search another window."),
+                        }),
+                        true,
+                    ));
+                }
+            }
+            Some(parsed)
+        } else {
+            None
+        };
         let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new() else {
             return Ok(tool_result(
                 json!({
@@ -1956,7 +2001,6 @@ impl Dispatcher<'_> {
                 true,
             ));
         };
-        let hwnd = Self::parse_hwnd(args.window_id.as_deref());
         let max_results = args.max_results.unwrap_or(20).clamp(1, 100);
         match uia
             .find_elements(
@@ -2861,5 +2905,40 @@ mod tests {
             }
         });
         assert!(params::<ConsultHostAgentArgs>(with_nested_confirm).is_err());
+    }
+
+    #[tokio::test]
+    async fn find_element_rejects_invalid_and_missing_window_id() {
+        let (host, _driver) = test_host().await;
+        let dispatcher = Dispatcher::new(&host);
+
+        let bad = dispatcher
+            .dispatch(tool(
+                10,
+                "find_element",
+                json!({"name": "File", "window_id": "not-an-hwnd"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+        let bad_body: Value =
+            serde_json::from_str(bad["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_body["code"], "invalid_window_id");
+
+        let missing = dispatcher
+            .dispatch(tool(
+                11,
+                "find_element",
+                json!({"name": "File", "window_id": "0xdeadbeef"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing["result"]["isError"], true);
+        let missing_body: Value =
+            serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(missing_body["code"], "window_not_found");
+
+        dispatcher.retire().await;
+        host.stop().await.unwrap();
     }
 }

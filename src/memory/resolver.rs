@@ -199,7 +199,9 @@ impl FourTierResolver {
     pub fn new(store: UiMemoryStore) -> Self {
         Self {
             store,
-            uia_timeout: Duration::from_millis(250),
+            // Cold baseline max was 3084 ms (Notepad 'File' R1); repeat max was 1241 ms
+            // (Notepad 'Edit'), Explorer max 862 ms, Edge max 756 ms. Keeping 1500 ms for now.
+            uia_timeout: Duration::from_millis(1500),
             last_scroll: std::sync::Mutex::new(None),
         }
     }
@@ -225,13 +227,26 @@ impl FourTierResolver {
         let norm_app = normalize_app(&ctx.app);
         let mut model_calls = 0u32;
         let mut discarded_stale = false;
+        let mut trace = crate::telemetry::RequestTraceRecord {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            request_kind: "resolve".into(),
+            memory_tier: "none".into(),
+            ..Default::default()
+        };
 
         // Tier 1: Direct API / keyboard shortcut / instant command grammar.
         let last_scroll = *self.last_scroll.lock().unwrap();
         if let Some(intent) = instant::match_intent(phrase, last_scroll, started, Some(&ctx.app)) {
+            trace.memory_tier = "instant".into();
+            trace.resolve_ms = started.elapsed().as_millis() as u64;
+            let act_t = Instant::now();
             let outcome = backend.execute_intent(&intent, ctx).await;
+            trace.action_ms = act_t.elapsed().as_millis() as u64;
+            trace.total_ms = started.elapsed().as_millis() as u64;
             match outcome {
                 Ok(exec) => {
+                    trace.outcome = if exec.verified { "ok" } else { "unverified" }.into();
+                    crate::telemetry::append_trace(trace);
                     if let Intent::Scroll { dx, dy, pages } = &intent {
                         let actual_dy = if *pages != 0.0 {
                             (pages * f64::from(ctx.bounds.height) * instant::PAGE_FRACTION).round()
@@ -261,6 +276,9 @@ impl FourTierResolver {
                     });
                 }
                 Err(err) => {
+                    trace.outcome = "failed".into();
+                    trace.error = Some(err.clone());
+                    crate::telemetry::append_trace(trace);
                     let record = self.finish_log(
                         norm_phrase,
                         norm_app,
@@ -281,16 +299,22 @@ impl FourTierResolver {
 
         // Load saved memory entry for (phrase, app) once for Tiers 2 & 3.
         let cached = self.store.find(&norm_phrase, &norm_app)?;
+        trace.resolve_ms = started.elapsed().as_millis() as u64;
 
         // Tier 2: Saved UI Automation selector.
         if let Some(ref entry) = cached
             && let Some(ref selector) = entry.selector
         {
-            match backend.find_selector(selector, ctx, self.uia_timeout).await {
+            let uia_t = Instant::now();
+            let uia_res = backend.find_selector(selector, ctx, self.uia_timeout).await;
+            let uia_elapsed = uia_t.elapsed();
+            trace.uia_search_ms = uia_elapsed.as_millis() as u64;
+            match uia_res {
                 Ok(Some(found)) if found.protected => {
                     // Never keep or act on a password field discovered via saved memory.
                     let _ = self.store.delete(&entry.id);
                     discarded_stale = true;
+                    trace.retries += 1;
                 }
                 Ok(Some(found)) => {
                     if let Some(rect) = found.rect {
@@ -298,10 +322,16 @@ impl FourTierResolver {
                             rect.x.saturating_add((rect.width / 2) as i32),
                             rect.y.saturating_add((rect.height / 2) as i32),
                         );
+                        let act_t = Instant::now();
                         if let Ok(exec) = backend.execute_at(&entry.action, Some(center), ctx).await
                             && exec.verified
                             && !exec.target_is_password
                         {
+                            trace.action_ms = act_t.elapsed().as_millis() as u64;
+                            trace.memory_tier = "uia_selector".into();
+                            trace.outcome = "ok".into();
+                            trace.total_ms = started.elapsed().as_millis() as u64;
+                            crate::telemetry::append_trace(trace);
                             let _ = self.store.record_hit(&entry.id);
                             let record = self.finish_log(
                                 norm_phrase,
@@ -318,13 +348,34 @@ impl FourTierResolver {
                                 error: None,
                             });
                         }
+                        trace.action_ms = act_t.elapsed().as_millis() as u64;
                     }
                     let _ = self.store.delete(&entry.id);
                     discarded_stale = true;
+                    trace.retries += 1;
                 }
-                _ => {
+                Err(ref err)
+                    if err.to_ascii_lowercase().contains("timeout")
+                        || uia_elapsed >= self.uia_timeout =>
+                {
+                    // Never delete a saved selector on timeout; the search did not finish.
+                    trace.uia_timeout_fallback = true;
+                    trace.retries += 1;
+                }
+                Ok(None) if uia_elapsed >= self.uia_timeout => {
+                    // Never delete a saved selector on timeout; the search did not finish.
+                    trace.uia_timeout_fallback = true;
+                    trace.retries += 1;
+                }
+                Ok(None) => {
+                    // Completed search in the target window confirmed it no longer matches.
                     let _ = self.store.delete(&entry.id);
                     discarded_stale = true;
+                    trace.retries += 1;
+                }
+                Err(_) => {
+                    // Incomplete/errored search must not delete a potentially valid selector.
+                    trace.retries += 1;
                 }
             }
         }
@@ -336,50 +387,73 @@ impl FourTierResolver {
         {
             let env_ok = pos.environment_matches(&ctx.app_version, ctx.dpi, ctx.theme);
             let mut verified_hit = false;
-            if env_ok
-                && let Ok(frame) = backend.capture_frame(ctx).await
-            {
-                let (px, py) = pos.corner.resolve(ctx.bounds, pos.dx, pos.dy);
-                let fx = px - ctx.bounds.x;
-                let fy = py - ctx.bounds.y;
-                if let Some(live_patch) = PatchSignature::capture(&frame, fx, fy, PATCH_SIZE)
-                    && pos.patch.matches(&live_patch, PATCH_MAD_THRESHOLD)
-                {
-                    if let Ok(exec) = backend.execute_at(&entry.action, Some((px, py)), ctx).await
-                        && exec.verified
-                        && !exec.target_is_password
+            if env_ok {
+                let ss_t = Instant::now();
+                let frame_res = backend.capture_frame(ctx).await;
+                trace.screenshot_ms += ss_t.elapsed().as_millis() as u64;
+                if let Ok(frame) = frame_res {
+                    let (px, py) = pos.corner.resolve(ctx.bounds, pos.dx, pos.dy);
+                    let fx = px - ctx.bounds.x;
+                    let fy = py - ctx.bounds.y;
+                    if let Some(live_patch) = PatchSignature::capture(&frame, fx, fy, PATCH_SIZE)
+                        && pos.patch.matches(&live_patch, PATCH_MAD_THRESHOLD)
                     {
-                        let _ = self.store.record_hit(&entry.id);
-                        let record = self.finish_log(
-                            norm_phrase,
-                            norm_app,
-                            ResolutionStep::SavedPosition,
-                            0,
-                            false,
-                            true,
-                            started,
-                        );
-                        return Ok(ResolutionResult {
-                            record,
-                            saved: false,
-                            error: None,
-                        });
+                        let act_t = Instant::now();
+                        if let Ok(exec) = backend.execute_at(&entry.action, Some((px, py)), ctx).await
+                            && exec.verified
+                            && !exec.target_is_password
+                        {
+                            trace.action_ms = act_t.elapsed().as_millis() as u64;
+                            trace.memory_tier = "relative_pos".into();
+                            trace.outcome = "ok".into();
+                            trace.total_ms = started.elapsed().as_millis() as u64;
+                            crate::telemetry::append_trace(trace);
+                            let _ = self.store.record_hit(&entry.id);
+                            let record = self.finish_log(
+                                norm_phrase,
+                                norm_app,
+                                ResolutionStep::SavedPosition,
+                                0,
+                                false,
+                                true,
+                                started,
+                            );
+                            return Ok(ResolutionResult {
+                                record,
+                                saved: false,
+                                error: None,
+                            });
+                        }
+                        trace.action_ms = act_t.elapsed().as_millis() as u64;
+                        verified_hit = true;
                     }
-                    verified_hit = true;
                 }
             }
             if !verified_hit || !env_ok {
                 let _ = self.store.delete(&entry.id);
                 discarded_stale = true;
+                trace.retries += 1;
             }
         }
 
         // Tier 4: Model lookup -> execute -> verify -> save if non-password.
         model_calls += 1;
+        trace.memory_tier = "model".into();
+        let ss_t = Instant::now();
         let frame = backend.capture_frame(ctx).await.ok();
+        trace.screenshot_ms += ss_t.elapsed().as_millis() as u64;
+        let model_t = Instant::now();
         let proposal = match model.locate(phrase, ctx, frame.as_ref()).await {
-            Ok(Some(p)) => p,
+            Ok(Some(p)) => {
+                trace.model_call_ms = model_t.elapsed().as_millis() as u64;
+                p
+            }
             Ok(None) => {
+                trace.model_call_ms = model_t.elapsed().as_millis() as u64;
+                trace.outcome = "unresolved".into();
+                trace.error = Some("model did not find a target".into());
+                trace.total_ms = started.elapsed().as_millis() as u64;
+                crate::telemetry::append_trace(trace);
                 let record = self.finish_log(
                     norm_phrase,
                     norm_app,
@@ -396,6 +470,11 @@ impl FourTierResolver {
                 });
             }
             Err(err) => {
+                trace.model_call_ms = model_t.elapsed().as_millis() as u64;
+                trace.outcome = "failed".into();
+                trace.error = Some(err.clone());
+                trace.total_ms = started.elapsed().as_millis() as u64;
+                crate::telemetry::append_trace(trace);
                 let record = self.finish_log(
                     norm_phrase,
                     norm_app,
@@ -413,12 +492,21 @@ impl FourTierResolver {
             }
         };
 
+        let act_t = Instant::now();
         let exec = match backend
             .execute_at(&proposal.action, proposal.target_point, ctx)
             .await
         {
-            Ok(e) => e,
+            Ok(e) => {
+                trace.action_ms = act_t.elapsed().as_millis() as u64;
+                e
+            }
             Err(err) => {
+                trace.action_ms = act_t.elapsed().as_millis() as u64;
+                trace.outcome = "failed".into();
+                trace.error = Some(err.clone());
+                trace.total_ms = started.elapsed().as_millis() as u64;
+                crate::telemetry::append_trace(trace);
                 let record = self.finish_log(
                     norm_phrase,
                     norm_app,
@@ -435,6 +523,9 @@ impl FourTierResolver {
                 });
             }
         };
+        trace.outcome = if exec.verified { "ok" } else { "unverified" }.into();
+        trace.total_ms = started.elapsed().as_millis() as u64;
+        crate::telemetry::append_trace(trace);
 
         let mut saved = false;
         let protected = proposal.is_password || exec.target_is_password;
@@ -530,5 +621,146 @@ pub fn button_label(button: MouseClickButton) -> &'static str {
         MouseClickButton::Left => "left",
         MouseClickButton::Right => "right",
         MouseClickButton::Middle => "middle",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubBackend {
+        selector_result: Result<Option<SelectorMatch>, String>,
+    }
+
+    impl MemoryBackend for StubBackend {
+        fn execute_intent<'a>(
+            &'a self,
+            _: &'a Intent,
+            _: &'a WindowContext,
+        ) -> BoxFuture<'a, Result<ExecOutcome, String>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+
+        fn find_selector<'a>(
+            &'a self,
+            _: &'a UiaSelector,
+            _: &'a WindowContext,
+            _: Duration,
+        ) -> BoxFuture<'a, Result<Option<SelectorMatch>, String>> {
+            let res = self.selector_result.clone();
+            Box::pin(async move { res })
+        }
+
+        fn capture_frame<'a>(
+            &'a self,
+            _: &'a WindowContext,
+        ) -> BoxFuture<'a, Result<RgbaImage, String>> {
+            Box::pin(async { Err("no frame".into()) })
+        }
+
+        fn execute_at<'a>(
+            &'a self,
+            _: &'a SavedActionKind,
+            _: Option<(i32, i32)>,
+            _: &'a WindowContext,
+        ) -> BoxFuture<'a, Result<ExecOutcome, String>> {
+            Box::pin(async {
+                Ok(ExecOutcome {
+                    verified: true,
+                    target_is_password: false,
+                    detail: "ok".into(),
+                })
+            })
+        }
+    }
+
+    struct StubModel;
+
+    impl ModelLookup for StubModel {
+        fn locate<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a WindowContext,
+            _: Option<&'a RgbaImage>,
+        ) -> BoxFuture<'a, Result<Option<ModelProposal>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    fn test_ctx() -> WindowContext {
+        WindowContext {
+            app: "notepad.exe".into(),
+            window_id: "0x1234".into(),
+            window_class: Some("Notepad".into()),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            app_version: "1".into(),
+            dpi: 96,
+            theme: UiTheme::Dark,
+            pointer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_preserves_saved_selector_while_completed_miss_deletes_it() {
+        let dir = std::env::temp_dir().join(format!("aries-res-test-{}", uuid::Uuid::new_v4()));
+        let store = UiMemoryStore::new(&dir);
+        let selector = UiaSelector {
+            app: "notepad.exe".into(),
+            window_class: Some("Notepad".into()),
+            control_type: "button".into(),
+            name: Some("Save".into()),
+            automation_id: None,
+        };
+        store
+            .upsert(
+                "click save",
+                "notepad.exe",
+                SavedActionKind::Click {
+                    button: "left".into(),
+                    count: 1,
+                },
+                Some(selector),
+                None,
+                false,
+            )
+            .unwrap();
+        let resolver = FourTierResolver::new(store).with_uia_timeout(Duration::from_millis(100));
+
+        // 1. Timeout must NOT delete the saved selector.
+        let timeout_res = resolver
+            .resolve_and_execute(
+                "click save",
+                &test_ctx(),
+                &StubBackend {
+                    selector_result: Err("timeout".into()),
+                },
+                &StubModel,
+            )
+            .await
+            .unwrap();
+        assert!(!timeout_res.record.discarded_stale);
+        assert!(resolver.store().find("click save", "notepad.exe").unwrap().is_some());
+
+        // 2. Completed search returning Ok(None) MUST delete the stale selector.
+        let miss_res = resolver
+            .resolve_and_execute(
+                "click save",
+                &test_ctx(),
+                &StubBackend {
+                    selector_result: Ok(None),
+                },
+                &StubModel,
+            )
+            .await
+            .unwrap();
+        assert!(miss_res.record.discarded_stale);
+        assert!(resolver.store().find("click save", "notepad.exe").unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

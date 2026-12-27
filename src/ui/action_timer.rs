@@ -194,13 +194,14 @@ mod tests {
             timer.tick(t0 + Duration::from_millis(1_125)),
             TimerTick::Pending { progress, .. } if (progress - 0.5).abs() < 0.01
         ));
-        assert_eq!(
-            timer.tick(t0 + Duration::from_millis(2_249)),
-            TimerTick::Pending {
-                progress: 2_249.0 / 2_250.0,
-                sweep_rad: sweep_angle_rad(2_249.0 / 2_250.0),
-            }
-        );
+        let tick = timer.tick(t0 + Duration::from_millis(2_249));
+        let expected = 2_249.0_f32 / 2_250.0_f32;
+        assert!(matches!(
+            tick,
+            TimerTick::Pending { progress, sweep_rad }
+                if (progress - expected).abs() < 1e-6
+                    && (sweep_rad - sweep_angle_rad(expected)).abs() < 1e-5
+        ));
         assert_eq!(
             timer.tick(t0 + Duration::from_millis(2_250)),
             TimerTick::Confirmed
