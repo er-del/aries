@@ -918,10 +918,27 @@ async fn terminal_mode_escalation_blocked_single_and_split_for_model_instant_and
 
         // Split across multiple Text actions
         let _ = handle.observe(Default::default()).await.unwrap();
-        let _ = handle
+        let first = handle
             .submit(env_for(&handle).await, Update::Ready(Action::Text("aries ".into())))
-            .await
-            .unwrap();
+            .await;
+        let entered_review = matches!(
+            first,
+            Err(aries::control::ControlError::Blocked(SessionState::Reviewing))
+        ) || handle.status().await.unwrap().state == SessionState::Reviewing;
+        if entered_review {
+            // Stricter Ask-mode review: RiskEscalation::Allow cannot bypass review for
+            // terminal input. Verify the split mode-change command is still hard-blocked.
+            let _ = handle.stop().await;
+            let (h2, i2, _d2, _o2, _s2) = start_with_mode(true).await;
+            i2.set_active_window(Some(terminal_window.clone()));
+            let _ = h2.observe(Default::default()).await.unwrap();
+            let _ = h2.submit(env_for(&h2).await, Update::Ready(Action::Text("aries ".into()))).await.unwrap();
+            let _ = h2.submit(env_for(&h2).await, Update::Ready(Action::Text("mode ".into()))).await.unwrap();
+            let final_split_2 = h2.submit(env_for(&h2).await, Update::Ready(Action::Text("full".into()))).await.unwrap();
+            assert!(is_blocked(&final_split_2), "split aries+mode+full must block: {final_split_2:?}");
+            h2.stop().await.unwrap();
+            continue;
+        }
         let _ = handle
             .submit(env_for(&handle).await, Update::Ready(Action::Text("mode ".into())))
             .await

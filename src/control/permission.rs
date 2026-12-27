@@ -1072,14 +1072,18 @@ pub fn classify_update_risk(
             return Some(RiskCategory::Sending);
         }
     }
-    // Unnamed or icon-only click targets must always confirm in Ask mode.
+    // Unnamed, icon-only, or non-ASCII/foreign-language click targets require
+    // confirmation in Ask mode unless already classified with a stricter category.
     if let Update::Ready(Action::Click {
         target: super::Target::Query(q),
         ..
     }) = update
     {
         let trimmed = q.trim();
-        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+        if trimmed.is_empty()
+            || !trimmed.chars().any(|c| c.is_alphanumeric())
+            || !trimmed.is_ascii()
+        {
             return Some(RiskCategory::Sending);
         }
     }

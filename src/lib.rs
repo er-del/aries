@@ -10,6 +10,7 @@ mod decimal;
 pub mod delegation;
 pub mod desktop;
 pub mod diagnostics;
+pub mod diagnostics_export;
 pub mod frame;
 pub mod grammar;
 pub mod host;
@@ -30,4 +31,5 @@ pub mod tray;
 pub mod ui;
 #[rustfmt::skip]
 pub mod ui_copy;
+pub mod update;
 mod utc;
