@@ -281,6 +281,7 @@ pub struct Dispatcher<'a> {
     session: Mutex<Option<Arc<ClientSession<'a>>>>,
     client_name: Mutex<String>,
     last_scroll: Mutex<Option<crate::instant::LastScroll>>,
+    warm_uia: Mutex<Option<Arc<crate::desktop::semantic::uia::WarmUiaClient>>>,
 }
 
 // Keep in-flight replies attached to their original Session, even if another
@@ -301,7 +302,16 @@ impl<'a> Dispatcher<'a> {
             session: Mutex::default(),
             client_name: Mutex::new("unknown-mcp-client".into()),
             last_scroll: Mutex::default(),
+            warm_uia: Mutex::default(),
         }
+    }
+
+    fn warm_uia(&self) -> Option<Arc<crate::desktop::semantic::uia::WarmUiaClient>> {
+        let mut slot = self.warm_uia.lock().unwrap();
+        if slot.is_none() {
+            *slot = crate::desktop::semantic::uia::WarmUiaClient::try_new().map(Arc::new);
+        }
+        slot.clone()
     }
 
     fn client_name(&self) -> String {
@@ -1797,7 +1807,7 @@ impl Dispatcher<'_> {
             };
             let mut target_info = Value::Null;
             if let Some(ref q) = inspect_query
-                && let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new()
+                && let Some(uia) = self.warm_uia()
                 && let Ok(found) = uia
                     .find_elements(Some(q.clone()), None, None, 5, std::time::Duration::from_millis(800))
                     .await
@@ -1820,7 +1830,7 @@ impl Dispatcher<'_> {
         // Prefer UI Automation lookup for `inspect` by query so existing buttons
         // are found immediately instead of failing with "Target not found".
         if let Some(ref q) = inspect_query
-            && let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new()
+            && let Some(uia) = self.warm_uia()
             && let Ok(found) = uia
                 .find_elements(Some(q.clone()), None, None, 10, std::time::Duration::from_millis(1200))
                 .await
@@ -1889,7 +1899,7 @@ impl Dispatcher<'_> {
         // Verify typed text by reading back the focused non-password UIA element when available.
         if let Some(expected) = typed_text_expected
             && !out["isError"].as_bool().unwrap_or(false)
-            && let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new()
+            && let Some(uia) = self.warm_uia()
             && let Ok(read) = uia
                 .read_text(None, None, None, true, 4096, std::time::Duration::from_millis(500))
                 .await
@@ -1991,7 +2001,7 @@ impl Dispatcher<'_> {
         } else {
             None
         };
-        let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new() else {
+        let Some(uia) = self.warm_uia() else {
             return Ok(tool_result(
                 json!({
                     "status": "unavailable",
@@ -2028,7 +2038,7 @@ impl Dispatcher<'_> {
     }
 
     async fn read_text_tool(&self, args: ReadTextArgs) -> Result<Value, Value> {
-        let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new() else {
+        let Some(uia) = self.warm_uia() else {
             return Ok(tool_result(
                 json!({
                     "status": "unavailable",
@@ -2132,7 +2142,7 @@ impl Dispatcher<'_> {
                 ));
             }
             if (args.element_name.is_some() || args.element_role.is_some())
-                && let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new()
+                && let Some(uia) = self.warm_uia()
                 && let Ok(found) = uia
                     .find_elements(
                         args.element_name.clone(),
@@ -2156,7 +2166,7 @@ impl Dispatcher<'_> {
                 ));
             }
             if let Some(ref needle) = want_text
-                && let Some(uia) = crate::desktop::semantic::uia::WarmUiaClient::try_new()
+                && let Some(uia) = self.warm_uia()
                 && let Ok(res) = uia
                     .read_text(
                         None,

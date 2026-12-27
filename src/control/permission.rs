@@ -1041,6 +1041,53 @@ pub fn is_download_pipe_attempt(update: &Update) -> bool {
         .any(is_download_piped_to_shell)
 }
 
+/// Allowlist of unambiguously safe navigation/read-only UI labels in Ask mode.
+/// Any click target whose label is NOT in this list (including unknown labels in
+/// any language such as `"Senden"`, `"Enviar"`, `"Supprimer"`) requires confirmation.
+pub fn is_known_safe_click_label(label: &str) -> bool {
+    let norm = label.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "cancel"
+            | "close"
+            | "back"
+            | "next"
+            | "previous"
+            | "dismiss"
+            | "minimize"
+            | "maximize"
+            | "restore"
+            | "refresh"
+            | "reload"
+            | "search"
+            | "find"
+            | "filter"
+            | "sort"
+            | "view"
+            | "zoom in"
+            | "zoom out"
+            | "file"
+            | "edit"
+            | "help"
+            | "about"
+            | "home"
+            | "downloads"
+            | "documents"
+            | "desktop"
+            | "settings"
+            | "preferences"
+            | "new tab"
+            | "address bar"
+            | "scroll up"
+            | "scroll down"
+            | "copy"
+            | "select all"
+            | "open"
+            | "expand"
+            | "collapse"
+    )
+}
+
 /// Classify an `Update` (with optional text-entry evidence) into a risky category.
 pub fn classify_update_risk(
     update: &Update,
@@ -1072,21 +1119,6 @@ pub fn classify_update_risk(
             return Some(RiskCategory::Sending);
         }
     }
-    // Unnamed, icon-only, or non-ASCII/foreign-language click targets require
-    // confirmation in Ask mode unless already classified with a stricter category.
-    if let Update::Ready(Action::Click {
-        target: super::Target::Query(q),
-        ..
-    }) = update
-    {
-        let trimmed = q.trim();
-        if trimmed.is_empty()
-            || !trimmed.chars().any(|c| c.is_alphanumeric())
-            || !trimmed.is_ascii()
-        {
-            return Some(RiskCategory::Sending);
-        }
-    }
     if let Update::Block(block) = update {
         for step in block.steps() {
             let sub = Update::Ready(step.clone().into());
@@ -1096,9 +1128,24 @@ pub fn classify_update_risk(
         }
         return None;
     }
-    update_texts(update)
+    if let Some(cat) = update_texts(update)
         .into_iter()
         .find_map(classify_text_risk)
+    {
+        return Some(cat);
+    }
+    // Require confirmation for any click target not on the known-safe allowlist
+    // (covers unnamed, icon-only, ambiguous, and foreign-language labels like
+    // "Senden", "Enviar", "Supprimer" without relying on ASCII heuristics).
+    if let Update::Ready(Action::Click {
+        target: super::Target::Query(q),
+        ..
+    }) = update
+        && !is_known_safe_click_label(q)
+    {
+        return Some(RiskCategory::Sending);
+    }
+    None
 }
 
 /// The single authoritative permission gate evaluated before every action from
@@ -1189,12 +1236,46 @@ mod tests {
                 "icon target {icon:?} should require confirmation"
             );
         }
-        for label in ["enviar", "envoyer", "senden", "eliminar", "supprimer", "löschen", "भेजें", "हटाएं"] {
+        for label in ["Senden", "Enviar", "Supprimer", "enviar", "envoyer", "senden", "eliminar", "supprimer", "löschen", "भेजें", "हटाएं"] {
             assert!(
                 classify_text_risk(label).is_some(),
                 "other-language label {label:?} should require confirmation"
             );
+            let click = Update::Ready(Action::Click {
+                target: Target::Query(label.into()),
+                button: MouseButton::Left,
+                count: 1,
+            });
+            assert!(
+                matches!(
+                    evaluate_permission_gate(PermissionMode::Ask, &click, None, false),
+                    GateDecision::Confirm(_)
+                ),
+                "click on {label:?} must require confirmation"
+            );
         }
+        // Known-safe labels stay friction-free in Ask mode; unknown labels confirm.
+        for safe in ["Cancel", "Back", "Search", "File", "Edit", "New tab"] {
+            let click = Update::Ready(Action::Click {
+                target: Target::Query(safe.into()),
+                button: MouseButton::Left,
+                count: 1,
+            });
+            assert_eq!(
+                evaluate_permission_gate(PermissionMode::Ask, &click, None, false),
+                GateDecision::Allow,
+                "known-safe label {safe:?} should be allowed without prompt"
+            );
+        }
+        let unknown = Update::Ready(Action::Click {
+            target: Target::Query("MysteryWidget".into()),
+            button: MouseButton::Left,
+            count: 1,
+        });
+        assert_eq!(
+            evaluate_permission_gate(PermissionMode::Ask, &unknown, None, false),
+            GateDecision::Confirm(RiskCategory::Sending)
+        );
     }
 
     #[test]
