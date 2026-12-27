@@ -423,8 +423,10 @@ impl SafetyAdmission {
                 .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
                 .await
             {
-                Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
-                Ok(RiskEscalation::Review) | Err(ModelError::DeadlineExceeded) => {}
+                // A model decider may raise risk (keep Review), never lower it to Allow.
+                Ok(RiskEscalation::Allow)
+                | Ok(RiskEscalation::Review)
+                | Err(ModelError::DeadlineExceeded) => {}
                 Err(ModelError::Transport(_) | ModelError::Http { .. } | ModelError::Io { .. }) => {
                     tracing::warn!("risk_advice_unavailable");
                 }

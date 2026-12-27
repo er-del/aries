@@ -23,7 +23,7 @@ flowchart TD
     Desktop --> Capture["DXGI / BitBlt Capture<br/>(WDA_EXCLUDEFROMCAPTURE)"]
     Desktop --> Input["Stamped SendInput<br/>(INPUT_MARKER)"]
 
-    Gate --> Log["Redacted JSONL Action Log<br/>src/telemetry/action_log.rs"]
+    Gate --> Log["Redacted JSONL Action & Trace Logs<br/>src/telemetry/{action_log,trace}.rs"]
 ```
 
 - **Own-window protection:** `is_own_process_id` blocks Aries from clicking or typing into its own windows (including child processes).
@@ -49,7 +49,9 @@ flowchart LR
 ```
 
 - Password-field entries are **never** saved to memory.
+- Saved UIA selectors are **never deleted on timeout** (`uia_timeout = 1500 ms` provisional default; cold baseline max was `3,084 ms`, repeat max `1,241 ms`); they are deleted only when a completed search in the target window returns no match (`Ok(None)`).
 - If a saved entry fails verification after an app update, move, or resize, Aries discards it and falls back to the model.
+- Every request through `FourTierResolver` writes a redacted `RequestTraceRecord` (`memory_tier`, stage durations, `retries`, `uia_timeout_fallback`, `outcome`, sanitized `error`) to `%LOCALAPPDATA%\Aries\telemetry\request_trace-YYYY-MM-DD.jsonl` — never typed text or screen content.
 
 ## 3. Permission Gate & Safety Flow
 
@@ -75,7 +77,10 @@ flowchart TD
     UIPI -->|no| Log["Append Redacted ActionLogRecord"]
 ```
 
-- **Mode switching lock:** `FullModeToken` can only be issued from the local Aries UI after a one-time warning and is persisted in Windows Credential Manager (`aries/permission_mode`). CLI, config files, screen text, models, and MCP cannot switch to Full mode.
+- **Mode switching lock (in-memory only):** Aries **always starts in `Ask` mode**. Any stored `aries/permission_mode` value in Windows Credential Manager is ignored and deleted. `FullModeToken` can only be issued from the local Aries UI after a one-time warning (or interactive TTY in CLI) and sets `Full` mode **in memory only** for the current process run. CLI, config files, screen text, models, and MCP cannot switch to Full mode.
+- **Risk cannot be lowered:** A model decider (`RiskEscalation::Allow`) or MCP client may raise risk (keep `Review`), never lower it.
+- **Approval binding:** Every Ask-mode approval binds `app`, `window_title`, `window_id`, `process_id`, `element_id`, and `payload_hash` (FNV-1a hash; no plaintext stored). Any change cancels approval with `TargetChanged`.
+- **Expanded Ask-mode triggers:** send/submit chords (`Ctrl+Enter`), Run dialog (`Win+R`), keyboard delete (`Delete`/`Del`), unnamed or icon-only click targets, and non-English send/delete labels require confirmation.
 
 ## 4. Control, Multitasking & Stop State Machine
 
@@ -110,9 +115,9 @@ stateDiagram-v2
 | `src/memory/` | 4-tier UI memory store and resolver |
 | `src/models/` | Provider adapters (OpenAI-compat, Gemini, Anthropic, Ollama/LM Studio), routing, consent |
 | `src/ui/`, `ui/` | Slint windows (`main_window`, `confirm_prompt`, `setup_wizard`) + Win32 layered `surface_win32.rs` & `cursor_win32.rs` |
-| `src/mcp.rs`, `src/delegation.rs` | Stdio JSON-RPC MCP server (7 tools) and typed host-agent delegation |
+| `src/mcp.rs`, `src/delegation.rs` | Stdio JSON-RPC MCP server (12 tools) and typed host-agent delegation |
 | `src/doctor.rs` | Plain-English readiness diagnostics (keys, local/remote providers, UIPI/UAC) |
 | `src/connect/` | Non-destructive MCP registration for coding agent hosts |
-| `src/telemetry/action_log.rs` | Private-ACL redacted JSONL action ledger |
+| `src/telemetry/{action_log,trace}.rs` | Private-ACL redacted JSONL action ledger and per-request timing trace |
 | `config/models.toml` | Provider/model catalog, limits, image support, and routing defaults |
 | `skills/aries/SKILL.md` | Agent skill describing Aries setup, MCP tools, and safety rules |

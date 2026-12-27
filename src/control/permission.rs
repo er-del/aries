@@ -224,37 +224,48 @@ fn discard_typeahead() -> Result<(), String> {
     Err("not supported on this platform".into())
 }
 
-/// Load the user's locally authorized permission mode from Windows Credential
-/// Manager. Never reads `config.toml`, env vars, or `%LOCALAPPDATA%\Aries` files.
+static IN_MEMORY_FULL_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Ignore and delete any stored Full-mode value on startup, keeping permission
+/// mode strictly in memory and always starting in [`PermissionMode::Ask`].
+pub fn clear_stored_mode_on_startup() {
+    IN_MEMORY_FULL_MODE.store(false, std::sync::atomic::Ordering::Release);
+    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
+        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
+    }
+}
+
+/// Return the current in-memory permission mode. Always ignores and deletes any
+/// stored Credential Manager value so Full mode can never persist across restarts.
 pub fn load_authorized_mode() -> PermissionMode {
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_some_and(|v| v == "1") {
-        return PermissionMode::Ask;
+    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
+        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
     }
-    match crate::config::credman::read_raw(FULL_MODE_CRED_TARGET) {
-        Ok(Some(val)) if val == FULL_MODE_CONFIRM_PHRASE => PermissionMode::Full,
-        _ => PermissionMode::Ask,
+    if IN_MEMORY_FULL_MODE.load(std::sync::atomic::Ordering::Acquire) {
+        PermissionMode::Full
+    } else {
+        PermissionMode::Ask
     }
 }
 
-/// Persist Full mode consent in Windows Credential Manager (requires an
-/// unforgeable [`FullModeToken`]).
+/// Enable Full mode in memory only (requires an unforgeable [`FullModeToken`]).
+/// Never persists Full mode to disk or Credential Manager; deletes any stale entry.
 pub fn store_full_mode_consent(_token: &FullModeToken) -> Result<(), ModeSwitchError> {
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_some_and(|v| v == "1") {
-        return Err(ModeSwitchError::StorageFailed(
-            "Credential Manager is disabled (ARIES_DISABLE_CREDMAN=1)".into(),
-        ));
+    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
+        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
     }
-    crate::config::credman::write_raw(FULL_MODE_CRED_TARGET, FULL_MODE_CONFIRM_PHRASE)
-        .map_err(|e| ModeSwitchError::StorageFailed(e.to_string()))
+    IN_MEMORY_FULL_MODE.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
-/// Clear Full mode consent, returning Aries to Ask mode.
+/// Return Aries to Ask mode in memory and delete any stale stored value.
 pub fn store_ask_mode() -> Result<(), ModeSwitchError> {
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_some_and(|v| v == "1") {
-        return Ok(());
+    IN_MEMORY_FULL_MODE.store(false, std::sync::atomic::Ordering::Release);
+    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
+        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
     }
-    crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET)
-        .map_err(|e| ModeSwitchError::StorageFailed(e.to_string()))
+    Ok(())
 }
 
 /// Return true if a `WindowIdentity` belongs to Aries itself.
@@ -818,7 +829,8 @@ pub fn classify_text_risk(text: &str) -> Option<RiskCategory> {
         &[
             "delete", "remove", "erase", "trash", "wipe", "purge", "shred", "unlink",
             "remove-item", "deltree", "rmdir", "diskpart", "format-volume", "clear-disk",
-            "删除", "刪除", "移除", "清空", "削除", "삭제",
+            "eliminar", "borrar", "supprimer", "effacer", "löschen", "entfernen", "elimina",
+            "删除", "刪除", "移除", "清空", "削除", "삭제", "हटाएं", "मिटाएं",
         ],
     ) || contains_phrase(
         &cleaned,
@@ -843,7 +855,8 @@ pub fn classify_text_risk(text: &str) -> Option<RiskCategory> {
         &cleaned,
         &[
             "send", "submit", "publish", "reply", "forward", "tweet", "post", "dispatch",
-            "broadcast", "发送", "發送", "提交", "送信", "전송",
+            "broadcast", "enviar", "envoyer", "senden", "inviare", "versturen",
+            "发送", "發送", "提交", "送信", "전송", "भेजें",
         ],
     ) || contains_phrase(
         &cleaned,
@@ -1046,6 +1059,29 @@ pub fn classify_update_risk(
         {
             return Some(RiskCategory::Deleting);
         }
+        let has_ctrl = lower
+            .iter()
+            .any(|k| matches!(k.as_str(), "ctrl" | "control" | "control_l" | "control_r"));
+        let has_win = lower
+            .iter()
+            .any(|k| matches!(k.as_str(), "win" | "meta" | "super" | "lwin" | "rwin"));
+        if has_win && lower.iter().any(|k| k == "r") {
+            return Some(RiskCategory::ShellCommand);
+        }
+        if has_ctrl && lower.iter().any(|k| matches!(k.as_str(), "enter" | "return")) {
+            return Some(RiskCategory::Sending);
+        }
+    }
+    // Unnamed or icon-only click targets must always confirm in Ask mode.
+    if let Update::Ready(Action::Click {
+        target: super::Target::Query(q),
+        ..
+    }) = update
+    {
+        let trimmed = q.trim();
+        if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+            return Some(RiskCategory::Sending);
+        }
     }
     if let Update::Block(block) = update {
         for step in block.steps() {
@@ -1110,6 +1146,52 @@ mod tests {
     use super::*;
     use crate::control::{Target};
     use crate::desktop::MouseButton;
+
+    #[test]
+    fn phase3_in_memory_full_mode_and_expanded_risk_rules() {
+        let _guard = std::env::var_os("ARIES_DISABLE_CREDMAN");
+        clear_stored_mode_on_startup();
+        assert_eq!(load_authorized_mode(), PermissionMode::Ask);
+        let tok = FullModeToken { _private: () };
+        store_full_mode_consent(&tok).unwrap();
+        assert_eq!(load_authorized_mode(), PermissionMode::Full);
+        clear_stored_mode_on_startup();
+        assert_eq!(load_authorized_mode(), PermissionMode::Ask);
+
+        // Send/submit chord, Win+R Run dialog, unnamed/icon-only click, other languages
+        let ctrl_enter = Update::Ready(Action::Key {
+            chord: vec!["ctrl".into(), "enter".into()],
+        });
+        assert_eq!(
+            evaluate_permission_gate(PermissionMode::Ask, &ctrl_enter, None, false),
+            GateDecision::Confirm(RiskCategory::Sending)
+        );
+        let win_r = Update::Ready(Action::Key {
+            chord: vec!["win".into(), "r".into()],
+        });
+        assert_eq!(
+            evaluate_permission_gate(PermissionMode::Ask, &win_r, None, false),
+            GateDecision::Confirm(RiskCategory::ShellCommand)
+        );
+        for icon in ["", "   ", "→", "➤"] {
+            let click = Update::Ready(Action::Click {
+                target: Target::Query(icon.into()),
+                button: MouseButton::Left,
+                count: 1,
+            });
+            assert_eq!(
+                evaluate_permission_gate(PermissionMode::Ask, &click, None, false),
+                GateDecision::Confirm(RiskCategory::Sending),
+                "icon target {icon:?} should require confirmation"
+            );
+        }
+        for label in ["enviar", "envoyer", "senden", "eliminar", "supprimer", "löschen", "भेजें", "हटाएं"] {
+            assert!(
+                classify_text_risk(label).is_some(),
+                "other-language label {label:?} should require confirmation"
+            );
+        }
+    }
 
     #[test]
     fn download_pipe_to_shell_hard_blocked_but_plain_powershell_is_not() {

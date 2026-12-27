@@ -771,6 +771,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     app: req.target_app.clone(),
                     window_title: req.target_window.clone(),
                     window_id: 0,
+                    process_id: None,
+                    element_id: None,
+                    payload_hash: Some(crate::ui::confirm::hash_payload(&req.action_summary)),
                 };
                 let requester = format!("MCP: {}", req.client_name);
                 let ctrl = ConfirmationController::new(
@@ -1149,6 +1152,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         app: target_app,
                                         window_title: target_window.clone(),
                                         window_id: 0,
+                                        process_id: None,
+                                        element_id: None,
+                                        payload_hash: Some(crate::ui::confirm::hash_payload(&action_summary)),
                                     };
                                     let ctrl = ConfirmationController::new(
                                         action_summary,
@@ -1301,6 +1307,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 app: target_app,
                                 window_title: target_window.clone(),
                                 window_id: target_hwnd.unwrap_or(0) as u64,
+                                process_id: None,
+                                element_id: None,
+                                payload_hash: Some(crate::ui::confirm::hash_payload(&command_text)),
                             };
                             let ctrl = ConfirmationController::new(
                                 action_summary,

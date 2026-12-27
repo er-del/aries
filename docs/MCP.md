@@ -14,10 +14,10 @@
 | `session_stop` | Stop automation immediately, release held inputs, and flush audio. Pressing `Esc` stops the active task while keeping the stdio MCP connection alive. |
 | `consult_host_agent` | Typed delegation tool accepting a command, compact context/envelope, optional `frame_ref` or `include_screenshot`, `fast_path` hint, `hints`, and strict `deadline_ms` (`100..=60000`). Preserves error codes and `step` numbers; timeout cancels the waiting job. |
 | `list_windows` | List open visible desktop windows (apps, IDs, titles, classes). Tagged `untrusted_screen_text`. |
-| `find_element` | Search UI Automation elements by `name` and/or `role`; returns matches and bounds (password fields never expose bounds). |
+| `find_element` | Search UI Automation elements by `name` and/or `role` with optional `window_id`; if `window_id` is supplied and invalid or missing, returns `invalid_window_id` / `window_not_found` instead of searching another window. Password fields never expose bounds. |
 | `read_text` | Read text from a window or element via UI Automation. Password fields are always refused/redacted. |
 | `wait_for` | Wait up to `timeout_ms` (`100..=30000`) for a window, element, or text (cancellable on stop/Esc). |
-| `run_command` | Run an instant command or verified saved UI memory action with **zero model calls**, reporting `source: "instant" | "memory" | "none"` through the same permission gate. |
+| `run_command` | Run an instant command or verified saved UI memory action with **zero model calls**, observing the window just before acting so preflight checks stay intact. Reports `source: "instant" | "memory" | "none"` through the same permission gate. |
 
 No MCP tool approves actions, changes the permission mode, runs shell commands directly, or deletes files.
 

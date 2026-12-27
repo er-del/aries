@@ -158,20 +158,29 @@ async fn connect_addresses(
 }
 
 async fn race_addresses(preferred: &[SocketAddr], other: &[SocketAddr]) -> io::Result<TcpStream> {
-    let connect = TcpStream::connect(preferred);
+    const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    let connect = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(preferred));
     if other.is_empty() {
-        return connect.await;
+        return connect
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"))?;
     }
     tokio::pin!(connect);
     tokio::select! {
         result = &mut connect => match result {
-            Ok(socket) => Ok(socket),
-            Err(_) => TcpStream::connect(other).await,
+            Ok(Ok(socket)) => Ok(socket),
+            Ok(Err(_)) | Err(_) => tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(other))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"))?,
         },
         _ = tokio::time::sleep(Duration::from_millis(200)) => {
-            let fallback = TcpStream::connect(other);
+            let fallback = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(other));
             tokio::pin!(fallback);
-            futures::future::select_ok([connect, fallback]).await.map(|(socket, _)| socket)
+            match futures::future::select_ok([connect, fallback]).await {
+                Ok((Ok(socket), _)) => Ok(socket),
+                Ok((Err(e), _)) => Err(e),
+                Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out")),
+            }
         }
     }
 }
@@ -226,6 +235,8 @@ impl Transport {
             headers.insert(header, value);
         }
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ModelError::Transport("Cannot initialize HTTP client".into()))?;

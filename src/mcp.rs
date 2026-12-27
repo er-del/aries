@@ -2216,6 +2216,12 @@ impl Dispatcher<'_> {
             control::instant::parse_aries(cmd, last_scroll, active_app.as_deref(), None, None)
         {
             *self.last_scroll.lock().unwrap() = next_scroll;
+            // Observe the window just before acting so preflight checks stay intact
+            // without failing instant commands (e.g. scroll) with `stale_target`.
+            if !args.dry_run {
+                let _ = self.host.observe(CaptureRequest::default(), None).await;
+            }
+            let (status, session) = self.status().await?;
             let header = session.implicit(&status);
             let act_args = Act {
                 envelope: Some(header),
