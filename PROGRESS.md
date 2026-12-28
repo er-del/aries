@@ -606,6 +606,25 @@ Phase 4: Orb Mic and Voice (start in a new conversation).
 ### Next step
 Phase 5: Context and Smarts (start in a new conversation).
 
+## Benson Windows UI Port (Rust + Slint) — DONE (unwired live callbacks noted)
+
+### Done
+- Audited all 16 C# WPF files in `reference/benson/windows/src/Benson.Windows/UI` (kept `reference/` untouched; added MIT attribution in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- Created reusable native Slint components in [ui/benson_components.slint](ui/benson_components.slint) (`SectionCard`, `ModernToggle`, `AriesMark`, `HeardLine`, `TickBadge`, `UndoChip`, `UpdateCard`, `TypewriterReplyCard`), using `Theme.*` tokens with high-contrast and reduce-motion support. Wired `AriesMark`, `HeardLine`, and `UndoChip` into [ui/command_bar.slint](ui/command_bar.slint) and watched `benson_components.slint` in [build.rs](build.rs).
+- Added 9 pure-Rust / native Win32 modules under `src/ui/` (registered in [src/ui/mod.rs](src/ui/mod.rs), zero new Cargo dependencies): [mark.rs](src/ui/mark.rs), [heard_line.rs](src/ui/heard_line.rs), [ink.rs](src/ui/ink.rs), [status_bar.rs](src/ui/status_bar.rs), [schedule.rs](src/ui/schedule.rs), [update_ui.rs](src/ui/update_ui.rs), [model_picker.rs](src/ui/model_picker.rs), [reply_card.rs](src/ui/reply_card.rs), [launch_at_login.rs](src/ui/launch_at_login.rs).
+- Extended `UiPreferences` in [src/ui/state.rs](src/ui/state.rs) with `#[serde(default)]` Benson fields (`launch_at_login`, `updates_automatically`, `call_me_name`, `chimes_enabled`, `stealth_exclude_capture`, `remembers_conversation`, `keep_listening_secs`, `blocked_apps`).
+- Added Benson status-dot color mapping (`status_dot_bgra`) to [src/tray/win32.rs](src/tray/win32.rs) while keeping `Switch to Full` strictly absent.
+- Wrote full mapping and feature report in [docs/BENSON_UI_PORT.md](docs/BENSON_UI_PORT.md).
+
+### Not done / honest caveats
+- Live runtime wiring for `LocalScheduler` background firing, `Schedule` tab UI rows inside `main_window.slint`, and displaying `TypewriterReplyCard` / `UpdateCard` inside live `app.rs` windows is not yet connected.
+- Full release build (`cargo build --release`) and full workspace suite were not re-run in this pass; earlier Phase 5 `decision_wire_suite` hang remains noted.
+
+### How each item was verified
+- `cargo test --lib -j 2 -- ui::mark ui::heard_line ui::ink ui::status_bar ui::schedule ui::update_ui ui::model_picker ui::reply_card ui::launch_at_login ui::state tray::win32::tray_safety_tests` → **24 passed, 671 filtered out** (`0.03s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+- `cargo test --lib -j 2 -- tray::win32::tray_safety_tests` → **3 passed, 692 filtered out** (`0.00s`).
+
 ## Fix Plan Phase 5: Context and Smarts — DONE
 
 ### Done

@@ -124,6 +124,10 @@ use super::{
     RecentRequestItem, SubmissionOrigin, SurfaceForm, SurfaceState, command_bar_accepts_submission,
 };
 
+fn default_keep_listening_secs() -> u64 {
+    30
+}
+
 fn default_true() -> bool {
     true
 }
@@ -174,6 +178,31 @@ pub struct UiPreferences {
     /// Tunable end-of-speech silence window for Gemini Live (default: 600 ms).
     #[serde(default = "default_silence_duration_ms")]
     pub silence_duration_ms: u64,
+    // --- Benson Windows UI preferences (all optional with safe defaults) ---
+    /// Start Aries automatically when signing into Windows (`HKCU\...\Run`).
+    #[serde(default)]
+    pub launch_at_login: bool,
+    /// User choice for automatic release updates (None = not asked yet).
+    #[serde(default)]
+    pub updates_automatically: Option<bool>,
+    /// Optional preferred name used in greetings ("Call me").
+    #[serde(default)]
+    pub call_me_name: String,
+    /// Subtle sound cues on wake / confirmation / completion.
+    #[serde(default)]
+    pub chimes_enabled: bool,
+    /// Exclude Aries overlays from screenshots and screen shares (`WDA_EXCLUDEFROMCAPTURE`).
+    #[serde(default = "default_true")]
+    pub stealth_exclude_capture: bool,
+    /// Keep short conversation context across follow-up turns.
+    #[serde(default = "default_true")]
+    pub remembers_conversation: bool,
+    /// Open-mic follow-up window after a reply (seconds).
+    #[serde(default = "default_keep_listening_secs")]
+    pub keep_listening_secs: u64,
+    /// Process/app names Aries should leave alone.
+    #[serde(default)]
+    pub blocked_apps: Vec<String>,
 }
 
 impl Default for UiPreferences {
@@ -197,6 +226,14 @@ impl Default for UiPreferences {
             mouse_pauses: false,
             keyboard_pauses: false,
             silence_duration_ms: default_silence_duration_ms(),
+            launch_at_login: false,
+            updates_automatically: None,
+            call_me_name: String::new(),
+            chimes_enabled: false,
+            stealth_exclude_capture: true,
+            remembers_conversation: true,
+            keep_listening_secs: default_keep_listening_secs(),
+            blocked_apps: Vec::new(),
         }
     }
 }

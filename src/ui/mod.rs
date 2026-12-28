@@ -17,14 +17,23 @@ pub mod bubbles;
 pub mod confirm;
 pub mod cursor_win32;
 pub mod executor;
+pub mod heard_line;
 pub mod heartbeat;
+pub mod ink;
 pub mod keys_vm;
+pub mod launch_at_login;
 pub mod main_vm;
+pub mod mark;
 pub mod memory_vm;
+pub mod model_picker;
 pub mod render;
+pub mod reply_card;
+pub mod schedule;
 pub mod setup;
 pub mod state;
+pub mod status_bar;
 pub mod surface_win32;
+pub mod update_ui;
 
 /// Visual form of the floating Aries surface (`Orb -> Pill -> Panel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

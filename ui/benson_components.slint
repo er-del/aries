@@ -1,0 +1,486 @@
+// Reusable Benson-inspired Windows UI components in native Slint.
+// Adapted from Benson (MIT License, Copyright (c) 2026 Kenvero).
+// Uses Theme.* tokens exclusively and respects reduce-motion and high-contrast modes.
+
+import { Theme } from "theme.slint";
+
+export enum MarkPalette {
+    blue,
+    amber,
+    red,
+    soft-blue,
+}
+
+export enum TickAnswer {
+    none,
+    yes,
+    no,
+}
+
+export component SectionCard inherits Rectangle {
+    in property <string> title;
+
+    border-radius: Theme.radius-lg;
+    background: Theme.surface-bg;
+    border-width: 1px;
+    border-color: Theme.border-subtle;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        if (root.title != ""): Text {
+            text: root.title;
+            color: Theme.text-secondary;
+            font-family: Theme.font-family;
+            font-size: Theme.font-sm;
+            font-weight: 600;
+        }
+        @children
+    }
+}
+
+export component ModernToggle inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled-toggle: true;
+    in property <string> accessible-name: "Toggle";
+    callback toggled(bool);
+
+    accessible-role: checkbox;
+    accessible-label: root.accessible-name;
+    accessible-checked: root.checked;
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    opacity: root.enabled-toggle ? 1.0 : 0.45;
+    background: root.checked ? Theme.ok-fg : Theme.border-strong;
+    animate background { duration: Theme.anim-fast; }
+
+    Rectangle {
+        x: root.checked ? 18px : 3px;
+        y: 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: #ffffff;
+        animate x { duration: Theme.anim-fast; }
+    }
+
+    TouchArea {
+        enabled: root.enabled-toggle;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+/// Concentric spreading rings from a white pointer tip, clipped to a circle (BensonMarkView).
+export component AriesMark inherits Rectangle {
+    in property <MarkPalette> palette: MarkPalette.blue;
+    in property <bool> shows-pointer: true;
+    in property <float> voice-level: 0.0;
+
+    private property <color> disc-color:
+        palette == MarkPalette.amber ? #D97400 :
+        palette == MarkPalette.red ? #8C1710 :
+        palette == MarkPalette.soft-blue ? #123C80 : #0552D6;
+    private property <color> ring1-color:
+        palette == MarkPalette.amber ? #F58F0A :
+        palette == MarkPalette.red ? #C42C20 :
+        palette == MarkPalette.soft-blue ? #1D569F : #0F74F5;
+    private property <color> ring2-color:
+        palette == MarkPalette.amber ? #FFA62B :
+        palette == MarkPalette.red ? #EE4D3E :
+        palette == MarkPalette.soft-blue ? #3B78BF : #3A9BFF;
+    private property <color> ring3-color:
+        palette == MarkPalette.amber ? #FFC05C :
+        palette == MarkPalette.red ? #FF8D80 :
+        palette == MarkPalette.soft-blue ? #74A3D8 : #7CC2FF;
+
+    width: 30px;
+    height: 30px;
+    border-radius: root.width / 2;
+    clip: true;
+    background: disc-color;
+
+    Rectangle {
+        private property <float> r: (0.88 + root.voice-level * 0.22);
+        width: root.width * 1.15 * r;
+        height: self.width;
+        x: root.width * 0.33 - self.width / 2;
+        y: root.height * 0.33 - self.height / 2;
+        border-radius: self.width / 2;
+        background: ring1-color;
+        animate width, height, x, y { duration: Theme.anim-fast; }
+    }
+    Rectangle {
+        private property <float> r: (0.78 + root.voice-level * 0.42);
+        width: root.width * 0.80 * r;
+        height: self.width;
+        x: root.width * 0.33 - self.width / 2;
+        y: root.height * 0.33 - self.height / 2;
+        border-radius: self.width / 2;
+        background: ring2-color;
+        animate width, height, x, y { duration: Theme.anim-fast; }
+    }
+    Rectangle {
+        private property <float> r: (0.65 + root.voice-level * 0.75);
+        width: root.width * 0.48 * r;
+        height: self.width;
+        x: root.width * 0.33 - self.width / 2;
+        y: root.height * 0.33 - self.height / 2;
+        border-radius: self.width / 2;
+        background: ring3-color;
+        animate width, height, x, y { duration: Theme.anim-fast; }
+    }
+    if (root.shows-pointer): Path {
+        width: root.width;
+        height: root.height;
+        viewbox-width: 26;
+        viewbox-height: 26;
+        fill: #ffffff;
+        stroke: #ffffff;
+        stroke-width: 1.4px;
+        commands: "M 8.6,8.6 L 20.2,12.776 L 15.038,15.038 L 12.776,20.2 Z";
+    }
+}
+
+/// Live recognized speech caption with sure (bright) and unsure (dimmed) word spans (HeardLine.cs).
+export component HeardLine inherits HorizontalLayout {
+    in property <string> sure-text: "";
+    in property <string> unsure-text: "";
+
+    spacing: (sure-text != "" && unsure-text != "") ? 4px : 0px;
+    alignment: start;
+
+    if (root.sure-text != ""): Text {
+        text: root.sure-text;
+        color: Theme.text-primary;
+        font-family: Theme.font-family;
+        font-size: Theme.font-sm;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if (root.unsure-text != ""): Text {
+        text: root.unsure-text;
+        color: Theme.text-muted;
+        font-family: Theme.font-family;
+        font-size: Theme.font-sm;
+        font-weight: 400;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+/// Green tick / red cross overlay feedback badge (TickView.cs).
+export component TickBadge inherits Rectangle {
+    in property <TickAnswer> answer: TickAnswer.none;
+    in property <length> corner-radius: 12px;
+
+    visible: root.answer != TickAnswer.none;
+    opacity: root.answer != TickAnswer.none ? 1.0 : 0.0;
+    border-radius: root.corner-radius;
+    background: root.answer == TickAnswer.no ? #de3d38 : #21b35c;
+    animate opacity { duration: Theme.anim-normal; }
+
+    Path {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: #ffffff;
+        stroke-width: 2.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        commands: root.answer == TickAnswer.no
+            ? "M 3 3 L 13 13 M 13 3 L 3 13"
+            : "M 2 8.5 L 6 12.5 L 14 3.5";
+    }
+}
+
+/// Undo chip with shrinking countdown hairline (StatusPillWindow.cs).
+export component UndoChip inherits Rectangle {
+    in property <string> summary;
+    in property <float> progress: 1.0;
+    in property <bool> undone: false;
+    callback undo-clicked;
+
+    height: 36px;
+    border-radius: Theme.radius-pill;
+    background: Theme.surface-elevated;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 6px;
+        spacing: 10px;
+        alignment: space-between;
+
+        Text {
+            text: root.summary;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: Theme.font-sm;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            width: 56px;
+            height: 24px;
+            border-radius: 12px;
+            background: root.undone ? #21b35c : Theme.accent;
+            Text {
+                text: root.undone ? "Done" : "Undo";
+                color: Theme.text-on-accent;
+                font-family: Theme.font-family;
+                font-size: Theme.font-xs;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                enabled: !root.undone;
+                mouse-cursor: pointer;
+                clicked => { root.undo-clicked(); }
+            }
+        }
+    }
+
+    // Shrinking progress hairline
+    Rectangle {
+        x: 0;
+        y: parent.height - 2px;
+        width: parent.width * Math.max(0.0, Math.min(1.0, root.progress));
+        height: 2px;
+        background: Theme.accent;
+    }
+}
+
+/// Update available / updating / what's new card (UpdateCardView.cs).
+export component UpdateCard inherits Rectangle {
+    in property <string> title;
+    in property <string> message;
+    in property <[string]> lines;
+    in property <bool> updating: false;
+    in property <string> yes-label: "Update";
+    in property <string> no-label: "Later";
+    in property <string> link-label: "";
+    callback answered(bool);
+    callback link-clicked;
+
+    width: 340px;
+    border-radius: 22px;
+    background: Theme.surface-bg;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            AriesMark { width: 22px; height: 22px; }
+            Text {
+                text: root.title;
+                color: Theme.text-primary;
+                font-family: Theme.font-display;
+                font-size: Theme.font-md;
+                font-weight: 600;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+
+        if (root.message != ""): Text {
+            text: root.message;
+            color: Theme.text-secondary;
+            font-family: Theme.font-family;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+
+        if (root.updating): Rectangle {
+            height: 4px;
+            border-radius: 2px;
+            background: Theme.surface-subtle;
+            Rectangle {
+                x: 0;
+                width: parent.width * 0.45;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.accent;
+            }
+        }
+
+        for line in root.lines: HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                width: 5px; height: 5px; y: 6px;
+                border-radius: 3px;
+                background: Theme.accent;
+            }
+            Text {
+                text: line;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: Theme.font-sm;
+                wrap: word-wrap;
+            }
+        }
+
+        if (root.yes-label != ""): HorizontalLayout {
+            spacing: 8px;
+            if (root.no-label != ""): Rectangle {
+                height: 34px;
+                border-radius: 17px;
+                background: Theme.surface-elevated;
+                border-width: 1px;
+                border-color: Theme.border;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.no-label;
+                    color: Theme.text-primary;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.answered(false); }
+                }
+            }
+            Rectangle {
+                height: 34px;
+                border-radius: 17px;
+                background: Theme.accent;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.yes-label;
+                    color: Theme.text-on-accent;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-sm;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.answered(true); }
+                }
+            }
+        }
+
+        if (root.link-label != ""): Text {
+            text: root.link-label;
+            color: Theme.text-muted;
+            font-family: Theme.font-family;
+            font-size: Theme.font-xs;
+            horizontal-alignment: center;
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.link-clicked(); }
+            }
+        }
+    }
+}
+
+/// Adaptive typewriter reply card with Copy/Dismiss actions (HudOverlayManager.cs).
+export component TypewriterReplyCard inherits Rectangle {
+    in property <string> visible-text;
+    in property <string> copy-label: "Copy";
+    in property <string> action-label: "";
+    callback copy-clicked;
+    callback dismiss-clicked;
+    callback action-clicked;
+    callback hover-changed(bool);
+
+    border-radius: Theme.radius-lg;
+    background: Theme.surface-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Text {
+            text: root.visible-text;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: Theme.font-sm;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            if (root.action-label != ""): Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.accent;
+                width: act-t.preferred-width + 18px;
+                act-t := Text {
+                    text: root.action-label;
+                    color: Theme.text-on-accent;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-xs;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.action-clicked(); }
+                }
+            }
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.surface-elevated;
+                border-width: 1px;
+                border-color: Theme.border;
+                width: copy-t.preferred-width + 18px;
+                copy-t := Text {
+                    text: root.copy-label;
+                    color: Theme.text-primary;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-xs;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.copy-clicked(); }
+                }
+            }
+            Rectangle {
+                height: 26px;
+                border-radius: 13px;
+                background: transparent;
+                border-width: 1px;
+                border-color: Theme.border;
+                width: 62px;
+                Text {
+                    text: "Dismiss";
+                    color: Theme.text-secondary;
+                    font-family: Theme.font-family;
+                    font-size: Theme.font-xs;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.dismiss-clicked(); }
+                }
+            }
+        }
+    }
+}

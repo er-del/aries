@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { AriesMark, HeardLine, MarkPalette, UndoChip } from "benson_components.slint";
 export { MainTab, ProviderRow, MemoryRow, ActivityRow, MainWindow } from "main_window.slint";
 export { ConfirmPromptWindow } from "confirm_prompt.slint";
 export { SetupWizardWindow } from "setup_wizard.slint";
@@ -114,10 +115,21 @@ export component CommandBarWindow inherits Window {
     in-out property <bool> full-mode-active: false;
     in-out property <string> stop-hotkey: "Ctrl+Alt+S";
     in-out property <MicState> mic-state: MicState.off;
+    // Benson-inspired live caption, animated mark & undo chip bindings
+    in-out property <float> voice-level: 0.0;
+    in-out property <string> heard-sure: "";
+    in-out property <string> heard-unsure: "";
+    in-out property <bool> undo-visible: false;
+    in-out property <string> undo-summary: "";
+    in-out property <float> undo-progress: 1.0;
+    in-out property <bool> undo-done: false;
 
     callback submit(string);
     callback dismiss();
     callback resume-requested();
+    callback undo-requested();
+    callback history-up();
+    callback history-down();
     callback stop-requested();
     callback toggle-mic-requested();
     callback focus-input-requested();
@@ -296,7 +308,23 @@ export component CommandBarWindow inherits Window {
                         }
                     }
 
-                    Text {
+                    AriesMark {
+                        width: 22px;
+                        height: 22px;
+                        voice-level: root.voice-level;
+                        palette: root.phase == BarPhase.failed ? MarkPalette.red :
+                            (root.phase == BarPhase.paused || root.phase == BarPhase.waiting-confirmation) ? MarkPalette.amber :
+                            root.mic-state == MicState.off && root.phase == BarPhase.idle ? MarkPalette.soft-blue :
+                            MarkPalette.blue;
+                    }
+
+                    if (root.heard-sure != "" || root.heard-unsure != ""): HeardLine {
+                        horizontal-stretch: 1;
+                        sure-text: root.heard-sure;
+                        unsure-text: root.heard-unsure;
+                    }
+
+                    if (root.heard-sure == "" && root.heard-unsure == ""): Text {
                         horizontal-stretch: 1;
                         text: root.status-detail;
                         color: Theme.text-secondary;
@@ -341,6 +369,13 @@ export component CommandBarWindow inherits Window {
                         }
                     }
                 }
+            }
+
+            if (root.undo-visible): UndoChip {
+                summary: root.undo-summary;
+                progress: root.undo-progress;
+                undone: root.undo-done;
+                undo-clicked => { root.undo-requested(); }
             }
         }
     }

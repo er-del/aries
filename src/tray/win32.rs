@@ -28,6 +28,23 @@ pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
     items
 }
 
+/// Benson-inspired status dot color (BGRA) for the tray icon corner badge.
+#[allow(dead_code)]
+pub(crate) fn status_dot_bgra(panel: &QuickPanel, full: bool) -> ([u8; 4], bool) {
+    if full {
+        return ([0x26, 0x26, 0xdc, 0xff], false); // Red badge in Full mode
+    }
+    match panel.session_state {
+        Some(crate::control::SessionState::Paused) => ([0x8e, 0x8e, 0x93, 0xff], true), // Muted gray, dimmed
+        Some(crate::control::SessionState::Listening) => ([0xff, 0xc7, 0x3a, 0xff], false), // Cyan
+        Some(crate::control::SessionState::Running) => ([0xff, 0x94, 0x2e, 0xff], false), // Azure
+        Some(crate::control::SessionState::Reviewing) => ([0x40, 0xb3, 0xff, 0xff], false), // Amber
+        Some(crate::control::SessionState::Terminated) => ([0x52, 0x52, 0xff, 0xff], false), // Red
+        Some(crate::control::SessionState::Ready) => ([0x60, 0xb4, 0x30, 0xff], false), // Green
+        _ => ([0xff, 0x8e, 0x82, 0xff], false), // Indigo / standby
+    }
+}
+
 #[cfg(test)]
 mod tray_safety_tests {
     use super::*;
@@ -60,6 +77,18 @@ mod tray_safety_tests {
         assert_eq!(px.len(), 16 * 16);
         assert!(!mask.is_empty());
         assert!(px.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn benson_status_dot_colors_cover_modes() {
+        let mut p = QuickPanel {
+            session_state: Some(crate::control::SessionState::Paused),
+            ..Default::default()
+        };
+        assert!(status_dot_bgra(&p, false).1); // dimmed when paused
+        p.session_state = Some(crate::control::SessionState::Listening);
+        assert!(!status_dot_bgra(&p, false).1);
+        assert_eq!(status_dot_bgra(&p, true).0, [0x26, 0x26, 0xdc, 0xff]);
     }
 }
 
