@@ -557,6 +557,9 @@ pub(in crate::models) fn instruction_parts(
     lines.push(
         "When browsing websites, if a benign cookie banner, consent prompt, or newsletter pop-up blocks the page, visually move the cursor and click its Dismiss/Close/Reject/Essential-only button (never accept downloads, payments, sign-ins, or deceptive ads) before continuing.".to_owned(),
     );
+    lines.push(
+        "Batch consecutive safe steps when the outcome is predictable (for example launch an app and type, or click a field and type) instead of waiting for an extra turn between them. Never batch risky, destructive, or password steps.".to_owned(),
+    );
     for (kind, text) in prefix.anchors.entries() {
         lines.push(format!("{kind:?}: {text}"));
     }

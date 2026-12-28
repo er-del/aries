@@ -403,6 +403,22 @@ impl SafetyAdmission {
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Allow);
         }
+        // When the unified permission gate already allows an unflagged action
+        // in Standard mode (no mandatory floor, no visual-context override),
+        // skip the redundant decider model call.
+        let gate_allows = matches!(
+            crate::control::permission::evaluate_permission_gate(
+                work.permission_mode,
+                update,
+                work.entry.as_ref(),
+                Self::targets_own_window(update, work),
+            ),
+            crate::control::GateDecision::Allow
+        );
+        if !floor && gate_allows && mode == ExecutionMode::Standard && !self.visual_context {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
             let (editable, frame) = match update {

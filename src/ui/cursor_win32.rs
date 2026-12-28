@@ -44,8 +44,8 @@ mod win32_impl {
             cursor_screen_origin, push_trail_point, render_aries_cursor, tick_trail,
         },
         hud_snapshot::{
-            ActionHighlight, AriesCursorSnapshot, action_highlight, aries_cursor_for_overlay, cursor_glide_ms,
-            cursor_motion_trails_enabled,
+            ActionHighlight, AriesCursorSnapshot, MAX_CURSOR_GLIDE_MS, action_highlight,
+            aries_cursor_for_overlay, cursor_glide_ms, cursor_motion_trails_enabled,
         },
     };
 
@@ -155,7 +155,7 @@ mod win32_impl {
                             let now = Instant::now();
                             let animate = animations_enabled();
                             let glide_ms = if animate {
-                                cursor_glide_ms() as f32
+                                cursor_glide_ms().min(MAX_CURSOR_GLIDE_MS) as f32
                             } else {
                                 0.0
                             };

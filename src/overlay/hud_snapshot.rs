@@ -90,9 +90,12 @@ pub fn cursor_motion_trails_enabled() -> bool {
     CURSOR_MOTION_TRAILS.load(Ordering::Acquire)
 }
 
-/// Set the cursor glide duration in milliseconds (0 = Instant, 60 = Fast, 120 = Smooth).
+/// Maximum allowed cursor glide duration in milliseconds.
+pub const MAX_CURSOR_GLIDE_MS: u64 = 150;
+
+/// Set the cursor glide duration in milliseconds (0 = Instant, 60 = Fast, 120 = Smooth, capped at 150).
 pub fn set_cursor_glide_ms(ms: u64) {
-    CURSOR_GLIDE_MS.store(ms.min(500), Ordering::Release);
+    CURSOR_GLIDE_MS.store(ms.min(MAX_CURSOR_GLIDE_MS), Ordering::Release);
 }
 
 /// Return the active cursor glide duration in milliseconds.
@@ -179,4 +182,21 @@ pub fn clear() {
     let mut hud = HUD.lock().unwrap();
     hud.exclusion = None;
     hud.snapshot = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_glide_ms_is_clamped_to_150_ms() {
+        let prev = cursor_glide_ms();
+        set_cursor_glide_ms(500);
+        assert_eq!(cursor_glide_ms(), MAX_CURSOR_GLIDE_MS);
+        set_cursor_glide_ms(60);
+        assert_eq!(cursor_glide_ms(), 60);
+        set_cursor_glide_ms(0);
+        assert_eq!(cursor_glide_ms(), 0);
+        set_cursor_glide_ms(prev);
+    }
 }

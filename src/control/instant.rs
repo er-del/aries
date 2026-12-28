@@ -74,6 +74,11 @@ pub fn parse_aries(
                 }
             }
         }
+        Intent::Switch { target } => Update::SemanticAction {
+            intent: "focus_window".into(),
+            target,
+            expected_effect: "Switch to application".into(),
+        },
         Intent::Scroll { dx, dy, pages } => {
             let px_dy = if pages != 0.0 {
                 let h = bounds.map(|b| b.height).unwrap_or(720);
@@ -479,5 +484,42 @@ mod tests {
             assert_eq!(parse_browser(text, Some(&window)), None);
             assert_eq!(parse_browser(text, None), None);
         }
+    }
+
+    #[test]
+    fn parse_aries_covers_open_scroll_type_and_switch() {
+        for text in [
+            "open notepad",
+            "scroll down",
+            "scroll up",
+            "type hello world",
+            "switch to chrome",
+            "go to notepad",
+            "focus explorer",
+        ] {
+            let parsed = parse_aries(text, None, None, None, None);
+            assert!(parsed.is_some(), "expected instant match for {text:?}");
+        }
+        let (switch_update, _) = parse_aries("switch to chrome", None, None, None, None).unwrap();
+        assert_eq!(
+            switch_update,
+            Update::SemanticAction {
+                intent: "focus_window".into(),
+                target: "chrome".into(),
+                expected_effect: "Switch to application".into(),
+            }
+        );
+        let (focus_update, _) = parse_aries("focus explorer", None, None, None, None).unwrap();
+        assert_eq!(
+            focus_update,
+            Update::SemanticAction {
+                intent: "focus_window".into(),
+                target: "explorer".into(),
+                expected_effect: "Switch to application".into(),
+            }
+        );
+        // Tasky / multi-step switch phrases still fall through to the model.
+        assert!(parse_aries("switch to chrome and open mail", None, None, None, None).is_none());
+        assert!(parse_aries("switch to it", None, None, None, None).is_none());
     }
 }

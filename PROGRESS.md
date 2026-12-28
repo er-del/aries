@@ -524,3 +524,22 @@ Applied per user request **without rebuilding** (`cargo build`/`check`/`test` in
 
 ### Next step
 Phase 1: Speed (start in a new conversation).
+
+## Fix Plan Phase 1: Speed — DONE
+
+### Done
+- **Task 1 (`instant/` fast-path):** Added `Intent::Switch { target }` (`switch to <app>`, `go to <app>`, `focus <app>`) in [src/instant/mod.rs](src/instant/mod.rs) with the same safety guards as `Open`, mapped to `focus_window` in [src/control/instant.rs](src/control/instant.rs) and handled in [src/ui/executor.rs](src/ui/executor.rs) (`DesktopBackend::focus_window_by_id` + own-window guard). Zero model calls for `open`, `scroll`, `type`, `switch`.
+- **Task 2 (UIA cache + skip decider):** Added per-window `ElementCache` / `UiElement` in [src/desktop/semantic/cache.rs](src/desktop/semantic/cache.rs) (exported from [src/desktop/semantic.rs](src/desktop/semantic.rs)), keyed by `(hwnd, version)` with targeted `invalidate(hwnd)`. Updated [src/control/owner/admission.rs](src/control/owner/admission.rs) to short-circuit and increment `decider_calls_saved` when the unified permission gate already returns `GateDecision::Allow` (in `Standard` mode with `!floor` and `!visual_context`).
+- **Task 3 (batching, event verify, 150 ms glide cap):** Added `MAX_CURSOR_GLIDE_MS = 150` clamping in [src/overlay/hud_snapshot.rs](src/overlay/hud_snapshot.rs) and [src/ui/cursor_win32.rs](src/ui/cursor_win32.rs) (overlay runs asynchronously on its own thread). Added `verify_by_event` in [src/control/execution.rs](src/control/execution.rs) (timeout-bounded event wait returning early on match). Added concise safe-step batching instruction in [src/models/exchange/interactive.rs](src/models/exchange/interactive.rs).
+
+### Not done / honest caveats
+- `ElementCache` and `verify_by_event` are implemented and unit-tested, not yet wired into live `WarmUiaClient` structure-changed events or the main `settle_repaint` loop (Phase 2/live wiring will hook them in).
+- Live latency benchmarks (first bubble / simple command / extra step) were not run on the real desktop in this pass.
+- Unrelated pre-existing modified `docs/screenshots/main_window/home_light.png` and untracked `logs/`, `CLAUDE.md`, `.agents/`, `opencode.jsonc` were left untouched.
+
+### How each item was verified
+- `cargo test --lib -j 2 -- control::instant instant:: desktop::semantic::cache overlay::hud_snapshot control::execution::verify_tests` → **14 passed, 646 filtered out** (`0.04s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+
+### Next step
+Phase 2: Own Cursor (start in a new conversation).

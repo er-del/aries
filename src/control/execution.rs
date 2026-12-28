@@ -498,3 +498,45 @@ impl ResolvedAction {
         })
     }
 }
+
+/// Wait for a UI/window change event up to `timeout`, returning immediately
+/// when the event reports `true` instead of sleeping the full fixed interval.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn verify_by_event<F>(timeout: Duration, wait_event: F) -> bool
+where
+    F: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(timeout, wait_event)
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verify_by_event_returns_immediately_on_match() {
+        let start = Instant::now();
+        let ok = verify_by_event(Duration::from_millis(500), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            true
+        })
+        .await;
+        assert!(ok);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "should return early instead of sleeping full timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_by_event_returns_false_on_timeout() {
+        let ok = verify_by_event(Duration::from_millis(30), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            true
+        })
+        .await;
+        assert!(!ok);
+    }
+}

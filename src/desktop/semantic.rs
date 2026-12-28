@@ -12,7 +12,10 @@ use crate::{
     surface::{SurfaceBinding, SurfaceBindingRef, SurfaceKind},
 };
 
+pub mod cache;
 pub mod uia;
+
+pub use cache::{ElementCache, UiElement};
 
 /// Construct once per Session. Only an available provider may be advertised.
 /// Each platform owns its runtime checks and uses the Session's monotonic origin.

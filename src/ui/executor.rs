@@ -79,6 +79,11 @@ pub fn update_for_intent(intent: &Intent, _raw_text: &str) -> Update {
             target: target.clone(),
             expected_effect: format!("Open {target}"),
         },
+        Intent::Switch { target } => Update::SemanticAction {
+            intent: "focus_window".into(),
+            target: target.clone(),
+            expected_effect: format!("Switch to {target}"),
+        },
         Intent::Scroll { dx: _, dy, pages } => Update::Ready(Action::Scroll {
             target: crate::models::Target::Point(NormPoint { x: 0.5, y: 0.5 }),
             delta: if *dy != 0 { *dy } else { (*pages * 600.0) as i32 },
@@ -552,6 +557,30 @@ fn dispatch_instant_win32(
             Ok((
                 "open",
                 format!("Opened {t}"),
+                "0 model calls · instant command".into(),
+            ))
+        }
+        Intent::Switch { target } => {
+            let _cursor = target_hwnd.map(|hwnd| InstantCursorGuard::show_at_hwnd(hwnd, false, false));
+            let t = target.clone();
+            if crate::desktop::win32::is_own_window_id(&t) {
+                return Err(crate::control::HardBlockReason::OwnWindow.message().into());
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("Could not start runtime: {e}"))?;
+            let desktop = crate::desktop::Win32Desktop::new()
+                .map_err(|e| format!("Desktop unavailable: {e}"))?;
+            let focused = rt
+                .block_on(crate::desktop::DesktopBackend::focus_window_by_id(&desktop, &t))
+                .map_err(|e| format!("Could not switch to {t}: {e}"))?;
+            if !focused {
+                return Err(format!("No open window matched {t}"));
+            }
+            Ok((
+                "switch",
+                format!("Switched to {t}"),
                 "0 model calls · instant command".into(),
             ))
         }
