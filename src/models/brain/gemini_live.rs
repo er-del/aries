@@ -59,11 +59,31 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
     ))
 }
 
+/// Default Gemini Live automatic activity detection silence threshold.
+pub const DEFAULT_SILENCE_DURATION_MS: u64 = 600;
+
+/// Optional override env var passed by `aries ui` from user settings/profile.
+pub const SILENCE_DURATION_ENV: &str = "ARIES_SILENCE_DURATION_MS";
+
+/// Clamp end-of-speech silence tuning to a safe interactive window (100..=5000 ms).
+pub fn clamp_silence_duration_ms(ms: u64) -> u64 {
+    ms.clamp(100, 5_000)
+}
+
+fn configured_silence_duration_ms() -> u64 {
+    std::env::var(SILENCE_DURATION_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(clamp_silence_duration_ms)
+        .unwrap_or(DEFAULT_SILENCE_DURATION_MS)
+}
+
 #[derive(Clone)]
 struct GeminiLive {
     model: String,
     stable_prefix: bool,
     media_resolution: Option<&'static str>,
+    silence_duration_ms: u64,
     /// Handle to resume with at setup, and the newest one the server issued.
     resume: Option<String>,
     handle: Option<String>,
@@ -88,7 +108,7 @@ impl GeminiLive {
         let mut setup = json!({
             "model":self.model, "generationConfig":self.generation_config(),
             "inputAudioTranscription":{}, "outputAudioTranscription":{},
-            "realtimeInputConfig":{"automaticActivityDetection":{"silenceDurationMs":600}},
+            "realtimeInputConfig":{"automaticActivityDetection":{"silenceDurationMs":self.silence_duration_ms}},
             "contextWindowCompression":{"slidingWindow":{}},
             "sessionResumption":{}
         });
@@ -149,6 +169,7 @@ impl Live {
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
             media_resolution: media_resolution(&vision.image_detail),
+            silence_duration_ms: configured_silence_duration_ms(),
             resume: None,
             handle: None,
         };
@@ -374,6 +395,7 @@ mod tests {
             model: "models/live".into(),
             stable_prefix: false,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
             resume: None,
             handle: None,
         };
@@ -402,6 +424,7 @@ mod tests {
             model: "models/live".into(),
             stable_prefix: false,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
             resume: None,
             handle: None,
         };
@@ -519,6 +542,7 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
             resume: None,
             handle: None,
         };
@@ -552,6 +576,7 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: true,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
             resume: None,
             handle: None,
         };
@@ -594,6 +619,7 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: media_resolution(detail),
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
             resume: None,
             handle: None,
         };
@@ -612,5 +638,38 @@ mod tests {
                 "{detail}"
             );
         }
+    }
+
+    #[test]
+    fn silence_duration_defaults_to_600ms_and_is_configurable_and_clamped() {
+        assert_eq!(DEFAULT_SILENCE_DURATION_MS, 600);
+        assert_eq!(clamp_silence_duration_ms(50), 100);
+        assert_eq!(clamp_silence_duration_ms(850), 850);
+        assert_eq!(clamp_silence_duration_ms(9_999), 5_000);
+
+        let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
+        let default_wire = GeminiLive {
+            model: "models/gemini-live-1".into(),
+            stable_prefix: false,
+            media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
+        };
+        assert_eq!(
+            default_wire.request(&prefix, None, None)["realtimeInputConfig"]
+                ["automaticActivityDetection"]["silenceDurationMs"],
+            600
+        );
+
+        let tuned_wire = GeminiLive {
+            silence_duration_ms: clamp_silence_duration_ms(900),
+            ..default_wire
+        };
+        assert_eq!(
+            tuned_wire.request(&prefix, None, None)["realtimeInputConfig"]
+                ["automaticActivityDetection"]["silenceDurationMs"],
+            900
+        );
     }
 }

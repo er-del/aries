@@ -78,6 +78,14 @@ pub enum BridgeCommand {
         mouse_pauses: bool,
         keyboard_pauses: bool,
     },
+    /// Toggle microphone audio streaming without shutting down the long-lived runner.
+    SetMicEnabled {
+        enabled: bool,
+    },
+    /// Pause the running action on mid-task speech barge-in so the correction runs in the same session.
+    BargeInPause {
+        reason: String,
+    },
     Quit,
 }
 

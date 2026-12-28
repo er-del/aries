@@ -14,6 +14,14 @@ export enum BarPhase {
     paused,
 }
 
+export enum MicState {
+    off,
+    listening,
+    thinking,
+    asking,
+    done,
+}
+
 component Badge inherits Rectangle {
     in property <string> label;
     in property <color> bg;
@@ -105,11 +113,13 @@ export component CommandBarWindow inherits Window {
     in-out property <bool> model-is-local: false;
     in-out property <bool> full-mode-active: false;
     in-out property <string> stop-hotkey: "Ctrl+Alt+S";
+    in-out property <MicState> mic-state: MicState.off;
 
     callback submit(string);
     callback dismiss();
     callback resume-requested();
     callback stop-requested();
+    callback toggle-mic-requested();
     callback focus-input-requested();
 
     public function focus-prompt() {

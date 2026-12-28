@@ -5,7 +5,112 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
 };
+
+/// Default Gemini Live end-of-speech silence window (tunable from settings/profile).
+pub const DEFAULT_SILENCE_DURATION_MS: u64 = 600;
+
+/// Unified microphone / voice state shared across Orb, Pill, and MainWindow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MicState {
+    #[default]
+    Off,
+    Listening,
+    Thinking,
+    Asking,
+    Done,
+}
+
+impl MicState {
+    /// Exact RGB color token for each state:
+    /// grey (Off), blue (Listening), violet (Thinking), amber (Asking), green (Done).
+    pub const fn color_rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Off => (0x6B, 0x72, 0x80),       // grey
+            Self::Listening => (0x24, 0x7B, 0xCB), // blue
+            Self::Thinking => (0x7C, 0x3A, 0xED),  // violet
+            Self::Asking => (0xD9, 0x77, 0x06),    // amber
+            Self::Done => (0x16, 0xA3, 0x4A),      // green
+        }
+    }
+
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            Self::Off => "#6B7280",
+            Self::Listening => "#247BCB",
+            Self::Thinking => "#7C3AED",
+            Self::Asking => "#D97706",
+            Self::Done => "#16A34A",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Listening => "Listening",
+            Self::Thinking => "Thinking",
+            Self::Asking => "Asking",
+            Self::Done => "Done",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off | Self::Done)
+    }
+
+    const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Listening => 1,
+            Self::Thinking => 2,
+            Self::Asking => 3,
+            Self::Done => 4,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Listening,
+            2 => Self::Thinking,
+            3 => Self::Asking,
+            4 => Self::Done,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Thread-safe single source of truth for [`MicState`] shared across Orb, Pill, and MainWindow.
+#[derive(Clone, Debug)]
+pub struct SharedMicState(Arc<AtomicU8>);
+
+impl Default for SharedMicState {
+    fn default() -> Self {
+        Self::new(MicState::Off)
+    }
+}
+
+impl SharedMicState {
+    pub fn new(initial: MicState) -> Self {
+        Self(Arc::new(AtomicU8::new(initial.as_u8())))
+    }
+
+    pub fn get(&self) -> MicState {
+        MicState::from_u8(self.0.load(Ordering::Acquire))
+    }
+
+    pub fn set(&self, state: MicState) {
+        self.0.store(state.as_u8(), Ordering::Release);
+    }
+}
+
+fn default_silence_duration_ms() -> u64 {
+    DEFAULT_SILENCE_DURATION_MS
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +171,9 @@ pub struct UiPreferences {
     pub mouse_pauses: bool,
     #[serde(default)]
     pub keyboard_pauses: bool,
+    /// Tunable end-of-speech silence window for Gemini Live (default: 600 ms).
+    #[serde(default = "default_silence_duration_ms")]
+    pub silence_duration_ms: u64,
 }
 
 impl Default for UiPreferences {
@@ -88,6 +196,7 @@ impl Default for UiPreferences {
             action_timer_ms: default_action_timer_ms(),
             mouse_pauses: false,
             keyboard_pauses: false,
+            silence_duration_ms: default_silence_duration_ms(),
         }
     }
 }
@@ -617,6 +726,41 @@ mod tests {
         // Stopped task -> never auto-resumes
         ar.on_stop();
         assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(10), Some(42), false, false));
+    }
+
+    #[test]
+    fn mic_state_maps_exact_color_tokens_and_shares_single_source() {
+        assert_eq!(MicState::Off.color_hex(), "#6B7280");
+        assert_eq!(MicState::Listening.color_hex(), "#247BCB");
+        assert_eq!(MicState::Thinking.color_hex(), "#7C3AED");
+        assert_eq!(MicState::Asking.color_hex(), "#D97706");
+        assert_eq!(MicState::Done.color_hex(), "#16A34A");
+
+        let shared = SharedMicState::new(MicState::Off);
+        let orb_view = shared.clone();
+        let pill_view = shared.clone();
+        let main_view = shared.clone();
+
+        orb_view.set(MicState::Listening);
+        assert_eq!(pill_view.get(), MicState::Listening);
+        assert_eq!(main_view.get(), MicState::Listening);
+
+        pill_view.set(MicState::Thinking);
+        assert_eq!(orb_view.get(), MicState::Thinking);
+        assert_eq!(main_view.get(), MicState::Thinking);
+
+        main_view.set(MicState::Asking);
+        assert_eq!(orb_view.get(), MicState::Asking);
+        assert_eq!(pill_view.get(), MicState::Asking);
+
+        orb_view.set(MicState::Done);
+        assert_eq!(pill_view.get(), MicState::Done);
+        assert!(!MicState::Done.is_active());
+    }
+
+    #[test]
+    fn ui_preferences_defaults_silence_duration_to_600ms() {
+        assert_eq!(UiPreferences::default().silence_duration_ms, 600);
     }
 }
 

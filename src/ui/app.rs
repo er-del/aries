@@ -655,6 +655,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let active_task = Arc::new(AtomicBool::new(false));
     let escape_stop_slot: EscapeStopSlot = Arc::new(Mutex::new(None));
     let mic_on = Arc::new(AtomicBool::new(false));
+    let shared_mic = super::state::SharedMicState::new(super::state::MicState::Off);
     // Bumped on every dispatch so a retired voice runner cannot change the indicator.
     let mic_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // Per run of the app. Persisting consent is Phase 7 item 4.
@@ -1139,6 +1140,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let refresh = refresh_activity.clone();
         let ui_d = ui.as_weak();
         let mic_d = mic_on.clone();
+        let shared_mic_d = shared_mic.clone();
         let gen_d = mic_generation.clone();
         move |text: String,
               target_hwnd: Option<isize>,
@@ -1147,6 +1149,15 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
               voice: bool| {
             let my_generation = gen_d.fetch_add(1, Ordering::AcqRel) + 1;
             mic_d.store(voice, Ordering::Release);
+            let next_mic = if voice {
+                super::state::MicState::Listening
+            } else {
+                super::state::MicState::Off
+            };
+            shared_mic_d.set(next_mic);
+            if let Some(ref s) = surf_h {
+                s.set_mic_state(next_mic);
+            }
             if let Some(ui) = ui_d.upgrade() {
                 ui.set_mic_on(voice);
                 ui.set_mic_state(if voice { "Starting…" } else { "" }.into());
@@ -1160,6 +1171,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
             let ui_bg = ui_d.clone();
             let mic_bg = mic_d.clone();
+            let shared_mic_bg = shared_mic_d.clone();
             let gen_bg = gen_d.clone();
             let s_bg = surf_h.clone();
             let c_bg = conf_w.clone();
@@ -1199,6 +1211,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let ac_ev = ac_bg.clone();
                     let cmd_tx_cb = mtx_bg.clone();
                     let ui_ev = ui_bg.clone();
+                    let sm_ev = shared_mic_bg.clone();
                     let provider = if voice {
                         "gemini_live".to_string()
                     } else {
@@ -1210,6 +1223,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         &provider,
                         &toml_bg,
                         &pr_bg.lock().unwrap().custom_instructions.clone(),
+                        pr_bg.lock().unwrap().silence_duration_ms,
                         &dd_bg,
                         &tsf_bg,
                         &mc_bg,
@@ -1297,6 +1311,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 }
                                 BridgeEvent::Status { state, message } => {
                                     if voice {
+                                        let mic_st = map_bridge_status_to_mic_state(&state);
+                                        sm_ev.set(mic_st);
+                                        if let Some(ref s) = s_ev {
+                                            s.set_mic_state(mic_st);
+                                        }
                                         let label = match state.as_str() {
                                             "listening" | "ready" | "done" => "Listening",
                                             "planning" => "Thinking",
@@ -1361,6 +1380,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let _ = slint::invoke_from_event_loop(move || {
                         if voice && gen_bg.load(Ordering::Acquire) == my_generation {
                             mic_bg.store(false, Ordering::Release);
+                            shared_mic_bg.set(super::state::MicState::Off);
+                            if let Some(ref s) = s_bg {
+                                s.set_mic_state(super::state::MicState::Off);
+                            }
                             if let Some(ui) = ui_bg.upgrade() {
                                 ui.set_mic_on(false);
                                 if let Err(reason) = &res {
@@ -1494,6 +1517,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             target_hwnd,
                             target_title,
                         } => disp(text, target_hwnd, target_title, false, false),
+                        SurfaceEvent::ToggleMic => {
+                            if let Some(ui) = ui_w.upgrade() {
+                                ui.invoke_toggle_mic();
+                            }
+                        }
                         SurfaceEvent::Stop => tstop(),
                         SurfaceEvent::Resume => tresume(),
                         SurfaceEvent::SwitchToAsk => {
@@ -1742,19 +1770,65 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     #[cfg(windows)]
     {
         let disp_mic = dispatch_cmd.clone();
-        let stop_mic = trigger_stop.clone();
         let mic = mic_on.clone();
+        let shared_mic_cb = shared_mic.clone();
+        let surf_mic = surface.clone();
+        let mtx_mic = active_model_tx.clone();
         let consent = voice_consent.clone();
         let ui_w = ui.as_weak();
         ui.on_toggle_mic(move || {
-            if mic.load(Ordering::Acquire) {
-                stop_mic();
-            } else if consent.load(Ordering::Acquire) {
-                disp_mic(String::new(), None, String::new(), false, true);
-            } else if let Some(ui) = ui_w.upgrade() {
-                ui.set_active_tab(MainTab::Home);
-                ui.set_show_voice_consent(true);
-                let _ = ui.show();
+            let currently_on = mic.load(Ordering::Acquire);
+            let runner_tx = mtx_mic.lock().unwrap().clone();
+            match decide_voice_toggle(runner_tx.is_some(), currently_on) {
+                VoiceToggleAction::MuteInPlace => {
+                    if let Some(tx) = runner_tx {
+                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetMicEnabled {
+                            enabled: false,
+                        });
+                    }
+                    mic.store(false, Ordering::Release);
+                    shared_mic_cb.set(super::state::MicState::Off);
+                    if let Some(ref s) = surf_mic {
+                        s.set_mic_state(super::state::MicState::Off);
+                    }
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_mic_on(false);
+                        ui.set_mic_state("Off".into());
+                    }
+                }
+                VoiceToggleAction::ResumeInPlace => {
+                    if !consent.load(Ordering::Acquire) {
+                        if let Some(ui) = ui_w.upgrade() {
+                            ui.set_active_tab(MainTab::Home);
+                            ui.set_show_voice_consent(true);
+                            let _ = ui.show();
+                        }
+                        return;
+                    }
+                    if let Some(tx) = runner_tx {
+                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetMicEnabled {
+                            enabled: true,
+                        });
+                    }
+                    mic.store(true, Ordering::Release);
+                    shared_mic_cb.set(super::state::MicState::Listening);
+                    if let Some(ref s) = surf_mic {
+                        s.set_mic_state(super::state::MicState::Listening);
+                    }
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_mic_on(true);
+                        ui.set_mic_state("Listening".into());
+                    }
+                }
+                VoiceToggleAction::StartRunner => {
+                    if consent.load(Ordering::Acquire) {
+                        disp_mic(String::new(), None, String::new(), false, true);
+                    } else if let Some(ui) = ui_w.upgrade() {
+                        ui.set_active_tab(MainTab::Home);
+                        ui.set_show_voice_consent(true);
+                        let _ = ui.show();
+                    }
+                }
             }
         });
         let consent = voice_consent.clone();
@@ -2469,6 +2543,7 @@ fn run_model_task_from_pill(
     provider_id: &str,
     toml_text: &str,
     custom_instructions: &str,
+    silence_duration_ms: u64,
     data_dir: &std::path::Path,
     stop_flag: &Arc<AtomicBool>,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
@@ -2527,6 +2602,10 @@ fn run_model_task_from_pill(
     }
     cmd.env(UI_BRIDGE_ENV, "1")
         .env(PARENT_PID_ENV, std::process::id().to_string())
+        .env(
+            "ARIES_SILENCE_DURATION_MS",
+            silence_duration_ms.clamp(100, 5_000).to_string(),
+        )
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -2629,6 +2708,33 @@ fn run_model_task_from_pill(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceToggleAction {
+    MuteInPlace,
+    ResumeInPlace,
+    StartRunner,
+}
+
+/// Keeps the single long-lived voice/text runner process alive across mic toggles.
+pub(crate) fn decide_voice_toggle(runner_alive: bool, currently_on: bool) -> VoiceToggleAction {
+    match (runner_alive, currently_on) {
+        (true, true) => VoiceToggleAction::MuteInPlace,
+        (true, false) => VoiceToggleAction::ResumeInPlace,
+        (false, _) => VoiceToggleAction::StartRunner,
+    }
+}
+
+pub(crate) fn map_bridge_status_to_mic_state(state: &str) -> super::state::MicState {
+    match state {
+        "listening" | "ready" => super::state::MicState::Listening,
+        "planning" => super::state::MicState::Thinking,
+        "confirm" | "waiting" => super::state::MicState::Asking,
+        "done" => super::state::MicState::Done,
+        "acting" => super::state::MicState::Thinking,
+        _ => super::state::MicState::Off,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2663,5 +2769,42 @@ mod tests {
         let (url, cred) = provider_base_url(toml_text, "gemini").expect("gemini entry");
         assert!(url.starts_with("https://"));
         assert_eq!(cred.as_deref(), Some("GEMINI_API_KEY"));
+    }
+
+    #[test]
+    fn voice_toggle_keeps_single_runner_alive_and_maps_mic_states() {
+        use crate::ui::state::MicState;
+        assert_eq!(
+            decide_voice_toggle(false, false),
+            VoiceToggleAction::StartRunner
+        );
+        assert_eq!(
+            decide_voice_toggle(true, true),
+            VoiceToggleAction::MuteInPlace
+        );
+        assert_eq!(
+            decide_voice_toggle(true, false),
+            VoiceToggleAction::ResumeInPlace
+        );
+        assert_eq!(
+            map_bridge_status_to_mic_state("listening"),
+            MicState::Listening
+        );
+        assert_eq!(
+            map_bridge_status_to_mic_state("planning"),
+            MicState::Thinking
+        );
+        assert_eq!(
+            map_bridge_status_to_mic_state("confirm"),
+            MicState::Asking
+        );
+        assert_eq!(
+            map_bridge_status_to_mic_state("done"),
+            MicState::Done
+        );
+        assert_eq!(
+            map_bridge_status_to_mic_state("stopped"),
+            MicState::Off
+        );
     }
 }

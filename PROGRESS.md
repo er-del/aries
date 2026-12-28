@@ -585,3 +585,23 @@ Phase 3: Chat Bubbles and Permission (start in a new conversation).
 
 ### Next step
 Phase 4: Orb Mic and Voice (start in a new conversation).
+
+## Fix Plan Phase 4: Orb Mic and Voice — DONE
+
+### Done
+- **Task 1 (unified `MicState` & mic button on Orb/Pill):** Added `MicState::{Off, Listening, Thinking, Asking, Done}` (exact colors: grey `#6B7280`, blue `#247BCB`, violet `#7C3AED`, amber `#D97706`, green `#16A34A`) and `SharedMicState` (`Arc<AtomicU8>`) in [src/ui/state.rs](src/ui/state.rs). Added clickable mic buttons (`hit_orb_mic` badge on Orb, `hit_pill_mic` button on Pill, `draw_icon_mic`, `SurfaceEvent::ToggleMic`, `SurfaceCmd::SetMicState`, `SurfaceHandle::set_mic_state`) in [src/ui/surface_win32.rs](src/ui/surface_win32.rs). Added `MicState` enum, `mic-state` property, and `toggle-mic-requested()` callback in [ui/command_bar.slint](ui/command_bar.slint). Wired `SharedMicState` and `SurfaceEvent::ToggleMic` in [src/ui/app.rs](src/ui/app.rs) (keeping first-enable physical audio consent check and `Ctrl+Alt+M` intact).
+- **Task 2 (single long-lived voice session, barge-in & endpoint tuning):** Added `BridgeCommand::SetMicEnabled { enabled }` and `BridgeCommand::BargeInPause { reason }` in [src/overlay/bridge.rs](src/overlay/bridge.rs) and handled them in [src/interactive.rs](src/interactive.rs) so mic toggles pause/resume without killing the runner PID and mid-task barge-in pauses for correction in the same session. Added `decide_voice_toggle` and `map_bridge_status_to_mic_state` in [src/ui/app.rs](src/ui/app.rs). Made Gemini Live `silenceDurationMs` configurable via `ARIES_SILENCE_DURATION_MS` / `UiPreferences::silence_duration_ms` (default `600 ms`, clamped `100..=5000 ms`) in [src/models/brain/gemini_live.rs](src/models/brain/gemini_live.rs) and [src/ui/state.rs](src/ui/state.rs).
+
+### Not done / honest caveats
+- Live microphone testing (background noise, speaker echo, Hinglish, network drop reconnect, and real Orb/Pill mic clicks) was not run on the real desktop in this pass.
+- `BridgeCommand::BargeInPause` is implemented in `bridge.rs` and `interactive.rs`, not yet wired to a live VAD speech-start trigger inside `app.rs`.
+- `cargo build --release` and the full workspace test suite were not run in this pass (targeted Phase 4 tests, `models_brain_suite`, and full `--all-targets` clippy passed cleanly).
+- Unrelated pre-existing modified `docs/screenshots/main_window/home_light.png` and untracked `logs/`, `CLAUDE.md`, `.agents/`, `opencode.jsonc` were left untouched.
+
+### How each item was verified
+- `cargo test --lib -j 2 -- ui::state ui::surface_win32 ui::app models::brain::gemini_live overlay::bridge` → **28 passed, 651 filtered out** (`10.47s`).
+- `cargo test --test models_brain_suite -j 2` → **116 passed, 336 filtered out** (`2.77s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+
+### Next step
+Phase 5: Context and Smarts (start in a new conversation).

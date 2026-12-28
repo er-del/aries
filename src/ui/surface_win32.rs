@@ -50,7 +50,7 @@ mod win32_impl {
         },
     };
 
-    use crate::ui::{SurfaceForm, SurfaceState};
+    use crate::ui::{SurfaceForm, SurfaceState, state::MicState};
 
     const CLASS_NAME: &[u16] = &[
         b'A' as u16, b'r' as u16, b'i' as u16, b'e' as u16, b's' as u16, b'.' as u16,
@@ -91,6 +91,7 @@ mod win32_impl {
             target_hwnd: Option<isize>,
             target_title: String,
         },
+        ToggleMic,
         Stop,
         Resume,
         SwitchToAsk,
@@ -119,6 +120,7 @@ mod win32_impl {
         },
         SetDark(bool),
         SetFull(bool),
+        SetMicState(MicState),
         SetRecents(Vec<SurfaceRecent>),
         Quit,
     }
@@ -171,6 +173,12 @@ mod win32_impl {
         }
         pub fn set_full(&self, full: bool) {
             let _ = self.tx.send(SurfaceCmd::SetFull(full));
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
+            }
+        }
+        pub fn set_mic_state(&self, state: MicState) {
+            let _ = self.tx.send(SurfaceCmd::SetMicState(state));
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
             }
@@ -337,6 +345,7 @@ mod win32_impl {
         state: SurfaceState,
         dark: bool,
         full_mode: bool,
+        mic_state: MicState,
         model_label: String,
         model_is_local: bool,
         text: String,
@@ -371,9 +380,11 @@ mod win32_impl {
 
         // Hit rects in physical px inside the fixed canvas
         hit_orb: Option<BoxF>,
+        hit_orb_mic: Option<BoxF>,
         hit_shell: Option<BoxF>,
         hit_collapse: Option<BoxF>,
         hit_expand: Option<BoxF>,
+        hit_pill_mic: Option<BoxF>,
         hit_stop: Option<BoxF>,
         hit_resume: Option<BoxF>,
         hit_theme: Option<BoxF>,
@@ -886,6 +897,48 @@ mod win32_impl {
         }
     }
 
+    fn draw_icon_mic(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, col: tiny_skia::Color) {
+        // Capsule head
+        let cw = 5.0 * s;
+        let ch = 8.0 * s;
+        if let Some(p) = rounded_path(cx - cw * 0.5, cy - 5.5 * s, cw, ch, cw * 0.5) {
+            let mut paint = Paint::default();
+            paint.set_color(col);
+            paint.anti_alias = true;
+            pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        // U-cradle
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 4.4 * s, cy - 1.2 * s);
+        pb.cubic_to(
+            cx - 4.4 * s,
+            cy + 4.0 * s,
+            cx + 4.4 * s,
+            cy + 4.0 * s,
+            cx + 4.4 * s,
+            cy - 1.2 * s,
+        );
+        if let Some(p) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.set_color(col);
+            paint.anti_alias = true;
+            pix.stroke_path(
+                &p,
+                &paint,
+                &Stroke {
+                    width: 1.3 * s,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        // Stem + base
+        stroke_line(pix, cx, cy + 2.8 * s, cx, cy + 5.6 * s, 1.3 * s, col);
+        stroke_line(pix, cx - 2.6 * s, cy + 5.6 * s, cx + 2.6 * s, cy + 5.6 * s, 1.3 * s, col);
+    }
+
     fn draw_dot(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, col: tiny_skia::Color) {
         let mut pb = PathBuilder::new();
         pb.push_circle(cx, cy, r);
@@ -1380,9 +1433,11 @@ mod win32_impl {
     #[derive(Default)]
     struct SurfaceHitRects {
         hit_orb: Option<BoxF>,
+        hit_orb_mic: Option<BoxF>,
         hit_shell: Option<BoxF>,
         hit_collapse: Option<BoxF>,
         hit_expand: Option<BoxF>,
+        hit_pill_mic: Option<BoxF>,
         hit_stop: Option<BoxF>,
         hit_resume: Option<BoxF>,
         hit_theme: Option<BoxF>,
@@ -1402,6 +1457,7 @@ mod win32_impl {
         state: SurfaceState,
         dark: bool,
         full_mode: bool,
+        mic_state: MicState,
         hovered: bool,
         focused: bool,
         caret_visible: bool,
@@ -1513,6 +1569,31 @@ mod win32_impl {
                 );
                 draw_dot(pix, dx, dy, 4.4 * s, rgba(accent.0, accent.1, accent.2, 0xff));
             }
+            // Clickable mic state badge on Orb (grey Off, blue Listening, violet Thinking, amber Asking, green Done).
+            let msz = 18.0 * s;
+            let mx = bx + bw - msz * 0.72;
+            let my = by + bh - msz * 0.72;
+            let (mr, mg, mb) = inp.mic_state.color_rgb();
+            draw_dot(
+                pix,
+                mx + msz * 0.5,
+                my + msz * 0.5,
+                msz * 0.5 + 1.4 * s,
+                if inp.dark {
+                    rgba(0x0b, 0x12, 0x20, 0xff)
+                } else {
+                    rgba(0xf7, 0xfa, 0xff, 0xff)
+                },
+            );
+            draw_dot(pix, mx + msz * 0.5, my + msz * 0.5, msz * 0.5, rgba(mr, mg, mb, 0xff));
+            draw_icon_mic(
+                pix,
+                mx + msz * 0.5,
+                my + msz * 0.5,
+                s * 0.72,
+                rgba(0xff, 0xff, 0xff, 0xff),
+            );
+            hits.hit_orb_mic = Some(BoxF { x: mx, y: my, w: msz, h: msz });
             return hits;
         }
 
@@ -1643,7 +1724,39 @@ mod win32_impl {
         );
         hits.hit_expand = Some(BoxF { x: ex_x, y: btn_y, w: btn_sz, h: btn_sz });
 
-        let mut right_edge = ex_x - 8.0 * s;
+        // Mic button on Pill using unified MicState color token
+        let mic_x = ex_x - 5.0 * s - btn_sz;
+        let (mr, mg, mb) = inp.mic_state.color_rgb();
+        let mic_bg = if inp.mic_state == MicState::Off {
+            pal.btn_bg
+        } else {
+            rgba(mr, mg, mb, 0x38)
+        };
+        let mic_border = if inp.mic_state == MicState::Off {
+            pal.btn_border
+        } else {
+            rgba(mr, mg, mb, 0xd8)
+        };
+        fill_round_rect(
+            pix,
+            mic_x,
+            btn_y,
+            btn_sz,
+            btn_sz,
+            btn_sz * 0.5,
+            mic_bg,
+            Some((mic_border, 0.9 * s)),
+        );
+        draw_icon_mic(
+            pix,
+            mic_x + btn_sz * 0.5,
+            btn_y + btn_sz * 0.5,
+            s * 0.92,
+            rgba(mr, mg, mb, 0xff),
+        );
+        hits.hit_pill_mic = Some(BoxF { x: mic_x, y: btn_y, w: btn_sz, h: btn_sz });
+
+        let mut right_edge = mic_x - 8.0 * s;
 
         // Stop button when active
         let show_stop = matches!(
@@ -2329,6 +2442,7 @@ mod win32_impl {
                 state: self.state,
                 dark: self.dark,
                 full_mode: self.full_mode,
+                mic_state: self.mic_state,
                 hovered: self.hovered,
                 focused: self.focused,
                 caret_visible: self.caret_visible,
@@ -2342,9 +2456,11 @@ mod win32_impl {
             };
             let hits = render_surface_frame(&mut cache.pix, &mut self.fonts, &mut self.swash, &inp);
             self.hit_orb = hits.hit_orb;
+            self.hit_orb_mic = hits.hit_orb_mic;
             self.hit_shell = hits.hit_shell;
             self.hit_collapse = hits.hit_collapse;
             self.hit_expand = hits.hit_expand;
+            self.hit_pill_mic = hits.hit_pill_mic;
             self.hit_stop = hits.hit_stop;
             self.hit_resume = hits.hit_resume;
             self.hit_theme = hits.hit_theme;
@@ -2551,6 +2667,10 @@ mod win32_impl {
                     st.full_mode = f;
                     st.render_and_present();
                 }
+                SurfaceCmd::SetMicState(ms) => {
+                    st.mic_state = ms;
+                    st.render_and_present();
+                }
                 SurfaceCmd::SetRecents(r) => {
                     st.recents = r;
                     if st.form == SurfaceForm::Panel {
@@ -2656,6 +2776,12 @@ mod win32_impl {
                 let lx = (lp as i16) as f32;
                 let ly = ((lp >> 16) as i16) as f32;
                 with_state(|st| {
+                    if st.hit_orb_mic.is_some_and(|b| b.contains(lx, ly))
+                        || st.hit_pill_mic.is_some_and(|b| b.contains(lx, ly))
+                    {
+                        let _ = st.events.send(SurfaceEvent::ToggleMic);
+                        return;
+                    }
                     if st.hit_collapse.is_some_and(|b| b.contains(lx, ly)) {
                         st.collapse_to_orb(true);
                         return;
@@ -2966,6 +3092,7 @@ mod win32_impl {
                     state: SurfaceState::Idle,
                     dark: init.dark,
                     full_mode: init.full_mode,
+                    mic_state: MicState::Off,
                     model_label: init.model_label,
                     model_is_local: init.model_is_local,
                     text: String::new(),
@@ -3002,9 +3129,11 @@ mod win32_impl {
                     tracking_leave: false,
                     high_surrogate: None,
                     hit_orb: None,
+                    hit_orb_mic: None,
                     hit_shell: None,
                     hit_collapse: None,
                     hit_expand: None,
+                    hit_pill_mic: None,
                     hit_stop: None,
                     hit_resume: None,
                     hit_theme: None,
@@ -3108,6 +3237,7 @@ mod win32_impl {
                     state,
                     dark,
                     full_mode,
+                    mic_state: MicState::Listening,
                     hovered,
                     focused,
                     caret_visible: focused,
@@ -3121,10 +3251,14 @@ mod win32_impl {
                 };
                 let hits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &inp);
                 match form {
-                    SurfaceForm::Orb => assert!(hits.hit_orb.is_some()),
+                    SurfaceForm::Orb => {
+                        assert!(hits.hit_orb.is_some());
+                        assert!(hits.hit_orb_mic.is_some());
+                    }
                     SurfaceForm::Pill => {
                         assert!(hits.hit_collapse.is_some());
                         assert!(hits.hit_expand.is_some());
+                        assert!(hits.hit_pill_mic.is_some());
                         assert!(hits.hit_input.is_some());
                     }
                     SurfaceForm::Panel => {

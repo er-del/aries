@@ -302,6 +302,37 @@ pub async fn run_with_bridge(
                                 .set_interrupt_prefs(mouse_pauses, keyboard_pauses)
                                 .await;
                         }
+                        BridgeCommand::SetMicEnabled { enabled } => {
+                            // Keep the single long-lived runner alive: toggle pause/listening only.
+                            if enabled {
+                                let _ = control.resume().await;
+                                manually_paused = false;
+                                emit_event(&BridgeEvent::Status {
+                                    state: "listening".into(),
+                                    message: "Listening".into(),
+                                });
+                            } else {
+                                manually_paused = true;
+                                let _ = control.pause().await;
+                                emit_event(&BridgeEvent::Status {
+                                    state: "ready".into(),
+                                    message: "Mic off".into(),
+                                });
+                            }
+                        }
+                        BridgeCommand::BargeInPause { reason } => {
+                            // Pause current action and forward the correction cue to the same session.
+                            manually_paused = true;
+                            let _ = control.pause().await;
+                            emit_event(&BridgeEvent::Status {
+                                state: "listening".into(),
+                                message: if reason.trim().is_empty() {
+                                    "Listening for correction…".into()
+                                } else {
+                                    reason
+                                },
+                            });
+                        }
                         BridgeCommand::Quit => {
                             emit_event(&BridgeEvent::TaskDone {
                                 ok: !failed,
