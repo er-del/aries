@@ -163,7 +163,7 @@ async fn route_binding_checks_tool_and_playback_requirements_after_setup() {
         live.tools = tools;
         live.strict_confirmed_playback = strict;
         let prefix = snapshot().handover;
-        let (result, ()) = tokio::join!(live.connect(true, &prefix.snapshot, false), async {
+        let (result, ()) = tokio::join!(live.connect(true, &prefix.snapshot, false, None), async {
             let mut ws = accept_async(listener.accept().await.unwrap().0)
                 .await
                 .unwrap();
@@ -639,6 +639,82 @@ async fn delayed_repaint_keeps_microphone_live_and_precedes_each_trigger() {
             BrainEvent::FrameReceipt { delivery, .. } if delivery.view == FrameView::Clean && delivery.source.observation_id.get() == 2
         ));
     }
+}
+
+#[tokio::test]
+async fn lost_socket_resumes_and_a_replayed_call_does_not_act_twice() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "gemini-live");
+    let (input, rx) = mpsc::unbounded::<BrainInput>();
+    let (state, mut stream) = ExchangeContext::open(
+        snapshot(),
+        || None,
+        || Brain::open(&live, ctx(), rx.boxed()),
+    );
+    let (tx, mut updates) = mpsc::unbounded();
+    tokio::spawn(async move {
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                BrainEvent::EpochStarted {
+                    connection_id,
+                    prompt_epoch,
+                } => state.send_modify(|s| {
+                    s.response.exchange.connection_id = connection_id;
+                    s.response.exchange.prompt_epoch = prompt_epoch;
+                }),
+                BrainEvent::Update { .. } => tx.unbounded_send(()).unwrap(),
+                _ => {}
+            }
+        }
+    });
+    let call = |id: &str| {
+        let args = json!({"target":{"point":{"x":0.3,"y":0.4}}});
+        json!({"toolCall":{"functionCalls":[{"id":id,"name":"click","args":args}]}})
+    };
+    let accept = || async {
+        let tcp = timeout(WAIT, listener.accept()).await.unwrap().unwrap().0;
+        accept_async(tcp).await.unwrap()
+    };
+
+    let mut ws = accept().await;
+    let setup = read(&mut ws).await;
+    assert!(setup["setup"]["sessionResumption"]["handle"].is_null());
+    write(&mut ws, json!({"setupComplete":{}})).await;
+    write(&mut ws, json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"h1"}})).await;
+    write(&mut ws, call("c")).await;
+    timeout(WAIT, updates.next()).await.unwrap().unwrap();
+    input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: "c".into(),
+            result: ResultMsg::Verified(Evidence {
+                observation_id: 2,
+                verdict: Verdict::Confirmed {
+                    reason: String::new(),
+                },
+                elapsed: Duration::ZERO,
+            }),
+        })
+        .unwrap();
+    let answer = read(&mut ws).await;
+    assert_eq!(answer["toolResponse"]["functionResponses"][0]["id"], "c");
+    drop(ws);
+
+    let mut ws = accept().await;
+    let setup = read(&mut ws).await;
+    assert_eq!(setup["setup"]["sessionResumption"]["handle"], "h1");
+    write(&mut ws, json!({"setupComplete":{}})).await;
+    write(&mut ws, call("c")).await;
+    let answer = read(&mut ws).await;
+    let response = &answer["toolResponse"]["functionResponses"][0];
+    assert_eq!(response["id"], "c");
+    assert!(response.to_string().contains("not_executed"));
+    assert!(
+        timeout(Duration::from_millis(200), updates.next())
+            .await
+            .is_err()
+    );
+    write(&mut ws, call("d")).await;
+    timeout(WAIT, updates.next()).await.unwrap().unwrap();
 }
 
 #[tokio::test]

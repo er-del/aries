@@ -200,6 +200,12 @@ export component MainWindow inherits Window {
     in-out property <[MemoryRow]> memory-rows: [];
     in-out property <[ActivityRow]> activity-rows: [];
 
+    in-out property <bool> mic-on: false;
+    in-out property <string> mic-state: "";
+    in-out property <bool> show-voice-consent: false;
+    callback toggle-mic();
+    callback allow-voice();
+
     callback open-command-bar();
     callback open-setup-wizard();
     callback save-custom-instructions(string);
@@ -315,6 +321,37 @@ export component MainWindow inherits Window {
                         Btn { label: "Open command bar"; primary: true; clicked => { root.open-command-bar(); } }
                     }
                 }
+
+                HorizontalLayout {
+                    spacing: Theme.space-3; alignment: start;
+                    Btn { label: root.mic-on ? "Turn mic off" : "Turn mic on"; danger: root.mic-on; clicked => { root.toggle-mic(); } }
+                    VerticalLayout {
+                        alignment: center;
+                        SmallPill {
+                            label: root.mic-on ? "Mic on · " + root.mic-state : "Mic off";
+                            bg: root.mic-on ? Theme.danger-bg : Theme.surface-bg;
+                            fg: root.mic-on ? Theme.danger-fg : Theme.text-secondary;
+                        }
+                    }
+                    Text { text: "Ctrl+Alt+M"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
+                }
+
+                if (root.show-voice-consent): Rectangle {
+                    border-radius: Theme.radius-md; background: Theme.warn-bg; border-width: 1px; border-color: Theme.warn-fg;
+                    VerticalLayout {
+                        padding: Theme.space-3; spacing: Theme.space-2;
+                        Text {
+                            text: "Voice sends your microphone audio and screenshots to Google Gemini. On the free tier Google may review and use them.";
+                            color: Theme.text-primary; font-size: Theme.font-sm; wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: Theme.space-2; alignment: end;
+                            Btn { label: "Cancel"; clicked => { root.show-voice-consent = false; } }
+                            Btn { label: "Allow and turn mic on"; primary: true; clicked => { root.allow-voice(); } }
+                        }
+                    }
+                }
+                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
 
                 // 3 status cards
                 HorizontalLayout {

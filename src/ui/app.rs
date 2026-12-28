@@ -235,6 +235,7 @@ fn start_global_hotkeys(
     stop_flag: Arc<AtomicBool>,
     on_bar: impl Fn() + Send + 'static,
     on_stop: impl Fn() + Send + 'static,
+    on_mic: impl Fn() + Send + 'static,
 ) -> Option<String> {
     use windows_sys::Win32::UI::{
         Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, RegisterHotKey, UnregisterHotKey, VK_SPACE},
@@ -243,6 +244,7 @@ fn start_global_hotkeys(
 
     const HOTKEY_BAR_ID: i32 = 0xA21E;
     const HOTKEY_STOP_ID: i32 = 0xA21F;
+    const HOTKEY_MIC_ID: i32 = 0xA220;
     let label = hotkey.to_string();
     let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -268,8 +270,16 @@ fn start_global_hotkeys(
                 let _ = tx.send(Err(explain_hotkey_conflict(&label)));
                 return;
             }
+            let mic_ok = RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_MIC_ID,
+                MOD_CONTROL | MOD_ALT,
+                b'M' as u32,
+            );
             let _ = tx.send(if stop_ok == 0 {
                 Err(explain_hotkey_conflict(DEFAULT_STOP_HOTKEY))
+            } else if mic_ok == 0 {
+                Err(explain_hotkey_conflict(MIC_HOTKEY))
             } else {
                 Ok(())
             });
@@ -281,6 +291,8 @@ fn start_global_hotkeys(
                             on_bar();
                         } else if msg.wParam as i32 == HOTKEY_STOP_ID {
                             on_stop();
+                        } else if msg.wParam as i32 == HOTKEY_MIC_ID {
+                            on_mic();
                         }
                     }
                 }
@@ -290,6 +302,9 @@ fn start_global_hotkeys(
             if stop_ok != 0 {
                 UnregisterHotKey(std::ptr::null_mut(), HOTKEY_STOP_ID);
             }
+            if mic_ok != 0 {
+                UnregisterHotKey(std::ptr::null_mut(), HOTKEY_MIC_ID);
+            }
         });
 
     match rx.recv_timeout(Duration::from_secs(2)) {
@@ -297,6 +312,16 @@ fn start_global_hotkeys(
         Ok(Err(msg)) => Some(msg),
         Err(_) => Some(explain_hotkey_conflict(hotkey)),
     }
+}
+
+const MIC_HOTKEY: &str = "Ctrl+Alt+M";
+
+/// Config for the child runner. Voice keeps the Live session's duplex speech on.
+fn runner_config(adapter: &str, model: &str, env_name: &str, voice: bool) -> String {
+    let speech = if voice { "passthrough" } else { "disabled" };
+    format!(
+        "version = 1\n\n[providers.active]\nkind = \"{adapter}\"\nmodel = \"{model}\"\napi_key_env = \"{env_name}\"\n\n[routing]\nspeech = \"{speech}\"\nbrain = \"active\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n\n[control]\nexecution_mode = \"standard\"\nmodel_timeout_secs = 60\n"
+    )
 }
 
 fn load_models_toml() -> String {
@@ -629,6 +654,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let task_stop_flag = Arc::new(AtomicBool::new(false));
     let active_task = Arc::new(AtomicBool::new(false));
     let escape_stop_slot: EscapeStopSlot = Arc::new(Mutex::new(None));
+    let mic_on = Arc::new(AtomicBool::new(false));
+    // Bumped on every dispatch so a retired voice runner cannot change the indicator.
+    let mic_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Per run of the app. Persisting consent is Phase 7 item 4.
+    let voice_consent = Arc::new(AtomicBool::new(false));
     tlog("starting physical input hooks");
     #[cfg(windows)]
     let hooks_live = start_physical_input_hooks(
@@ -926,7 +956,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let surf_h = surface.clone();
         let ui_w = ui.as_weak();
         let refresh = refresh_activity.clone();
+        let mic_stop = mic_on.clone();
         Arc::new(move || {
+            mic_stop.store(false, Ordering::Release);
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
             mp.store(false, Ordering::Release);
@@ -992,6 +1024,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 }
                 if let Some(ui) = w.upgrade() {
                     ui.set_status_label("Stopped".into());
+                    ui.set_mic_on(false);
                 }
                 ref_fn();
             });
@@ -1087,7 +1120,20 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let toml_d = toml_text.clone();
         let pr_d = prefs.clone();
         let refresh = refresh_activity.clone();
-        move |text: String, target_hwnd: Option<isize>, target_title: String, approved_once: bool| {
+        let ui_d = ui.as_weak();
+        let mic_d = mic_on.clone();
+        let gen_d = mic_generation.clone();
+        move |text: String,
+              target_hwnd: Option<isize>,
+              target_title: String,
+              approved_once: bool,
+              voice: bool| {
+            let my_generation = gen_d.fetch_add(1, Ordering::AcqRel) + 1;
+            mic_d.store(voice, Ordering::Release);
+            if let Some(ui) = ui_d.upgrade() {
+                ui.set_mic_on(voice);
+                ui.set_mic_state(if voice { "Starting…" } else { "" }.into());
+            }
             // Cancel any in-flight model task so follow-ups immediately steer direction!
             stop_model_child_gracefully(&mc, &mtx);
             tsf.store(false, Ordering::Release);
@@ -1095,6 +1141,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             if let Some(ref s) = surf_h {
                 s.set_status(SurfaceState::Acting, "Working…", &text);
             }
+            let ui_bg = ui_d.clone();
+            let mic_bg = mic_d.clone();
+            let gen_bg = gen_d.clone();
             let s_bg = surf_h.clone();
             let c_bg = conf_w.clone();
             let ac_bg = ac.clone();
@@ -1110,25 +1159,38 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let pr_bg = pr_d.clone();
             let ref_bg = refresh.clone();
             thread::spawn(move || {
-                let outcome = execute_surface_command(
-                    &text,
-                    target_hwnd,
-                    &target_title,
-                    &hk_bg,
-                    DEFAULT_STOP_HOTKEY,
-                    &dd_bg,
-                    &tsf_bg,
-                    approved_once,
-                    ready,
-                );
+                let outcome = if voice {
+                    CommandOutcome::DelegateModel {
+                        prompt: String::new(),
+                    }
+                } else {
+                    execute_surface_command(
+                        &text,
+                        target_hwnd,
+                        &target_title,
+                        &hk_bg,
+                        DEFAULT_STOP_HOTKEY,
+                        &dd_bg,
+                        &tsf_bg,
+                        approved_once,
+                        ready,
+                    )
+                };
                 if let CommandOutcome::DelegateModel { prompt } = outcome {
                     let s_ev = s_bg.clone();
                     let c_ev = c_bg.clone();
                     let ac_ev = ac_bg.clone();
                     let cmd_tx_cb = mtx_bg.clone();
+                    let ui_ev = ui_bg.clone();
+                    let provider = if voice {
+                        "gemini_live".to_string()
+                    } else {
+                        ap_bg.lock().unwrap().clone()
+                    };
                     let res = run_model_task_from_pill(
                         &prompt,
-                        &ap_bg.lock().unwrap().clone(),
+                        voice,
+                        &provider,
                         &toml_bg,
                         &pr_bg.lock().unwrap().custom_instructions.clone(),
                         &dd_bg,
@@ -1217,7 +1279,25 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                     }
                                 }
                                 BridgeEvent::Status { state, message } => {
+                                    if voice {
+                                        let label = match state.as_str() {
+                                            "listening" | "ready" | "done" => "Listening",
+                                            "planning" => "Thinking",
+                                            "acting" => "Acting",
+                                            "confirm" => "Waiting for your confirmation",
+                                            "waiting" => "Waiting for you",
+                                            "paused" => "Paused",
+                                            _ => "Stopped",
+                                        };
+                                        let w = ui_ev.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = w.upgrade() {
+                                                ui.set_mic_state(label.into());
+                                            }
+                                        });
+                                    }
                                     let mapped = match state.as_str() {
+                                        "listening" => (SurfaceState::Idle, "Listening"),
                                         "planning" => (SurfaceState::Planning, "Planning"),
                                         "acting" => (SurfaceState::Acting, "Working…"),
                                         "waiting" => (SurfaceState::WaitingForUser, "Waiting for you"),
@@ -1262,6 +1342,15 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     crate::overlay::hud_snapshot::set_aries_cursor(None);
                     crate::overlay::hud_snapshot::set_action_highlight(None);
                     let _ = slint::invoke_from_event_loop(move || {
+                        if voice && gen_bg.load(Ordering::Acquire) == my_generation {
+                            mic_bg.store(false, Ordering::Release);
+                            if let Some(ui) = ui_bg.upgrade() {
+                                ui.set_mic_on(false);
+                                if let Err(reason) = &res {
+                                    ui.set_key_feedback(reason.as_str().into());
+                                }
+                            }
+                        }
                         if let Some(ref s) = s_bg {
                             match res {
                                 Ok(msg) => s.set_status(SurfaceState::Done, "Done", msg),
@@ -1387,7 +1476,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             text,
                             target_hwnd,
                             target_title,
-                        } => disp(text, target_hwnd, target_title, false),
+                        } => disp(text, target_hwnd, target_title, false, false),
                         SurfaceEvent::Stop => tstop(),
                         SurfaceEvent::Resume => tresume(),
                         SurfaceEvent::SwitchToAsk => {
@@ -1519,7 +1608,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         let _ = c.hide();
                     }
                     #[cfg(windows)]
-                    disp_conf(cmd, hwnd, title, true);
+                    disp_conf(cmd, hwnd, title, true, false);
                 }
                 Err(err) => {
                     if let Some(c) = conf_w.upgrade() {
@@ -1585,12 +1674,46 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
 
+    // Mic button and Ctrl+Alt+M. Audio leaves the PC only after a physical "Allow".
+    #[cfg(windows)]
+    {
+        let disp_mic = dispatch_cmd.clone();
+        let stop_mic = trigger_stop.clone();
+        let mic = mic_on.clone();
+        let consent = voice_consent.clone();
+        let ui_w = ui.as_weak();
+        ui.on_toggle_mic(move || {
+            if mic.load(Ordering::Acquire) {
+                stop_mic();
+            } else if consent.load(Ordering::Acquire) {
+                disp_mic(String::new(), None, String::new(), false, true);
+            } else if let Some(ui) = ui_w.upgrade() {
+                ui.set_active_tab(MainTab::Home);
+                ui.set_show_voice_consent(true);
+                let _ = ui.show();
+            }
+        });
+        let consent = voice_consent.clone();
+        let ui_w = ui.as_weak();
+        ui.on_allow_voice(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if !(is_hook_active() && is_recent_physical_input(PHYSICAL_INPUT_WINDOW_MS)) {
+                ui.set_key_feedback("Blocked: allowing voice needs a real click or keypress.".into());
+                return;
+            }
+            consent.store(true, Ordering::Release);
+            ui.set_show_voice_consent(false);
+            ui.invoke_toggle_mic();
+        });
+    }
+
     // Global Ctrl+Alt+Space (open centered Pill with caret focused) & Ctrl+Alt+S (stop)!
     tlog("registering global hotkeys");
     #[cfg(windows)]
     {
         let surf_hk = surface.clone();
         let stop_hk = trigger_stop.clone();
+        let mic_hk = ui.as_weak();
         if let Some(conflict) = start_global_hotkeys(
             &hotkey_label,
             stop_flag.clone(),
@@ -1602,6 +1725,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             },
             move || {
                 stop_hk();
+            },
+            move || {
+                let w = mic_hk.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.invoke_toggle_mic();
+                    }
+                });
             },
         ) {
             ui.set_key_feedback(conflict.into());
@@ -2270,6 +2401,7 @@ fn stop_model_child_gracefully(
 #[allow(clippy::too_many_arguments)]
 fn run_model_task_from_pill(
     prompt: &str,
+    voice: bool,
     provider_id: &str,
     toml_text: &str,
     custom_instructions: &str,
@@ -2315,18 +2447,21 @@ fn run_model_task_from_pill(
     };
 
     let cfg_path = data_dir.join("pill_runtime.toml");
-    let cfg_toml = format!(
-        "version = 1\n\n[providers.active]\nkind = \"{adapter}\"\nmodel = \"{model}\"\napi_key_env = \"{env_name}\"\n\n[routing]\nspeech = \"disabled\"\nbrain = \"active\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n\n[control]\nexecution_mode = \"standard\"\nmodel_timeout_secs = 60\n"
-    );
+    let cfg_toml = runner_config(adapter, model, env_name, voice);
     let _ = std::fs::create_dir_all(data_dir);
     std::fs::write(&cfg_path, cfg_toml).map_err(|e| format!("Could not write runtime config: {e}"))?;
 
     let exe = std::env::current_exe().map_err(|e| format!("Cannot locate aries.exe: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["run", "--text-only", "--headless", "--config"])
-        .arg(&cfg_path)
-        .args(["--prompt", &full_prompt])
-        .env(UI_BRIDGE_ENV, "1")
+    cmd.arg("run");
+    if !voice {
+        cmd.arg("--text-only");
+    }
+    cmd.args(["--headless", "--config"]).arg(&cfg_path);
+    if !voice {
+        cmd.args(["--prompt", &full_prompt]);
+    }
+    cmd.env(UI_BRIDGE_ENV, "1")
         .env(PARENT_PID_ENV, std::process::id().to_string())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2446,6 +2581,16 @@ mod tests {
             Some(ModeSwitchError::ConfirmationMismatch)
         );
         assert!(authorize_full_mode_from_ui(true, true).is_ok());
+    }
+
+    #[test]
+    fn voice_runner_keeps_duplex_speech_on_without_a_wake_word() {
+        for (voice, speech) in [(true, "passthrough"), (false, "disabled")] {
+            let toml = runner_config("gemini-live", "gemini-live-1", "GEMINI_API_KEY", voice);
+            let app = crate::config::AppConfig::from_toml_str(&toml).unwrap();
+            assert_eq!(app.routing.speech.provider(), speech);
+            assert!(!crate::control::ControlConfig::from(&app).wake_enabled);
+        }
     }
 
     #[test]

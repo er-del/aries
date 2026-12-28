@@ -44,7 +44,7 @@ mod win32_impl {
             cursor_screen_origin, push_trail_point, render_aries_cursor, tick_trail,
         },
         hud_snapshot::{
-            ActionHighlight, AriesCursorSnapshot, action_highlight, aries_cursor, cursor_glide_ms,
+            ActionHighlight, AriesCursorSnapshot, action_highlight, aries_cursor_for_overlay, cursor_glide_ms,
             cursor_motion_trails_enabled,
         },
     };
@@ -150,7 +150,7 @@ mod win32_impl {
                 let dpi_scale = system_scale_factor();
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    match aries_cursor() {
+                    match aries_cursor_for_overlay() {
                         Some(raw_snap) => {
                             let now = Instant::now();
                             let animate = animations_enabled();

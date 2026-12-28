@@ -633,6 +633,7 @@ impl Session {
         }
         self.turns_ended += 1;
         self.malformed_calls = 0;
+        self.replayed_calls.clear();
         if self.active.is_some()
             && self.playback.received != 0
             && (self.capabilities.truncate || self.capabilities.cumulative_ack)
@@ -1274,6 +1275,12 @@ impl Session {
         }
         Ok(Some(invalidated))
     }
+    pub(super) fn resumed(&mut self) {
+        self.replayed_calls = self.seen_calls.iter().cloned().collect();
+        // The new socket has not seen the screen yet.
+        self.gate = FrameGate::default();
+    }
+
     fn invalidate(&mut self) {
         self.visual = None;
         self.pacer.cancel();
@@ -1312,6 +1319,7 @@ impl Session {
 
         self.turns_ended += 1;
         self.malformed_calls = 0;
+        self.replayed_calls.clear();
         events.emit(BrainEvent::Interrupted).await?;
         // The producer runs in the output stream. Yield so Owner can consume
         // the interruption even if the following provider write never flushes.
@@ -1344,7 +1352,32 @@ impl Session {
                     "Live tool call requires a nonempty string id and name".into(),
                 ));
             }
-            if self.seen_calls.contains(&id) {
+            // A call still pending will be answered by its real result.
+            if self.pending.contains_key(&id) && self.replayed_calls.contains(&id) {
+                continue;
+            }
+            // Answered before the reconnect: never act twice, never leave it hanging.
+            if self.replayed_calls.contains(&id) {
+                connection
+                    .dispatch(
+                        ctx,
+                        Outbound::Answers {
+                            items: vec![Answer {
+                                id: &id,
+                                name: &name,
+                                output: serde_json::json!({
+                                    "status": "not_executed",
+                                    "reason": "This call id was already handled before a reconnect. Inspect the screen; use a new call for any further action.",
+                                }),
+                                correction: false,
+                            }],
+                            complete: self.pending.is_empty(),
+                        },
+                    )
+                    .await?;
+                continue;
+            }
+            if self.audio_policy != AudioPolicy::Continuous && self.seen_calls.contains(&id) {
                 continue;
             }
             if self.pending.contains_key(&id) || !ids.insert(id.clone()) {
@@ -1420,9 +1453,7 @@ impl Session {
                 ..TurnAuthority::first(ctx)
             };
             self.pending.insert(id.clone(), (name, authority));
-            if self.audio_policy != AudioPolicy::Continuous {
-                Self::remember_id(&mut self.seen_calls, id.clone());
-            }
+            Self::remember_id(&mut self.seen_calls, id.clone());
             let mut event = self.scene.event(
                 ctx,
                 &mut self.seq,

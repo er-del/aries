@@ -1134,14 +1134,13 @@ pub fn classify_update_risk(
     {
         return Some(cat);
     }
-    // Require confirmation for any click target not on the known-safe allowlist
-    // (covers unnamed, icon-only, ambiguous, and foreign-language labels like
-    // "Senden", "Enviar", "Supprimer" without relying on ASCII heuristics).
+    // Important labels were matched above. Also confirm unnamed or icon-only
+    // targets, which could be a send button. Other named buttons click freely.
     if let Update::Ready(Action::Click {
         target: super::Target::Query(q),
         ..
     }) = update
-        && !is_known_safe_click_label(q)
+        && !q.chars().any(char::is_alphanumeric)
     {
         return Some(RiskCategory::Sending);
     }
@@ -1254,8 +1253,8 @@ mod tests {
                 "click on {label:?} must require confirmation"
             );
         }
-        // Known-safe labels stay friction-free in Ask mode; unknown labels confirm.
-        for safe in ["Cancel", "Back", "Search", "File", "Edit", "New tab"] {
+        // Ordinary named buttons stay friction-free in Ask mode.
+        for safe in ["Cancel", "Back", "Search", "File", "Select", "MysteryWidget"] {
             let click = Update::Ready(Action::Click {
                 target: Target::Query(safe.into()),
                 button: MouseButton::Left,
@@ -1264,18 +1263,9 @@ mod tests {
             assert_eq!(
                 evaluate_permission_gate(PermissionMode::Ask, &click, None, false),
                 GateDecision::Allow,
-                "known-safe label {safe:?} should be allowed without prompt"
+                "ordinary label {safe:?} should be allowed without prompt"
             );
         }
-        let unknown = Update::Ready(Action::Click {
-            target: Target::Query("MysteryWidget".into()),
-            button: MouseButton::Left,
-            count: 1,
-        });
-        assert_eq!(
-            evaluate_permission_gate(PermissionMode::Ask, &unknown, None, false),
-            GateDecision::Confirm(RiskCategory::Sending)
-        );
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub struct Win32Desktop {
     scroll_owners: Arc<Mutex<input::ScrollOwners>>,
     launcher: Arc<launcher::Launcher>,
     semantics: Option<Arc<semantic::SemanticCoordinator>>,
+    invoker: Arc<Option<semantic::uia::WarmUiaClient>>,
 }
 
 fn backend(error: io::Error) -> DesktopError {
@@ -83,6 +84,7 @@ impl Win32Desktop {
             scroll_owners: Arc::default(),
             launcher: Arc::new(launcher::Launcher::discover()),
             semantics: semantic::platform(Instant::now()).map(Arc::new),
+            invoker: Arc::new(semantic::uia::WarmUiaClient::try_new()),
         };
         desktop.monitors()?;
         // Probe the actual input desktop. A service may have display metrics
@@ -517,6 +519,30 @@ impl Driver for Win32Desktop {
             ));
         }
         input::button(button, pressed)
+    }
+
+    async fn background_click(&self, x: i32, y: i32) -> Result<bool, DesktopError> {
+        use semantic::uia::InvokeOutcome;
+        // Opt-in while it is being tested app by app.
+        if !std::env::var("ARIES_BACKGROUND_CLICK").is_ok_and(|v| v == "1")
+            || focus::is_own_point(x, y)
+        {
+            return Ok(false);
+        }
+        let Some(client) = self.invoker.as_ref() else {
+            return Ok(false);
+        };
+        let Some(process_id) = foreground_identity().and_then(|(_, window)| window.process_id)
+        else {
+            return Ok(false);
+        };
+        match client.invoke_at(x, y, process_id).await {
+            InvokeOutcome::Invoked => Ok(true),
+            InvokeOutcome::NotSupported => Ok(false),
+            InvokeOutcome::Unknown => Err(DesktopError::Backend(
+                "Background click result unknown. Check the screen before retrying.".into(),
+            )),
+        }
     }
 
     fn click_count(&self, count: u8) {

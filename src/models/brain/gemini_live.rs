@@ -25,6 +25,19 @@ use crate::{
 const API_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
+/// Speech cancels the running action before its meaning is known, so the model
+/// decides what happens to the task. It also holds the queue of later requests.
+const INTERRUPTION_RULES: &str = "When the user speaks while a task is unfinished, \
+the running action is cancelled and may have partly happened. Decide what they meant. \
+If they correct, change or cancel the task (for example \"wait, don't send to her\"), \
+follow that and never resume the old version. \
+If they ask for something unrelated, say briefly that it is queued, finish the current \
+task first, then do the new request. Keep queued requests in the order given. \
+If the speech is unclear or not meant for you, do not act on it and continue the task. \
+If you cannot tell a correction from a new request, or the task sends, deletes or buys \
+something and you are unsure the user wants it to continue, ask before acting. \
+Before continuing, check the current screen and never repeat a step that already happened.";
+
 pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
     let mut url = super::transport::parse_endpoint(base)?;
     if !matches!(url.scheme(), "ws" | "wss") {
@@ -51,6 +64,9 @@ struct GeminiLive {
     model: String,
     stable_prefix: bool,
     media_resolution: Option<&'static str>,
+    /// Handle to resume with at setup, and the newest one the server issued.
+    resume: Option<String>,
+    handle: Option<String>,
 }
 
 /// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
@@ -71,12 +87,22 @@ impl GeminiLive {
     ) -> Value {
         let mut setup = json!({
             "model":self.model, "generationConfig":self.generation_config(),
-            "inputAudioTranscription":{}, "outputAudioTranscription":{}
+            "inputAudioTranscription":{}, "outputAudioTranscription":{},
+            "realtimeInputConfig":{"automaticActivityDetection":{"silenceDurationMs":600}},
+            "contextWindowCompression":{"slidingWindow":{}},
+            "sessionResumption":{}
         });
-        let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
+        if let Some(handle) = &self.resume {
+            setup["sessionResumption"]["handle"] = json!(handle);
+        }
+        let mut parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
             .into_iter()
             .map(|text| json!({"text":text}))
             .collect();
+        // Only a session that can act has a task to interrupt.
+        if tools.as_ref().is_some_and(|list| !list.is_empty()) {
+            parts.push(json!({"text":INTERRUPTION_RULES}));
+        }
         if !parts.is_empty() {
             setup["systemInstruction"] = json!({"parts":parts});
         }
@@ -123,6 +149,8 @@ impl Live {
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
             media_resolution: media_resolution(&vision.image_detail),
+            resume: None,
+            handle: None,
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -171,6 +199,14 @@ impl InteractiveWire for GeminiLive {
         AudioPolicy::Continuous
     }
 
+    fn resume_handle(&self) -> Option<String> {
+        self.handle.clone()
+    }
+
+    fn resume(&mut self, handle: String) {
+        self.resume = Some(handle);
+    }
+
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
             Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),
@@ -207,6 +243,11 @@ impl InteractiveWire for GeminiLive {
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
         let mut events = Vec::new();
+        if let Some(update) = value.get("sessionResumptionUpdate") {
+            self.handle = (update["resumable"] == true)
+                .then(|| update["newHandle"].as_str().map(str::to_owned))
+                .flatten();
+        }
         if value.get("goAway").is_some() {
             events.push(Event::Rotate);
         }
@@ -333,6 +374,8 @@ mod tests {
             model: "models/live".into(),
             stable_prefix: false,
             media_resolution: None,
+            resume: None,
+            handle: None,
         };
         let prefix = EpochSnapshot {
             execution_mode: ExecutionMode::Guide,
@@ -351,6 +394,24 @@ mod tests {
         );
         assert!(speech.get("systemInstruction").is_none());
         assert!(brain.get("tools").is_none() && speech.get("tools").is_none());
+    }
+
+    #[test]
+    fn only_an_acting_session_gets_the_interruption_rules() {
+        let wire = GeminiLive {
+            model: "models/live".into(),
+            stable_prefix: false,
+            media_resolution: None,
+            resume: None,
+            handle: None,
+        };
+        let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
+        let acting = wire.request(&prefix, Some(vec![json!({"name":"click"})]), None);
+        assert!(acting.to_string().contains("never resume the old version"));
+        for tools in [None, Some(Vec::new())] {
+            let setup = wire.request(&prefix, tools, None);
+            assert!(!setup.to_string().contains("never resume the old version"));
+        }
     }
 
     #[test]
@@ -458,6 +519,8 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: None,
+            resume: None,
+            handle: None,
         };
         let events = wire
             .decode(
@@ -489,6 +552,8 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: true,
             media_resolution: None,
+            resume: None,
+            handle: None,
         };
         let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
         let instructions = |setup: &Value| {
@@ -529,6 +594,8 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: media_resolution(detail),
+            resume: None,
+            handle: None,
         };
         assert_eq!(
             wire("high").generation_config(),

@@ -470,3 +470,34 @@ Applied per user request **without rebuilding** (`cargo build`/`check`/`test` in
 - **Not compiled, clipped, tested, or rebuilt** (skipped per explicit user instruction: "Do not rebuild it currently").
 - Run `cargo test --lib -- ui::action_timer overlay::aries_cursor`, `cargo clippy --all-targets -- -D warnings`, and `cargo build --release` next session, then live-check the Send Ring, ice-blue cursor trail, `ActionHighlight`, and MCP confirmation pipe.
 - User's uncommitted `tests/fixtures/surface/*` and `tests/surface_loopback_suite.rs` were left untouched and uncommitted.
+
+
+## Phase 7: live voice (IN PROGRESS, uncommitted)
+
+### Done
+- Live 600 ms end-of-speech, context compression, session resumption, reconnect dedupe.
+- Item 1: spoken "stop" cancels the task and keeps the mic on (also disconnects external clients); Stop/Esc turn the mic off; an already handled repeated call now gets `not_executed`.
+
+### Verification (from the item 1 session)
+- `models_brain_suite` 113 passed; library tests 135 passed, 1 ignored; `control_suite` filtered to stop and review 56 passed.
+- Full `control_suite` and clippy not run; `rustfmt --check` reported differences.
+
+### Remaining
+- (2) queue unrelated requests: inspected. Decided: speech interrupts at once, then the model applies a correction or queues an unrelated request. Implemented as session instructions plus one unit test in `src/models/brain/gemini_live.rs` (model holds the queue; no owner-side queue). Tested 2026-12-28: `--lib gemini_live` 10 passed, `models_brain_suite` 113 passed. Live behavior not tested. Fixed 4 clippy errors (`desktop/mod.rs`, `config/credman.rs`, `update.rs`); clippy rerun clean (`--all-targets -- -D warnings`), `--lib update::` 1 passed. `cargo fmt --check` reports differences in many files.
+- (3) voice in `aries ui`: mic button, Ctrl+Alt+M, indicators, per-run audio consent card. Edited `src/ui/app.rs`, `ui/main_window.slint`, `src/interactive.rs`, `src/overlay/bridge.rs`. 2026-12-28: clippy `--all-targets -D warnings` clean, `--lib voice_runner` 1 passed, `--lib overlay::bridge` 2 passed. Live voice not tried. New redesign goal saved in `docs/REDESIGN_SPEC.md`, not started. Voice does not yet apply custom instructions; no voice mute control; indicators are on the main window only.
+- (4) Google audio consent, mic off after 5 min silence or Windows lock, voice safety instructions.
+- (5) remaining fake-audio tests, latency and idle CPU/RAM, full tests, clippy, release build, docs, commit.
+
+## 2026-12-28: separate cursor and live test feedback (uncommitted)
+
+### Done
+- Opt-in background click through UI Automation `Invoke` (`ARIES_BACKGROUND_CLICK=1`): `desktop/semantic/uia.rs`, `desktop/driver.rs`, `desktop/win32.rs`. Plan: `docs/SEPARATE_CURSOR_PLAN.md`. Before the permission change below: clippy clean, `--lib desktop::` 79 passed, 1 ignored. No test covers the new path itself.
+- `control/permission.rs`: Ask mode now confirms only important or unnamed/icon-only click labels, and its test was updated. NOT compiled or tested. An important button with an unlisted name can now click without asking.
+
+### User live test
+- Not smooth; Aries cursor not seen; countdown/permission on ordinary buttons; application sometimes crashes.
+
+### Open
+- Crash and missing cursor: causes unknown. Need `logs\run.log` and telemetry `action_log-*.jsonl` copies.
+- Not confirmed that voice clicks go through the changed permission rule.
+- Run `cargo clippy --all-targets -- -D warnings` and `cargo test` for the permission change. Nothing committed.

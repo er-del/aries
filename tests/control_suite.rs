@@ -6988,19 +6988,20 @@ async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority(
     recorder.recognition.push(Ok(Partial("confirm".into())));
     recorder.recognition.push(Ok(Final("confirm".into())));
     recorder.recognition.push(Ok(Partial("stop".into())));
-    until_state(&control, SessionState::Terminated).await;
+    let status = until_state(&control, SessionState::Listening).await;
+    assert!(status.review_id.is_none());
     assert!(recorder.io.applied.lock().unwrap().is_empty());
     assert!(recorder.io.brains.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
-    use SessionState::{Paused, Terminated};
+    use SessionState::{Listening, Paused, Terminated};
     use aries::models::SpeechEvent::{Final, Partial};
 
     for (event, expected) in [
-        (Partial("СТОП!".into()), Terminated),
-        (Final("Остановись.".into()), Terminated),
+        (Partial("СТОП!".into()), Listening),
+        (Final("Остановись.".into()), Listening),
         (Partial("ЭКСТРЕННАЯ ОСТАНОВКА".into()), Terminated),
         (Final("отмена".into()), Paused),
         (Partial("ОТМЕНИ".into()), Paused),
@@ -10112,5 +10113,41 @@ async fn interrupt_switches_all_four_combinations_and_resume() {
             pressed: true,
         });
         assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+    }
+}
+
+#[tokio::test]
+async fn stop_button_and_escape_turn_the_mic_off_but_spoken_stop_keeps_it_on() {
+    use aries::models::SpeechEvent::Partial;
+    enum Stop {
+        Button,
+        Escape,
+        Spoken,
+    }
+    for stop in [Stop::Button, Stop::Escape, Stop::Spoken] {
+        let recorder = Recorder::listening(false);
+        let control = recorder.start().await;
+        review(&control, delete()).await;
+        let mic = recorder.microphone.lock().unwrap().clone().unwrap();
+        let expected = match stop {
+            Stop::Button => {
+                recorder.io.hud.push(OverlayEvent::StopClicked);
+                SessionState::Terminated
+            }
+            Stop::Escape => {
+                recorder.io.physical(InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                });
+                SessionState::Terminated
+            }
+            Stop::Spoken => {
+                recorder.recognition.push(Ok(Partial("stop".into())));
+                SessionState::Listening
+            }
+        };
+        until_state(&control, expected).await;
+        assert_eq!(mic.is_cancelled(), expected == SessionState::Terminated);
+        assert!(recorder.io.applied.lock().unwrap().is_empty());
     }
 }

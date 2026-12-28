@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::{
-    HudContext, HudCue, HudCueKind, Overlay, OverlayError, OverlayEvent, PillState,
+    HudContext, HudCue, HudCueKind, HudPhase, Overlay, OverlayError, OverlayEvent, PillState,
     PresentationSlot, Scene, TrustedPresentation,
 };
 
@@ -270,6 +270,14 @@ impl Overlay for BridgeOverlay {
 
     fn feedback(&self, cue: HudCue) {
         match cue.kind {
+            HudCueKind::Phase(HudPhase::Thinking) => {
+                // Forget the last state so the next one is sent even if unchanged.
+                self.state.lock().unwrap().last_state = None;
+                emit_event(&BridgeEvent::Status {
+                    state: "planning".into(),
+                    message: "Thinking…".into(),
+                });
+            }
             HudCueKind::Pointer { at: (x, y) } => emit_event(&BridgeEvent::Cursor {
                 visible: true,
                 x,

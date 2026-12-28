@@ -168,7 +168,7 @@ mod tests {
 
     #[test]
     fn updates_stay_disabled_and_reject_tampered_payload_or_manifest() {
-        assert!(!UPDATES_ENABLED, "updates must stay disabled without a certificate");
+        const { assert!(!UPDATES_ENABLED, "updates must stay disabled without a certificate") };
 
         let payload = b"abc";
         let nist_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";

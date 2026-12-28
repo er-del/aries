@@ -265,6 +265,7 @@ fn cred_read(target: &str) -> Result<Option<SecretValue>, ModelError> {
 
 /// Read a non-secret raw generic credential string (used for sealed local
 /// permission mode consent stored outside config files).
+#[allow(dead_code)] // no caller at present
 pub(crate) fn read_raw(target: &str) -> Result<Option<String>, ModelError> {
     if credman_disabled() {
         return Ok(None);
@@ -273,6 +274,7 @@ pub(crate) fn read_raw(target: &str) -> Result<Option<String>, ModelError> {
 }
 
 /// Write a raw generic credential string directly to Windows Credential Manager.
+#[allow(dead_code)] // no caller at present
 pub(crate) fn write_raw(target: &str, value: &str) -> Result<(), ModelError> {
     if credman_disabled() {
         return Err(ModelError::Unavailable(

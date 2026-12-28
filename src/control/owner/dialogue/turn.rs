@@ -677,6 +677,32 @@ impl Owner {
         self.interrupt_speech().await;
     }
 
+    /// Spoken "stop": cancel the task and its authority, but keep the mic on.
+    async fn cancel_and_listen(&mut self, heard_final: bool) {
+        self.record_heard_prefix();
+        let generation = self.status.generation_id;
+        let mut microphone = self.speech.take();
+        if let Some(mic) = &mut microphone {
+            mic.check = None;
+            // The rest of this utterance belongs to the cancelled task.
+            mic.started_in = (!heard_final).then(|| mic.started_in.unwrap_or(generation));
+        }
+        self.revoke_except(false, None);
+        self.close_voice_gate();
+        let epoch = self.authority.revoke();
+        self.authority.reactivate();
+        self.emit(SessionFact::AuthorityRevoked { epoch });
+        self.voice_grant = None;
+        let state = if microphone.is_some() {
+            Listening
+        } else {
+            Ready
+        };
+        if self.interrupt(state).await.is_ok() {
+            self.speech = microphone;
+        }
+    }
+
     async fn interrupt_speech(&mut self) {
         self.record_heard_prefix();
         // Local STT owns the start of the next utterance, even after closing
@@ -1665,9 +1691,11 @@ impl Owner {
                 return;
             }
         };
-        if matches!(self.status.state, Running | Reviewing)
+        // Listening is included because barge-in may already have left Running.
+        if matches!(self.status.state, Running | Reviewing | Listening)
             && let Some(Ok(speech)) = &event
         {
+            let active = self.status.state != Listening;
             if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
                 match addressed(&self.config, text)
                     .filter(|s| !s.is_empty())
@@ -1677,17 +1705,16 @@ impl Owner {
                     .to_lowercase()
                     .as_str()
                 {
-                    "stop"
-                    | "emergency stop"
-                    | "停止"
-                    | "停"
-                    | "стоп"
-                    | "остановись"
-                    | "экстренная остановка" => {
+                    "stop" | "停止" | "停" | "стоп" | "остановись" => {
+                        self.cancel_and_listen(matches!(speech, SpeechEvent::Final(_)))
+                            .await;
+                        return;
+                    }
+                    "emergency stop" | "экстренная остановка" => {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" if active => {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }

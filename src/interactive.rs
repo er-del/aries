@@ -160,6 +160,7 @@ pub async fn run_with_bridge(
                                 SessionState::Running => ("acting", "Working on task…"),
                                 SessionState::Reviewing => ("confirm", "Waiting for your confirmation"),
                                 SessionState::Ready => ("done", "Completed"),
+                                SessionState::Listening => ("listening", "Listening"),
                                 SessionState::Terminated => ("stopped", "Stopped"),
                                 _ => ("planning", "Working…"),
                             };

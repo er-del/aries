@@ -89,8 +89,23 @@ struct Limits {
     timeout: Duration,
 }
 
+/// Result of pressing a control through UI Automation, without the OS pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvokeOutcome {
+    Invoked,
+    /// Nothing was pressed, so a normal click is safe.
+    NotSupported,
+    /// The press may have happened. Never click again.
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Query {
+    Invoke {
+        x: i32,
+        y: i32,
+        process_id: u32,
+    },
     FocusedEntry,
     Snapshot {
         binding: SurfaceBindingRef,
@@ -131,6 +146,7 @@ enum Reply {
     Selector(Option<SelectorMatch>),
     Elements(Vec<ElementMatch>),
     Text(ElementText),
+    Invoked(InvokeOutcome),
     Unavailable(EntryReason),
 }
 
@@ -180,6 +196,47 @@ impl WarmUiaClient {
             executable: HELPER_EXE.get()?,
             worker: Mutex::new(None),
         })
+    }
+
+    /// Single attempt only: `warm_query` retries, which could press twice.
+    pub async fn invoke_at(&self, x: i32, y: i32, process_id: u32) -> InvokeOutcome {
+        let Ok(request) = serde_json::to_vec(&Query::Invoke { x, y, process_id }) else {
+            return InvokeOutcome::NotSupported;
+        };
+        let mut slot = self.worker.lock().await;
+        // Taken out of the slot so an abandoned call cannot leave a stale reply behind.
+        let helper = match slot.take() {
+            Some(helper) => helper,
+            None => {
+                let mut config = HelperConfig::new(
+                    HelperKind::SemanticWorker,
+                    self.executable.to_path_buf(),
+                    MAX_REQUEST,
+                    MAX_REPLY,
+                );
+                config.args.push(WORKER_ARG.into());
+                config.timeout = Duration::from_secs(2);
+                match OsSupervisor.spawn(config, CancellationToken::new()).await {
+                    Ok(helper) => helper,
+                    Err(_) => return InvokeOutcome::NotSupported,
+                }
+            }
+        };
+        let reply = async {
+            helper.send(request).await?;
+            helper.receive().await
+        }
+        .await;
+        match reply.map(|bytes| serde_json::from_slice::<(u64, Reply)>(&bytes)) {
+            Ok(Ok((_, Reply::Invoked(outcome)))) => {
+                *slot = Some(helper);
+                outcome
+            }
+            _ => {
+                helper.cancel();
+                InvokeOutcome::Unknown
+            }
+        }
     }
 
     pub async fn find_selector(
@@ -327,7 +384,7 @@ impl Client {
     async fn query(&self, mut query: Query) -> Result<(u64, Reply), DesktopError> {
         let started = Instant::now();
         let timeout = match &query {
-            Query::FocusedEntry => STATELESS_TIMEOUT,
+            Query::FocusedEntry | Query::Invoke { .. } => STATELESS_TIMEOUT,
             Query::Snapshot { limits, .. } => limits.timeout,
             Query::FindSelector { timeout_ms, .. }
             | Query::FindElements { timeout_ms, .. }
@@ -493,7 +550,7 @@ mod native {
     use super::*;
     use crate::desktop::win32;
     use windows::Win32::{
-        Foundation::{E_ACCESSDENIED, HWND},
+        Foundation::{E_ACCESSDENIED, HWND, POINT},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -506,6 +563,8 @@ mod native {
             IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
             UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
             UIA_IsPasswordPropertyId, UIA_PROPERTY_ID, UIA_ValuePatternId,
+            IUIAutomationInvokePattern, UIA_ImageControlTypeId, UIA_InvokePatternId,
+            UIA_TextControlTypeId,
         },
     };
 
@@ -554,6 +613,9 @@ mod native {
         let started = Instant::now();
         let sampled = started.elapsed().as_micros() as u64;
         let reply = match request {
+            Query::Invoke { x, y, process_id } => {
+                Ok(Reply::Invoked(invoke_at(uia, x, y, process_id)))
+            }
             Query::FocusedEntry => focused_entry(uia),
             Query::Snapshot {
                 binding,
@@ -615,6 +677,45 @@ mod native {
             ),
         };
         (sampled, reply.unwrap_or_else(Reply::Unavailable))
+    }
+
+    fn invoke_at(uia: &IUIAutomation, x: i32, y: i32, process_id: u32) -> InvokeOutcome {
+        let Ok(_pixels) = win32::gdi::PhysicalPixels::enter() else {
+            return InvokeOutcome::NotSupported;
+        };
+        let Ok(mut element) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
+            return InvokeOutcome::NotSupported;
+        };
+        // A button's label or icon is often what sits under the point.
+        for _ in 0..3 {
+            let same_app = unsafe { element.CurrentProcessId() }
+                .is_ok_and(|id| id as u32 == process_id);
+            let password = boolean(uia, &element, UIA_IsPasswordPropertyId, || true);
+            let enabled = unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool());
+            if !same_app || password == Ok(true) || !enabled {
+                break;
+            }
+            if let Ok(pattern) = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            } {
+                return match unsafe { pattern.Invoke() } {
+                    Ok(()) => InvokeOutcome::Invoked,
+                    Err(_) => InvokeOutcome::Unknown,
+                };
+            }
+            let label = unsafe { element.CurrentControlType() }
+                .is_ok_and(|kind| kind == UIA_TextControlTypeId || kind == UIA_ImageControlTypeId);
+            if !label {
+                break;
+            }
+            let Ok(parent) = (unsafe { uia.ControlViewWalker() })
+                .and_then(|walker| unsafe { walker.GetParentElement(&element) })
+            else {
+                break;
+            };
+            element = parent;
+        }
+        InvokeOutcome::NotSupported
     }
 
     fn find_selector(

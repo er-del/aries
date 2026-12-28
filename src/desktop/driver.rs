@@ -125,6 +125,15 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError>;
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
+    /// Press the control at a point without moving the OS pointer.
+    /// `Ok(false)` means nothing was pressed and a normal click may follow.
+    fn background_click(
+        &self,
+        _x: i32,
+        _y: i32,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
     fn button_at(
         &self,
         button: MouseButton,
@@ -667,6 +676,19 @@ impl<D: Driver> Action<'_, D> {
                     return Err(DesktopError::InvalidInput("count=0".into()));
                 }
                 let target = target_pixel(*point)?;
+                if *button == MouseButton::Left && *count == 1 {
+                    self.preflight().await?;
+                    match self.driver.background_click(target.0, target.1).await {
+                        Ok(false) => {}
+                        result => {
+                            // Pressed, or possibly pressed.
+                            self.dispatched();
+                            result?;
+                            let _ = MOTION.try_with(|send| send(target));
+                            return self.check();
+                        }
+                    }
+                }
                 self.glide_to(id, target, &monitors).await?;
                 tokio::task::yield_now().await;
                 let (hover, hold) = match self.pacing {
