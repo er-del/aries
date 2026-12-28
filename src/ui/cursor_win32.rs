@@ -30,10 +30,10 @@ mod win32_impl {
         UI::{
             HiDpi::GetDpiForSystem,
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE,
-                SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW,
-                ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, RegisterClassW,
+                SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow,
+                SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     };
@@ -41,11 +41,13 @@ mod win32_impl {
     use crate::overlay::{
         aries_cursor::{
             TRAIL_MAX_WIDTH, TrailPoint, composite_action_highlight, composite_motion_trail,
-            cursor_screen_origin, push_trail_point, render_aries_cursor, tick_trail,
+            cursor_screen_origin, proximity_alpha, push_trail_point, render_aries_cursor,
+            tick_trail,
         },
         hud_snapshot::{
             ActionHighlight, AriesCursorSnapshot, MAX_CURSOR_GLIDE_MS, action_highlight,
-            aries_cursor_for_overlay, cursor_glide_ms, cursor_motion_trails_enabled,
+            aries_cursor_for_overlay, borrowing_real_mouse, cursor_glide_ms,
+            cursor_motion_trails_enabled,
         },
     };
 
@@ -141,7 +143,7 @@ mod win32_impl {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_VAL);
 
                 let mut visible = false;
-                let mut last_drawn: Option<(AriesCursorSnapshot, Option<ActionHighlight>, usize)> = None;
+                let mut last_drawn: Option<(AriesCursorSnapshot, Option<ActionHighlight>, usize, u8)> = None;
                 let mut current_pos: Option<(f32, f32)> = None;
                 let mut target_pos: Option<(i32, i32)> = None;
                 let mut glide_start: Option<(f32, f32, Instant)> = None;
@@ -206,7 +208,25 @@ mod win32_impl {
                                 typing: raw_snap.typing,
                                 scale_factor: dpi_scale,
                             };
-                            let draw_key = (snap, hl, trail.len());
+                            let mut real_pt = POINT::default();
+                            let has_real_pt = GetCursorPos(&mut real_pt) != 0;
+                            let opacity = if borrowing_real_mouse() {
+                                0.0
+                            } else if has_real_pt {
+                                proximity_alpha((draw_x, draw_y), (real_pt.x, real_pt.y), false)
+                            } else {
+                                1.0
+                            };
+                            if opacity <= 0.01 {
+                                if visible {
+                                    ShowWindow(hwnd, SW_HIDE);
+                                    visible = false;
+                                }
+                                thread::sleep(Duration::from_millis(16));
+                                continue;
+                            }
+                            let alpha_byte = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+                            let draw_key = (snap, hl, trail.len(), alpha_byte);
                             if last_drawn != Some(draw_key)
                                 && let Some(pix) = render_aries_cursor(snap)
                             {
@@ -275,7 +295,10 @@ mod win32_impl {
                                     ox - min_x,
                                     oy - min_y,
                                     pix.as_ref(),
-                                    &PixmapPaint::default(),
+                                    &PixmapPaint {
+                                        opacity,
+                                        ..Default::default()
+                                    },
                                     Transform::identity(),
                                     None,
                                 );

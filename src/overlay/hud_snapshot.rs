@@ -79,6 +79,19 @@ static HUD: Mutex<State> = Mutex::new(State {
 
 static CURSOR_MOTION_TRAILS: AtomicBool = AtomicBool::new(true);
 static CURSOR_GLIDE_MS: AtomicU64 = AtomicU64::new(60);
+static BORROWING_REAL_MOUSE: AtomicBool = AtomicBool::new(false);
+
+/// Mark whether Aries is temporarily borrowing the user's real OS mouse pointer
+/// (after explicit user consent for a `NotSupported` control). While true, the
+/// Aries cursor overlay hides completely (`proximity_alpha == 0.0`).
+pub fn set_borrowing_real_mouse(borrowing: bool) {
+    BORROWING_REAL_MOUSE.store(borrowing, Ordering::Release);
+}
+
+/// Return true when Aries is temporarily borrowing the user's real OS pointer.
+pub fn borrowing_real_mouse() -> bool {
+    BORROWING_REAL_MOUSE.load(Ordering::Acquire)
+}
 
 /// Enable or disable the tapered ice-blue cursor ribbon trail.
 pub fn set_cursor_motion_trails(enabled: bool) {

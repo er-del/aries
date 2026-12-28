@@ -522,11 +522,8 @@ impl Driver for Win32Desktop {
     }
 
     async fn background_click(&self, x: i32, y: i32) -> Result<bool, DesktopError> {
-        use semantic::uia::InvokeOutcome;
-        // Opt-in while it is being tested app by app.
-        if !std::env::var("ARIES_BACKGROUND_CLICK").is_ok_and(|v| v == "1")
-            || focus::is_own_point(x, y)
-        {
+        // Enabled by default; opt out via ARIES_BACKGROUND_CLICK=0.
+        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
             return Ok(false);
         }
         let Some(client) = self.invoker.as_ref() else {
@@ -536,13 +533,45 @@ impl Driver for Win32Desktop {
         else {
             return Ok(false);
         };
-        match client.invoke_at(x, y, process_id).await {
-            InvokeOutcome::Invoked => Ok(true),
-            InvokeOutcome::NotSupported => Ok(false),
-            InvokeOutcome::Unknown => Err(DesktopError::Backend(
-                "Background click result unknown. Check the screen before retrying.".into(),
-            )),
+        semantic::uia::invoke_outcome_to_result(client.invoke_at(x, y, process_id).await)
+    }
+
+    async fn background_scroll(
+        &self,
+        x: i32,
+        y: i32,
+        delta_y: i32,
+    ) -> Result<bool, DesktopError> {
+        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
+            return Ok(false);
         }
+        let Some(client) = self.invoker.as_ref() else {
+            return Ok(false);
+        };
+        let Some(process_id) = foreground_identity().and_then(|(_, window)| window.process_id)
+        else {
+            return Ok(false);
+        };
+        semantic::uia::invoke_outcome_to_result(client.scroll_at(x, y, process_id, delta_y).await)
+    }
+
+    async fn background_set_value(
+        &self,
+        x: i32,
+        y: i32,
+        text: &str,
+    ) -> Result<bool, DesktopError> {
+        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
+            return Ok(false);
+        }
+        let Some(client) = self.invoker.as_ref() else {
+            return Ok(false);
+        };
+        let Some(process_id) = foreground_identity().and_then(|(_, window)| window.process_id)
+        else {
+            return Ok(false);
+        };
+        semantic::uia::invoke_outcome_to_result(client.set_value_at(x, y, process_id, text).await)
     }
 
     fn click_count(&self, count: u8) {

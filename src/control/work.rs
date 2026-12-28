@@ -493,7 +493,8 @@ impl Work {
                 }
                 _ => false,
             };
-            let own_target = own_point || permission::is_own_window_info(frame.active_window.as_ref());
+            let own_foreground = permission::is_own_window_info(frame.active_window.as_ref());
+            let own_target = own_point || own_foreground;
             if let GateDecision::HardBlock(reason) = permission::evaluate_permission_gate(
                 self.permission_mode,
                 du,
@@ -501,7 +502,12 @@ impl Work {
                 own_target,
             ) {
                 a.refuse(RefusalCode::PolicyDenied);
-                return Err(ControlError::InvalidRequest(reason.message().into()));
+                let msg = if own_foreground && !own_point {
+                    "Blocked: Aries window was in front. Switch to your target app and try again."
+                } else {
+                    reason.message()
+                };
+                return Err(ControlError::InvalidRequest(msg.into()));
             }
             {
                 let mut guard = self.typed_input.lock().unwrap();

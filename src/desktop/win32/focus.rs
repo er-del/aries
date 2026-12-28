@@ -20,10 +20,11 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::GetDpiForWindow,
         WindowsAndMessaging::{
-            EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW,
-            GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE,
-            SetForegroundWindow, ShowWindowAsync, WM_CLOSE, WindowFromPoint,
+            EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow, GetPropW,
+            GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+            SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WM_CLOSE,
+            WS_EX_TRANSPARENT, WindowFromPoint,
         },
     },
 };
@@ -37,6 +38,81 @@ use crate::desktop::{
 
 const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 const FOREGROUND_SETTLE_POLL: Duration = Duration::from_millis(10);
+const CURSOR_OVERLAY_CLASS: &str = "aries.cursor";
+
+static LAST_EXTERNAL_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Pure guard helper: return true only when a hit window belongs to Aries
+/// and is **not** a click-through `Aries.Cursor` overlay.
+pub(crate) fn should_block_own_point(is_own: bool, is_transparent_cursor: bool) -> bool {
+    is_own && !is_transparent_cursor
+}
+
+/// Return true if `hwnd` is the click-through `Aries.Cursor` layered overlay
+/// (`WS_EX_TRANSPARENT` + class `Aries.Cursor`). `MainWindow`, `ConfirmPromptWindow`,
+/// `SetupWizardWindow`, and `Surface` are never matched here.
+pub(crate) fn is_transparent_cursor_overlay(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    if (ex_style & WS_EX_TRANSPARENT) == 0 {
+        return false;
+    }
+    window_class(hwnd).is_some_and(|class| class.eq_ignore_ascii_case(CURSOR_OVERLAY_CLASS))
+}
+
+/// Record a non-Aries foreground HWND so Aries can restore it before acting
+/// if one of Aries's own windows temporarily took focus.
+pub(crate) fn record_external_foreground(hwnd: HWND) {
+    if !hwnd.is_null() && !is_own_hwnd(hwnd) && unsafe { IsWindow(hwnd) != 0 } {
+        LAST_EXTERNAL_HWND.store(hwnd as usize, Ordering::Release);
+    }
+}
+
+/// Return the last recorded valid non-Aries foreground HWND, if still open.
+#[allow(dead_code)]
+pub(crate) fn last_external_foreground() -> Option<HWND> {
+    let raw = LAST_EXTERNAL_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    let hwnd = raw as HWND;
+    if unsafe { IsWindow(hwnd) != 0 } && !is_own_hwnd(hwnd) {
+        Some(hwnd)
+    } else {
+        LAST_EXTERNAL_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire).ok();
+        None
+    }
+}
+
+/// Restore focus to the last non-Aries foreground window when Aries is in front.
+/// Returns a plain-English `"Aries window was in front"` error if no external
+/// window is available or focus could not be restored.
+#[allow(dead_code)]
+pub(crate) fn restore_last_external_foreground() -> Result<bool, DesktopError> {
+    if !is_own_foreground() {
+        let fg = unsafe { GetForegroundWindow() };
+        record_external_foreground(fg);
+        return Ok(false);
+    }
+    let Some(target) = last_external_foreground() else {
+        return Err(DesktopError::Backend(
+            "Aries window was in front and no previous app window was available to restore."
+                .into(),
+        ));
+    };
+    let id = format!("{target:p}");
+    match activate_hwnd(target as usize, &id, &AtomicBool::new(false)) {
+        Ok(true) => Ok(true),
+        Ok(false) => Err(DesktopError::Backend(
+            "Aries window was in front and could not restore focus to the previous app.".into(),
+        )),
+        Err(_) => Err(DesktopError::Backend(
+            "Aries window was in front and could not restore focus to the previous app.".into(),
+        )),
+    }
+}
 
 struct CancelOnDrop(Arc<AtomicBool>);
 
@@ -134,13 +210,17 @@ pub(crate) fn is_own_window_id(id: &str) -> bool {
 }
 
 /// Return true if the physical screen point `(x, y)` lies on one of Aries's own windows.
+/// Click-through `Aries.Cursor` overlays (`WS_EX_TRANSPARENT`) are excluded so they
+/// never cause false `policy_denied` blocks.
 pub(crate) fn is_own_point(x: i32, y: i32) -> bool {
     let child = unsafe { WindowFromPoint(POINT { x, y }) };
     if child.is_null() {
         return false;
     }
     let root = unsafe { GetAncestor(child, GA_ROOT) };
-    is_own_hwnd(root) || is_own_hwnd(child)
+    let transparent_cursor =
+        is_transparent_cursor_overlay(child) || is_transparent_cursor_overlay(root);
+    should_block_own_point(is_own_hwnd(root) || is_own_hwnd(child), transparent_cursor)
 }
 
 /// Return true if the currently focused foreground window belongs to Aries.
@@ -279,6 +359,7 @@ fn identity(hwnd: HWND) -> Option<WindowIdentity> {
 
 pub(crate) fn foreground_identity() -> Option<(HWND, WindowIdentity)> {
     let hwnd = unsafe { GetForegroundWindow() };
+    record_external_foreground(hwnd);
     Some((hwnd, identity(hwnd)?))
 }
 
@@ -551,6 +632,82 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_overlay_excluded_from_own_point_check() {
+        assert!(!should_block_own_point(true, true));
+        assert!(should_block_own_point(true, false));
+        assert!(!should_block_own_point(false, false));
+        assert!(!should_block_own_point(false, true));
+
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
+            },
+        };
+        unsafe extern "system" fn nop_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wp: windows_sys::Win32::Foundation::WPARAM,
+            lp: windows_sys::Win32::Foundation::LPARAM,
+        ) -> windows_sys::Win32::Foundation::LRESULT {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        let class_name: Vec<u16> = "Aries.Cursor\0".encode_utf16().collect();
+        let hinst = unsafe { GetModuleHandleW(null()) };
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(nop_wndproc),
+            hInstance: hinst,
+            lpszClassName: class_name.as_ptr(),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                WS_POPUP,
+                -32_000,
+                -32_000,
+                8,
+                8,
+                null_mut(),
+                null_mut(),
+                hinst,
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        assert!(is_transparent_cursor_overlay(hwnd));
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn foreground_aries_restores_last_external_window_with_plain_reason() {
+        LAST_EXTERNAL_HWND.store(0, Ordering::Release);
+        assert!(last_external_foreground().is_none());
+        // If our own window happens to be foreground in a test, restore must
+        // return a plain-English reason mentioning "Aries window was in front".
+        if is_own_foreground() {
+            let err = restore_last_external_foreground().unwrap_err().to_string();
+            assert!(err.contains("Aries window was in front"), "unexpected error: {err}");
+        } else {
+            assert!(!restore_last_external_foreground().unwrap());
+        }
+    }
 
     #[test]
     fn cross_process_own_window_guard_blocks_self_and_parent_pid() {

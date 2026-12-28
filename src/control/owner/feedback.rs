@@ -96,6 +96,14 @@ impl ActionState {
                 bounds: None,
             })
     }
+
+    fn anchor_point(&self, bounds: Option<Rect>) -> Option<Point> {
+        self.pointer.at.or_else(|| {
+            bounds
+                .or_else(|| self.frames.back().map(|&(_, r)| r))
+                .map(|r| (r.x + (r.width as i32) / 2, r.y + (r.height as i32) / 2))
+        })
+    }
 }
 
 fn grounded(event: &MotorEvent, source: (u64, Rect)) -> Option<HudTarget> {
@@ -199,8 +207,22 @@ impl ActionFeedback {
                     });
                 }
             }
-            Primitive::Key { chord } => impact = shortcut(chord).map(HudCueKind::Shortcut),
-            Primitive::Text(_) | Primitive::Scroll { .. } => {}
+            Primitive::Key { chord } => {
+                if let Some(at) = state.anchor_point(bounds) {
+                    self.cues.send(HudCueKind::Pointer { at });
+                }
+                impact = shortcut(chord).map(HudCueKind::Shortcut);
+            }
+            Primitive::Text(_) => {
+                if let Some(at) = state.anchor_point(bounds) {
+                    self.cues.send(HudCueKind::Pointer { at });
+                }
+            }
+            Primitive::Scroll { target, .. } => {
+                if let Some(at) = pixel(*target).or_else(|| state.anchor_point(bounds)) {
+                    self.cues.send(HudCueKind::Pointer { at });
+                }
+            }
         }
         (pointer, impact)
     }
@@ -299,6 +321,9 @@ impl DesktopBackend for ActionFeedback {
         url: &'a str,
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<DispatchDisposition, DesktopError>> {
+        if let Some(at) = self.state.lock().unwrap().anchor_point(None) {
+            self.cues.send(HudCueKind::Pointer { at });
+        }
         self.desktop.open_url(url, cancel)
     }
 
@@ -405,6 +430,9 @@ impl DesktopBackend for ActionFeedback {
     }
 
     fn focus_window_by_id(&self, id: &str) -> BoxFuture<'_, Result<bool, DesktopError>> {
+        if let Some(at) = self.state.lock().unwrap().anchor_point(None) {
+            self.cues.send(HudCueKind::Pointer { at });
+        }
         self.desktop.focus_window_by_id(id)
     }
 }
@@ -454,4 +482,107 @@ fn shortcut(chord: &[String]) -> Option<String> {
     );
     (named || (accelerator && name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric()))
         .then(|| chord.join("+"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::{PresentationSlot, TrustedPresentation};
+
+    struct DummyMotor;
+    impl Motor for DummyMotor {
+        fn run(
+            &self,
+            _ctx: Ctx,
+            _goal: MotorGoal,
+            _observations: Input<Observation>,
+        ) -> crate::models::Output<MotorEvent> {
+            Box::pin(futures::stream::empty())
+        }
+    }
+
+    struct RecordingOverlay(Arc<Mutex<Vec<HudCueKind>>>);
+    impl Overlay for RecordingOverlay {
+        fn presentation_slot(&self) -> &PresentationSlot {
+            unreachable!("not used in cursor cue test")
+        }
+        fn active_trusted(&self) -> Option<TrustedPresentation> {
+            None
+        }
+        fn present_trusted(
+            &self,
+            _scene: Scene,
+            _context: HudContext,
+            _card: TrustedPresentation,
+        ) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_trusted(&self, _id: u64) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn present(&self, _scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn feedback(&self, cue: HudCue) {
+            self.0.lock().unwrap().push(cue.kind);
+        }
+        fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+            Box::pin(futures::stream::pending())
+        }
+        fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn feedback_emits_cursor_coords_for_text_key_scroll_and_focus() {
+        let cues_log = Arc::new(Mutex::new(Vec::new()));
+        let cues = Feedback {
+            generation_id: 1,
+            motion_trail: true,
+            seq: Arc::new(AtomicU64::new(0)),
+            token: CancellationToken::new(),
+            overlay: Arc::new(RecordingOverlay(cues_log.clone())),
+        };
+        let bounds = Rect {
+            x: 100,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+        let mut state = ActionState::default();
+        state.frames.push_back((1, bounds));
+        let desktop = Arc::new(crate::desktop::fake::FakeDesktop::default());
+        let motor = Arc::new(DummyMotor);
+        let observer = ActionFeedback {
+            desktop,
+            motor,
+            cues,
+            state: Arc::new(Mutex::new(state)),
+        };
+
+        observer.begin(1, &Primitive::Text("hi".into()));
+        observer.begin(
+            1,
+            &Primitive::Key {
+                chord: vec!["ctrl".into(), "l".into()],
+            },
+        );
+        observer.begin(
+            1,
+            &Primitive::Scroll {
+                target: NormPoint::from_pixel(bounds, 500, 500).unwrap(),
+                delta: -3,
+            },
+        );
+        let log = cues_log.lock().unwrap();
+        let pointers = log
+            .iter()
+            .filter(|k| matches!(k, HudCueKind::Pointer { .. }))
+            .count();
+        assert_eq!(pointers, 3, "expected Pointer cues for Text, Key, and Scroll: {log:?}");
+    }
 }

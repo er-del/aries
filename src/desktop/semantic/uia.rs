@@ -99,12 +99,62 @@ pub enum InvokeOutcome {
     Unknown,
 }
 
+/// Return whether UIA background click/scroll/value is enabled.
+/// Enabled by default; opt out with `ARIES_BACKGROUND_CLICK=0` or `false`.
+pub fn background_click_enabled() -> bool {
+    background_click_enabled_for_value(std::env::var("ARIES_BACKGROUND_CLICK").ok().as_deref())
+}
+
+pub(crate) fn background_click_enabled_for_value(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Guard check for background `ValuePattern::SetValue`: never touch password fields,
+/// disabled controls, or cross-process elements.
+pub(crate) fn check_set_value_allowed(
+    same_app: bool,
+    is_password: bool,
+    is_enabled: bool,
+) -> Result<(), InvokeOutcome> {
+    if !same_app || is_password || !is_enabled {
+        Err(InvokeOutcome::NotSupported)
+    } else {
+        Ok(())
+    }
+}
+
+/// Convert an [`InvokeOutcome`] to a driver result without ever retrying `Unknown`.
+pub(crate) fn invoke_outcome_to_result(outcome: InvokeOutcome) -> Result<bool, DesktopError> {
+    match outcome {
+        InvokeOutcome::Invoked => Ok(true),
+        InvokeOutcome::NotSupported => Ok(false),
+        InvokeOutcome::Unknown => Err(DesktopError::Backend(
+            "Background click result unknown. Check the screen before retrying.".into(),
+        )),
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Query {
     Invoke {
         x: i32,
         y: i32,
         process_id: u32,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        process_id: u32,
+        delta_y: i32,
+    },
+    SetValue {
+        x: i32,
+        y: i32,
+        process_id: u32,
+        text: String,
     },
     FocusedEntry,
     Snapshot {
@@ -199,8 +249,8 @@ impl WarmUiaClient {
     }
 
     /// Single attempt only: `warm_query` retries, which could press twice.
-    pub async fn invoke_at(&self, x: i32, y: i32, process_id: u32) -> InvokeOutcome {
-        let Ok(request) = serde_json::to_vec(&Query::Invoke { x, y, process_id }) else {
+    async fn single_attempt(&self, query: Query) -> InvokeOutcome {
+        let Ok(request) = serde_json::to_vec(&query) else {
             return InvokeOutcome::NotSupported;
         };
         let mut slot = self.worker.lock().await;
@@ -237,6 +287,46 @@ impl WarmUiaClient {
                 InvokeOutcome::Unknown
             }
         }
+    }
+
+    /// Press the control at `(x, y)` via `IUIAutomationInvokePattern`. Single attempt only.
+    pub async fn invoke_at(&self, x: i32, y: i32, process_id: u32) -> InvokeOutcome {
+        self.single_attempt(Query::Invoke { x, y, process_id }).await
+    }
+
+    /// Scroll the container at `(x, y)` via `IUIAutomationScrollPattern`. Single attempt only.
+    pub async fn scroll_at(
+        &self,
+        x: i32,
+        y: i32,
+        process_id: u32,
+        delta_y: i32,
+    ) -> InvokeOutcome {
+        self.single_attempt(Query::Scroll {
+            x,
+            y,
+            process_id,
+            delta_y,
+        })
+        .await
+    }
+
+    /// Set text on a non-password control at `(x, y)` via `IUIAutomationValuePattern`.
+    /// Refuses password fields (`UIA_IsPasswordPropertyId == true`) without touching them.
+    pub async fn set_value_at(
+        &self,
+        x: i32,
+        y: i32,
+        process_id: u32,
+        text: &str,
+    ) -> InvokeOutcome {
+        self.single_attempt(Query::SetValue {
+            x,
+            y,
+            process_id,
+            text: text.to_owned(),
+        })
+        .await
     }
 
     pub async fn find_selector(
@@ -384,7 +474,10 @@ impl Client {
     async fn query(&self, mut query: Query) -> Result<(u64, Reply), DesktopError> {
         let started = Instant::now();
         let timeout = match &query {
-            Query::FocusedEntry | Query::Invoke { .. } => STATELESS_TIMEOUT,
+            Query::FocusedEntry
+            | Query::Invoke { .. }
+            | Query::Scroll { .. }
+            | Query::SetValue { .. } => STATELESS_TIMEOUT,
             Query::Snapshot { limits, .. } => limits.timeout,
             Query::FindSelector { timeout_ms, .. }
             | Query::FindElements { timeout_ms, .. }
@@ -559,12 +652,13 @@ mod native {
             Variant::{VARIANT, VT_BOOL},
         },
         UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-            IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
-            UIA_E_NOTSUPPORTED, UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId,
-            UIA_IsPasswordPropertyId, UIA_PROPERTY_ID, UIA_ValuePatternId,
-            IUIAutomationInvokePattern, UIA_ImageControlTypeId, UIA_InvokePatternId,
-            UIA_TextControlTypeId,
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+            IUIAutomationScrollPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+            ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
+            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED,
+            UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_ImageControlTypeId,
+            UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_PROPERTY_ID, UIA_ScrollPatternId,
+            UIA_TextControlTypeId, UIA_ValuePatternId,
         },
     };
 
@@ -616,6 +710,18 @@ mod native {
             Query::Invoke { x, y, process_id } => {
                 Ok(Reply::Invoked(invoke_at(uia, x, y, process_id)))
             }
+            Query::Scroll {
+                x,
+                y,
+                process_id,
+                delta_y,
+            } => Ok(Reply::Invoked(scroll_at(uia, x, y, process_id, delta_y))),
+            Query::SetValue {
+                x,
+                y,
+                process_id,
+                text,
+            } => Ok(Reply::Invoked(set_value_at(uia, x, y, process_id, &text))),
             Query::FocusedEntry => focused_entry(uia),
             Query::Snapshot {
                 binding,
@@ -714,6 +820,84 @@ mod native {
                 break;
             };
             element = parent;
+        }
+        InvokeOutcome::NotSupported
+    }
+
+    fn scroll_at(
+        uia: &IUIAutomation,
+        x: i32,
+        y: i32,
+        process_id: u32,
+        delta_y: i32,
+    ) -> InvokeOutcome {
+        if delta_y == 0 {
+            return InvokeOutcome::NotSupported;
+        }
+        let Ok(_pixels) = win32::gdi::PhysicalPixels::enter() else {
+            return InvokeOutcome::NotSupported;
+        };
+        let Ok(mut element) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
+            return InvokeOutcome::NotSupported;
+        };
+        let amount = if delta_y > 0 {
+            ScrollAmount_LargeIncrement
+        } else {
+            ScrollAmount_LargeDecrement
+        };
+        for _ in 0..5 {
+            let same_app =
+                unsafe { element.CurrentProcessId() }.is_ok_and(|id| id as u32 == process_id);
+            let enabled = unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool());
+            if !same_app || !enabled {
+                break;
+            }
+            if let Ok(pattern) = unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+            } {
+                return match unsafe { pattern.Scroll(ScrollAmount_NoAmount, amount) } {
+                    Ok(()) => InvokeOutcome::Invoked,
+                    Err(_) => InvokeOutcome::NotSupported,
+                };
+            }
+            let Ok(parent) = (unsafe { uia.ControlViewWalker() })
+                .and_then(|walker| unsafe { walker.GetParentElement(&element) })
+            else {
+                break;
+            };
+            element = parent;
+        }
+        InvokeOutcome::NotSupported
+    }
+
+    fn set_value_at(
+        uia: &IUIAutomation,
+        x: i32,
+        y: i32,
+        process_id: u32,
+        text: &str,
+    ) -> InvokeOutcome {
+        let Ok(_pixels) = win32::gdi::PhysicalPixels::enter() else {
+            return InvokeOutcome::NotSupported;
+        };
+        let Ok(element) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
+            return InvokeOutcome::NotSupported;
+        };
+        let same_app =
+            unsafe { element.CurrentProcessId() }.is_ok_and(|id| id as u32 == process_id);
+        let is_password = boolean(uia, &element, UIA_IsPasswordPropertyId, || true) != Ok(false);
+        let enabled = unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool());
+        if check_set_value_allowed(same_app, is_password, enabled).is_err() {
+            return InvokeOutcome::NotSupported;
+        }
+        if let Ok(pattern) =
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        {
+            let value = windows::core::BSTR::from(text);
+            return match unsafe { pattern.SetValue(&value) } {
+                Ok(()) => InvokeOutcome::Invoked,
+                Err(_) => InvokeOutcome::NotSupported,
+            };
         }
         InvokeOutcome::NotSupported
     }
@@ -1473,5 +1657,39 @@ mod tests {
         assert!(sample.nodes[1..3].iter().all(|node| node.name.is_none()));
         assert_eq!(sample.nodes[3].name.as_deref(), Some("中"));
         assert!(Reply::Snapshot(sample).into_entry(1).is_err());
+    }
+
+    #[test]
+    fn set_value_at_refuses_password_and_cross_process_controls() {
+        assert_eq!(
+            check_set_value_allowed(true, true, true),
+            Err(InvokeOutcome::NotSupported)
+        );
+        assert_eq!(
+            check_set_value_allowed(false, false, true),
+            Err(InvokeOutcome::NotSupported)
+        );
+        assert_eq!(
+            check_set_value_allowed(true, false, false),
+            Err(InvokeOutcome::NotSupported)
+        );
+        assert_eq!(check_set_value_allowed(true, false, true), Ok(()));
+    }
+
+    #[test]
+    fn background_click_enabled_by_default_and_unknown_never_retries() {
+        assert!(background_click_enabled_for_value(None));
+        assert!(background_click_enabled_for_value(Some("1")));
+        assert!(background_click_enabled_for_value(Some("true")));
+        assert!(!background_click_enabled_for_value(Some("0")));
+        assert!(!background_click_enabled_for_value(Some("false")));
+        assert!(!background_click_enabled_for_value(Some("OFF")));
+
+        assert!(invoke_outcome_to_result(InvokeOutcome::Invoked).unwrap());
+        assert!(!invoke_outcome_to_result(InvokeOutcome::NotSupported).unwrap());
+        let err = invoke_outcome_to_result(InvokeOutcome::Unknown)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown"), "unexpected error: {err}");
     }
 }

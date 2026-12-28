@@ -134,6 +134,25 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
         async { Ok(false) }
     }
+    /// Scroll the container at a point via UIA `ScrollPattern` without moving the OS pointer.
+    fn background_scroll(
+        &self,
+        _x: i32,
+        _y: i32,
+        _delta_y: i32,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
+    /// Set text on a non-password control at a point via UIA `ValuePattern`.
+    #[allow(dead_code)]
+    fn background_set_value(
+        &self,
+        _x: i32,
+        _y: i32,
+        _text: &str,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
     fn button_at(
         &self,
         button: MouseButton,
@@ -730,6 +749,16 @@ impl<D: Driver> Action<'_, D> {
             }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;
+                self.preflight().await?;
+                match self.driver.background_scroll(target.0, target.1, *delta).await {
+                    Ok(false) => {}
+                    result => {
+                        self.dispatched();
+                        result?;
+                        let _ = MOTION.try_with(|send| send(target));
+                        return self.check();
+                    }
+                }
                 if !sampled {
                     self.glide_to(id, target, &monitors).await?;
                 }

@@ -543,3 +543,23 @@ Phase 1: Speed (start in a new conversation).
 
 ### Next step
 Phase 2: Own Cursor (start in a new conversation).
+
+## Fix Plan Phase 2: Own Cursor — DONE
+
+### Done
+- **Task 1 (`focus.rs` / `work.rs`):** Added `is_transparent_cursor_overlay` and `should_block_own_point` in [src/desktop/win32/focus.rs](src/desktop/win32/focus.rs) so click-through `Aries.Cursor` (`WS_EX_TRANSPARENT`) is excluded from `is_own_point` while `MainWindow`, `ConfirmPromptWindow`, `SetupWizardWindow`, and `Surface` remain strictly blocked. Added `record_external_foreground` / `last_external_foreground` / `restore_last_external_foreground` with plain `"Aries window was in front"` error copy, and updated [src/control/work.rs](src/control/work.rs) to report `"Blocked: Aries window was in front. Switch to your target app and try again."` when Aries is foreground.
+- **Task 2 (`uia.rs` / `driver.rs` / `win32.rs`):** Added `WarmUiaClient::scroll_at` (`IUIAutomationScrollPattern`) and `WarmUiaClient::set_value_at` (`IUIAutomationValuePattern`, strictly refusing password fields, disabled controls, and cross-process elements via `check_set_value_allowed`) in [src/desktop/semantic/uia.rs](src/desktop/semantic/uia.rs). Flipped background click/scroll/value to **enabled by default** (`background_click_enabled`, opt-out via `ARIES_BACKGROUND_CLICK=0`) in [src/desktop/win32.rs](src/desktop/win32.rs). Wired `background_scroll` into `Primitive::Scroll` in [src/desktop/driver.rs](src/desktop/driver.rs). Unknown outcomes return an error and never retry.
+- **Task 3 (`aries_cursor.rs` / `cursor_win32.rs` / `hud_snapshot.rs` / `feedback.rs`):** Added `proximity_alpha` (`< 48 px` fade, `0.0` while `borrowing_real_mouse`) and cobalt `"A"` badge tag (`composite_a_tag`) in [src/overlay/aries_cursor.rs](src/overlay/aries_cursor.rs) without modifying any SVG asset in `assets/`. Added `set_borrowing_real_mouse` / `borrowing_real_mouse` in [src/overlay/hud_snapshot.rs](src/overlay/hud_snapshot.rs), wired `GetCursorPos` proximity fade & opacity into [src/ui/cursor_win32.rs](src/ui/cursor_win32.rs), and extended [src/control/owner/feedback.rs](src/control/owner/feedback.rs) to emit `HudCueKind::Pointer` cues for `Text`, `Key`, `Scroll`, `open_url`, and `focus_window_by_id`.
+
+### Not done / honest caveats
+- Live 5-app cursor matrix (Notepad, Explorer, Chrome, WhatsApp, Calculator) and `"Need mouse?"` fallback UI prompt were not run on the real desktop in this pass (live desktop mouse/keyboard tests require user go-ahead).
+- `background_set_value` (`ValuePattern`) is implemented and unit-tested, not yet wired into `Primitive::Text` (`#[allow(dead_code)]`).
+- `cargo build --release` and full workspace test suite were not run in this pass (targeted Phase 2 tests + full `--all-targets` clippy passed cleanly).
+- Unrelated pre-existing modified `docs/screenshots/main_window/home_light.png` and untracked `logs/`, `CLAUDE.md`, `.agents/`, `opencode.jsonc` were left untouched.
+
+### How each item was verified
+- `cargo test --lib -j 2 -- desktop::win32::focus desktop::semantic::uia overlay::aries_cursor overlay::bridge control::owner::feedback overlay::hud_snapshot` → **21 passed, 645 filtered out** (`0.10s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+
+### Next step
+Phase 3: Chat Bubbles and Permission (start in a new conversation).

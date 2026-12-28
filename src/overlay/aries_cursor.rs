@@ -180,7 +180,104 @@ pub fn cursor_screen_origin(snap: AriesCursorSnapshot) -> (i32, i32, u32) {
     (x, y, size_px)
 }
 
-/// Render the exact unchanged SVG cursor asset at `scale_factor` (1.0 = 44 px, 1.5 = 66 px).
+/// Logical distance (px) below which the Aries cursor fades near the real pointer.
+pub const PROXIMITY_FADE_RADIUS_PX: f32 = 48.0;
+
+/// Compute opacity for the Aries overlay cursor based on distance to the user's
+/// real OS pointer. Returns `0.0` while borrowing the real mouse, fades smoothly
+/// below `48 px`, and returns `1.0` at `>= 48 px`.
+pub fn proximity_alpha(
+    aries_pos: (i32, i32),
+    real_pos: (i32, i32),
+    borrowing_real_mouse: bool,
+) -> f32 {
+    if borrowing_real_mouse {
+        return 0.0;
+    }
+    let dx = (aries_pos.0 - real_pos.0) as f32;
+    let dy = (aries_pos.1 - real_pos.1) as f32;
+    let dist = dx.hypot(dy);
+    if dist >= PROXIMITY_FADE_RADIUS_PX {
+        1.0
+    } else if dist <= 8.0 {
+        0.25
+    } else {
+        0.25 + 0.75 * ((dist - 8.0) / (PROXIMITY_FADE_RADIUS_PX - 8.0))
+    }
+}
+
+/// Draw a small cobalt accent `"A"` badge tag onto the rendered cursor pixmap so
+/// Aries's cursor is always visually distinct from the OS pointer.
+fn composite_a_tag(pixmap: &mut Pixmap, scale: f32) {
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let r = (7.0 * scale).clamp(5.0, w * 0.22);
+    let cx = w - r - 1.5 * scale;
+    let cy = h - r - 1.5 * scale;
+
+    // Outer white rim for contrast over dark or busy backgrounds.
+    let mut ring = PathBuilder::new();
+    ring.push_circle(cx, cy, r + 1.0 * scale);
+    if let Some(path) = ring.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(Color::from_rgba8(247, 250, 255, 240));
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // Distinct cobalt badge disc (#247BCB).
+    let mut disc = PathBuilder::new();
+    disc.push_circle(cx, cy, r);
+    if let Some(path) = disc.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(Color::from_rgba8(36, 123, 203, 255));
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // Crisp geometric "A" glyph stroked in white.
+    let hw = r * 0.44;
+    let hh = r * 0.48;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - hw, cy + hh);
+    pb.line_to(cx, cy - hh);
+    pb.line_to(cx + hw, cy + hh);
+    pb.move_to(cx - hw * 0.56, cy + hh * 0.28);
+    pb.line_to(cx + hw * 0.56, cy + hh * 0.28);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(Color::from_rgba8(255, 255, 255, 255));
+        let stroke = Stroke {
+            width: (1.5 * scale).max(1.1),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Render the exact unchanged SVG cursor asset at `scale_factor` (1.0 = 44 px, 1.5 = 66 px),
+/// accented with a distinct cobalt `"A"` badge tag.
 pub fn render_aries_cursor(snap: AriesCursorSnapshot) -> Option<Pixmap> {
     let scale = snap.scale_factor.clamp(0.5, 4.0);
     let size_px = (CURSOR_LOGICAL_SIZE * scale).round().max(16.0) as u32;
@@ -196,6 +293,7 @@ pub fn render_aries_cursor(snap: AriesCursorSnapshot) -> Option<Pixmap> {
     let sx = size_px as f32 / tree.size().width();
     let sy = size_px as f32 / tree.size().height();
     resvg::render(tree, Transform::from_scale(sx, sy), &mut pixmap.as_mut());
+    composite_a_tag(&mut pixmap, scale);
     Some(pixmap)
 }
 
@@ -251,6 +349,16 @@ mod tests {
         assert_eq!(sz2, 66);
         assert_eq!(x2 + 23, 500);
         assert_eq!(y2 + 16, 300);
+    }
+
+    #[test]
+    fn proximity_alpha_fades_near_real_pointer_and_hides_when_borrowing() {
+        assert_eq!(proximity_alpha((100, 100), (100, 100), true), 0.0);
+        assert_eq!(proximity_alpha((100, 100), (200, 200), true), 0.0);
+        assert!(proximity_alpha((100, 100), (120, 100), false) < 1.0);
+        assert!(proximity_alpha((100, 100), (100, 100), false) > 0.0);
+        assert_eq!(proximity_alpha((100, 100), (148, 100), false), 1.0);
+        assert_eq!(proximity_alpha((100, 100), (300, 300), false), 1.0);
     }
 
     #[test]
