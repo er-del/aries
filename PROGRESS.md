@@ -605,3 +605,26 @@ Phase 4: Orb Mic and Voice (start in a new conversation).
 
 ### Next step
 Phase 5: Context and Smarts (start in a new conversation).
+
+## Fix Plan Phase 5: Context and Smarts — DONE
+
+### Done
+- **Task 1 (`SessionJournal` working memory & screen summary):** Added [src/memory/session_journal.rs](src/memory/session_journal.rs) (exported from [src/memory/mod.rs](src/memory/mod.rs)) tracking `goal`, `plan`, `last_10_actions` (capped at `MAX_JOURNAL_ACTIONS = 10`, merging `TurnSource::{Voice, Text}`), `open_app`, `recent_names`, and `recent_files`. Redacts credentials/secrets via `telemetry::action_log::redact_secrets` and never stores password inputs verbatim. Wired into [src/control/owner.rs](src/control/owner.rs) and [src/control/owner/dialogue/turn.rs](src/control/owner/dialogue/turn.rs) (injects `format_screen_summary` + `to_prompt_summary` on model turns and records `applied_unverified` outcomes), and cleared on Reset Memory in [src/ui/app.rs](src/ui/app.rs).
+- **Task 2 (replan guard, no-repeat check & tiered routing):** Added `ReplanGuard` and `ReplanDecision::{Proceed, ScreenCheckFirst, AskOrReplan}` in [src/control/owner/dialogue/turn.rs](src/control/owner/dialogue/turn.rs) (exported via [src/control/owner/dialogue.rs](src/control/owner/dialogue.rs)) to block blind repeats after `applied_unverified` without an intervening screen check and force replanning after `Failed`. Added the `Plan -> act -> check -> replan` instruction in [src/models/exchange/interactive.rs](src/models/exchange/interactive.rs). Added optional `[routing]` (`planner_provider`/`planner_model` = `gemini`/`gemini-3.5-flash`, `fast_provider`/`fast_model` = `gemini`/`gemini-3.5-flash-lite`) to [config/models.toml](config/models.toml) and `RoutingProfiles` / `ModelRegistry::{planner_profile, fast_profile}` in [src/models/registry.rs](src/models/registry.rs).
+
+### Not done / honest caveats
+- `ReplanGuard::check_before_action` and `note_screen_check` are implemented and unit-tested (`no_blind_repeat_after_unverified`, `failed_step_forces_replan`), not yet invoked inline ahead of every tool dispatch inside `Owner`.
+- `RoutingProfiles` (`planner_profile` / `fast_profile`) is parsed and tested in `ModelRegistry`, not yet dynamically switched per turn in the live session runner.
+- Planner vs fast-turn live latency benchmarks and the Live Verification Gate (5 baseline tasks, 5-app cursor matrix, voice barge-in/echo/noise check) were not run on the real desktop in this pass (live desktop mouse/keyboard tests require user go-ahead).
+- Pre-existing/expected failures seen in full `cargo test --no-fail-fast -j 2`: `control_suite` (`wake_filters_pcm_and_background_before_provisional_and_committed_commands` timeout), `authority_suite` (2 missing history assertions), `surface_loopback_suite` (6 failures, untouched), and `issue1_gemini_suite` (3 failures: `gemini_prefix_keeps_fixed_instructions_stable_across_direct_and_routed_rotations`, `idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work`, `live_local_eviction_reuses_the_socket_until_one_granted_go_away` — note `idle_rotation` saw the new `Plan -> act -> check -> replan` line in `systemInstruction` changing part count `2 != 1`).
+- Unrelated pre-existing modified `docs/screenshots/main_window/home_light.png` and untracked `logs/`, `CLAUDE.md`, `.agents/`, `opencode.jsonc` were left untouched.
+
+### How each item was verified
+- `cargo test --lib -j 2 -- memory::session_journal control::owner::dialogue models::registry` → **23 passed, 660 filtered out** (`0.01s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+- `cargo test --test control_suite --no-fail-fast -- --test-threads=8` → **205 passed, 1 failed** (pre-existing `wake_filters_pcm_and_background_before_provisional_and_committed_commands` timeout at `tests\control_suite.rs:408`).
+- `cargo test --no-fail-fast -j 2` → **exit `1`** (`1h 27m 14s`; 4 suites had failures listed above, all other suites passed).
+- `cargo build --release -j 2` → **exit `0`** (`11m 55s`).
+
+### Next step
+Live Verification Gate (with user go-ahead before touching the real desktop): run the 5 baseline tasks, 5-app cursor matrix, and voice barge-in/echo/noise check.

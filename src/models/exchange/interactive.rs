@@ -560,6 +560,9 @@ pub(in crate::models) fn instruction_parts(
     lines.push(
         "Batch consecutive safe steps when the outcome is predictable (for example launch an app and type, or click a field and type) instead of waiting for an extra turn between them. Never batch risky, destructive, or password steps.".to_owned(),
     );
+    lines.push(
+        "Plan -> act -> check -> replan: after any action, check the result on screen before continuing. If a step returns applied_unverified (such as open_url) or fails, do not blindly repeat the identical action — check the screen, replan with a different approach, or ask one short clarifying question.".to_owned(),
+    );
     for (kind, text) in prefix.anchors.entries() {
         lines.push(format!("{kind:?}: {text}"));
     }

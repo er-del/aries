@@ -800,6 +800,7 @@ impl Microphone {
 }
 
 mod turn;
+pub(super) use turn::ReplanGuard;
 
 /// Measure 10 ms windows across capture packets. Trigger after 100 ms of
 /// voiced speech, allowing up to 100 ms between syllables, and keep the

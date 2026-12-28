@@ -172,6 +172,41 @@ impl Owner {
         self.turn_memory_actions = 0;
         self.turn_saved_memory_id = None;
         self.context.set_objective(self.turn_id, text.clone());
+        let turn_source = match origin {
+            CommandOrigin::CommittedSpeech => crate::memory::TurnSource::Voice,
+            _ => crate::memory::TurnSource::Text,
+        };
+        let active_app = self
+            .last
+            .as_ref()
+            .and_then(|o| o.active_window.as_ref())
+            .and_then(|w| w.app.as_deref());
+        let active_title = self
+            .last
+            .as_ref()
+            .and_then(|o| o.active_window.as_ref())
+            .map(|w| w.title.as_str());
+        self.session_journal.set_goal(&text);
+        if let Some(app) = active_app {
+            self.session_journal.note_open_app(app);
+        }
+        let screen_summary =
+            crate::memory::SessionJournal::format_screen_summary(active_app, active_title, None);
+        let journal_summary = self.session_journal.to_prompt_summary();
+        let prompt_text = if !screen_summary.is_empty() || !journal_summary.is_empty() {
+            let mut ctx = Vec::new();
+            if !screen_summary.is_empty() {
+                ctx.push(screen_summary);
+            }
+            if !journal_summary.is_empty() {
+                ctx.push(journal_summary);
+            }
+            format!("{text}\n\n[Context]\n{}", ctx.join("\n"))
+        } else {
+            text.clone()
+        };
+        self.session_journal
+            .record_action(turn_source, &text, "dispatched", active_app, false);
         self.command_origin = Some(origin);
         self.command_acted = false;
         let reply = match reply {
@@ -204,7 +239,7 @@ impl Owner {
                 elapsed_us: 0,
             });
         }
-        self.prepare_brain(BrainInput::Text(text), reply);
+        self.prepare_brain(BrainInput::Text(prompt_text), reply);
     }
 
     pub(in crate::control::owner) fn reject_command(
@@ -741,7 +776,30 @@ impl Owner {
                         verdict: Verdict::Uncertain { .. },
                         ..
                     }),
-                ) => self.record_outcome(CommandOutcome::AppliedUnverified),
+                ) => {
+                    if let Some(phrase) = self.last_command_phrase.as_deref() {
+                        self.replan_guard
+                            .record_outcome(phrase, CommandOutcome::AppliedUnverified);
+                        let active_app = self
+                            .last
+                            .as_ref()
+                            .and_then(|o| o.active_window.as_ref())
+                            .and_then(|w| w.app.as_deref());
+                        self.session_journal.record_action(
+                            match self.command_origin {
+                                Some(CommandOrigin::CommittedSpeech) => {
+                                    crate::memory::TurnSource::Voice
+                                }
+                                _ => crate::memory::TurnSource::Text,
+                            },
+                            phrase,
+                            "applied_unverified",
+                            active_app,
+                            self.pending_semantic_password,
+                        );
+                    }
+                    self.record_outcome(CommandOutcome::AppliedUnverified);
+                }
                 Ok(ResultMsg::Planned { .. } | ResultMsg::Block(BlockOutcome::Planned { .. })) => {
                     self.record_outcome(CommandOutcome::Planned)
                 }
@@ -2067,4 +2125,121 @@ async fn resolve_saved_memory(
         });
     }
     None
+}
+
+/// Decision returned before dispatching a repeated action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::control::owner) enum ReplanDecision {
+    Proceed,
+    ScreenCheckFirst { reason: String },
+    AskOrReplan { reason: String },
+}
+
+/// Guards against blindly repeating an action that returned `applied_unverified`
+/// or failed without an intervening screen check or replan.
+#[derive(Clone, Debug, Default)]
+pub(in crate::control::owner) struct ReplanGuard {
+    last_unverified: Option<String>,
+    screen_checked_since: bool,
+    last_failed: Option<String>,
+}
+
+#[allow(dead_code)]
+impl ReplanGuard {
+    pub(in crate::control::owner) fn record_outcome(
+        &mut self,
+        action_key: &str,
+        outcome: CommandOutcome,
+    ) {
+        let key = action_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        match outcome {
+            CommandOutcome::AppliedUnverified => {
+                self.last_unverified = Some(key);
+                self.screen_checked_since = false;
+            }
+            CommandOutcome::Failed => {
+                self.last_failed = Some(key);
+            }
+            CommandOutcome::Completed => {
+                if self.last_unverified.as_deref() == Some(key.as_str()) {
+                    self.last_unverified = None;
+                    self.screen_checked_since = false;
+                }
+                if self.last_failed.as_deref() == Some(key.as_str()) {
+                    self.last_failed = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::control::owner) fn note_screen_check(&mut self) {
+        self.screen_checked_since = true;
+    }
+
+    pub(in crate::control::owner) fn check_before_action(&self, action_key: &str) -> ReplanDecision {
+        let key = action_key.trim().to_ascii_lowercase();
+        if self.last_unverified.as_deref() == Some(key.as_str()) && !self.screen_checked_since {
+            return ReplanDecision::ScreenCheckFirst {
+                reason: format!(
+                    "Previous '{action_key}' returned applied_unverified; check the screen before repeating it."
+                ),
+            };
+        }
+        if self.last_failed.as_deref() == Some(key.as_str()) {
+            return ReplanDecision::AskOrReplan {
+                reason: format!(
+                    "Previous '{action_key}' failed; try a different approach or ask a short clarifying question."
+                ),
+            };
+        }
+        ReplanDecision::Proceed
+    }
+}
+
+#[cfg(test)]
+mod replan_tests {
+    use super::*;
+
+    #[test]
+    fn no_blind_repeat_after_unverified() {
+        let mut guard = ReplanGuard::default();
+        assert_eq!(
+            guard.check_before_action("open_url https://x.com"),
+            ReplanDecision::Proceed
+        );
+        guard.record_outcome("open_url https://x.com", CommandOutcome::AppliedUnverified);
+        match guard.check_before_action("open_url https://x.com") {
+            ReplanDecision::ScreenCheckFirst { reason } => {
+                assert!(reason.contains("applied_unverified"));
+            }
+            other => panic!("expected ScreenCheckFirst, got {other:?}"),
+        }
+        // A different action is still allowed.
+        assert_eq!(
+            guard.check_before_action("click address bar"),
+            ReplanDecision::Proceed
+        );
+        // After a screen check, retrying is allowed.
+        guard.note_screen_check();
+        assert_eq!(
+            guard.check_before_action("open_url https://x.com"),
+            ReplanDecision::Proceed
+        );
+    }
+
+    #[test]
+    fn failed_step_forces_replan() {
+        let mut guard = ReplanGuard::default();
+        guard.record_outcome("click Send", CommandOutcome::Failed);
+        match guard.check_before_action("click Send") {
+            ReplanDecision::AskOrReplan { reason } => {
+                assert!(reason.contains("failed"));
+            }
+            other => panic!("expected AskOrReplan, got {other:?}"),
+        }
+    }
 }

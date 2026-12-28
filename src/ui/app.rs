@@ -696,6 +696,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let mut mem_loaded = MemoryViewModel::load_from_file(&memory_path);
     mem_loaded.load_markdown_notes(&data_dir.join("memory"));
     let memory_vm = Rc::new(RefCell::new(mem_loaded));
+    let session_journal = Arc::new(std::sync::Mutex::new(crate::memory::SessionJournal::new()));
 
     let hotkey_label = prefs
         .lock()
@@ -2384,10 +2385,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let ui_w = ui.as_weak();
         let mem = memory_vm.clone();
+        let journal = session_journal.clone();
         let mp = memory_path.clone();
         let dd = data_dir.clone();
         ui.on_confirm_reset_memory_action(move || {
             let _ = std::fs::write(&mp, "[]");
+            journal.lock().unwrap().clear();
             let mut m = MemoryViewModel::load_from_file(&mp);
             m.load_markdown_notes(&dd.join("memory"));
             let rows = m.visible_rows();

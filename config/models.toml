@@ -4,6 +4,14 @@
 
 schema_version = 1
 
+# Optional tiered routing: use a stronger planner for multi-step tasks and a
+# fast model for simple turns. Providers must exist below.
+[routing]
+planner_provider = "gemini"
+planner_model = "gemini-3.5-flash"
+fast_provider = "gemini"
+fast_model = "gemini-3.5-flash-lite"
+
 # --- Free-tier-first hosted providers ---
 
 [providers.gemini]
