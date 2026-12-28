@@ -30,8 +30,10 @@ If an earlier phase is unfinished, tell me first.
 - Show clearly when the mic is on, listening, thinking and acting.
 - Ask my consent before audio or screen goes to Google.
 - Never capture system audio. Don't react to Aries's own voice.
-- Speech can never click Allow or enable Full. Risky actions still
-  need my physical click.
+- Speech can never click Allow or enable Full. Delete, pay,
+  password, install, shell, and system settings require an explicit
+  Yes click. Send, upload, attach, and share use the 2-second
+  cancelable ring wait.
 - If speech is unclear or seems meant for someone else, don't act.
 - Turn the mic off after 5 minutes of silence and when Windows locks.
 - Never save or log audio. Never send password fields.

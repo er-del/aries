@@ -563,3 +563,25 @@ Phase 2: Own Cursor (start in a new conversation).
 
 ### Next step
 Phase 3: Chat Bubbles and Permission (start in a new conversation).
+
+## Fix Plan Phase 3: Chat Bubbles and Permission — DONE
+
+### Done
+- **Task 1 (`bubbles.rs`):** Added [src/ui/bubbles.rs](src/ui/bubbles.rs) (`BubbleSide`, `BubbleKind`, `Bubble`, `clamp_bubble_words` enforcing the `<= 5` word cap, `place_bubble` smart placement avoiding focus/buttons inside `work_area`, and `BubbleFadeTimer` pausing fade on hover). Exported from [src/ui/mod.rs](src/ui/mod.rs).
+- **Task 2 (`uia.rs`):** Added `resolve_element_label` (`Name` → `HelpText` → `LegacyIAccessibleName` → humanized `AutomationId`) in [src/desktop/semantic/uia.rs](src/desktop/semantic/uia.rs) and wired it into `find_elements` (using `IUIAutomationLegacyIAccessiblePattern` via `windows::core::Interface`).
+- **Task 3 (`permission.rs` / `gate.rs` / `prompts/phase-7.md`):** Added `RiskCategory::{Uploading, Attaching, Sharing}`, `AskAction::{ConfirmYesNo, WaitTwoSeconds, Allow}`, `RiskCategory::ask_action`, and `evaluate_ask_action` in [src/control/permission.rs](src/control/permission.rs), plus `is_plain_enter_update`, `is_chat_app_window`, and `is_search_or_address_bar` in [src/control/gate.rs](src/control/gate.rs). Plain `Enter` in chat apps triggers `WaitTwoSeconds(Sending)`; plain `Enter` in verified browser address bars or OS search boxes executes immediately (`Allow`); `Deleting`, `Paying`, `Credentials`, `Installing`, `ShellCommand`, and `SystemSettings` require `ConfirmYesNo`; hard blocks remain blocked in both Ask and Full modes. Updated [prompts/phase-7.md](prompts/phase-7.md) to match.
+- **Task 4 (`action_timer.rs` / `bubble_win32.rs`):** Updated `DEFAULT_ACTION_TIMER_MS` to `2_000` (2 s), added `TargetSnapshot`, `WaitRing` (aborts with `"Target changed"` if HWND, rect, or label changes before completion; cancels on `Esc`, button click, or voice `"stop"`), and `YesNoBubble` (requires `physical_verified` for Yes; timeout defaults to `TimedOutNo`) in [src/ui/action_timer.rs](src/ui/action_timer.rs). Added [src/ui/bubble_win32.rs](src/ui/bubble_win32.rs) (`BubbleOverlayState`, `render_bubble_rgba`, `render_wait_ring_rgba` using `tiny-skia` starting at 12 o'clock). Exported from [src/ui/mod.rs](src/ui/mod.rs).
+
+### Not done / honest caveats
+- `bubble_win32.rs` currently provides the `tiny-skia` pixel renderers and placement state model; wiring its live Win32 `WS_EX_NOACTIVATE` layered window loop into `src/ui/app.rs` (replacing the existing Slint `ConfirmPromptWindow` modal path) and compositing text via `cosmic-text` remain to be hooked up and live-tested.
+- Live desktop testing of bubbles, 2-second target ring, and chat vs search-bar `Enter` was not run in this pass (live desktop mouse/keyboard tests require user go-ahead).
+- `cargo build --release` and full workspace test suite were not run in this pass (targeted Phase 3 tests, `phase4_permissions_suite`, and full `--all-targets` clippy passed cleanly).
+
+### How each item was verified
+- `cargo test --lib -j 2 -- ui::bubbles ui::action_timer ui::bubble_win32 desktop::semantic::uia control::permission` → **27 passed, 648 filtered out** (`0.02s`).
+- `cargo test --lib -j 2 -- ui::bubble_win32` (after clippy fix) → **2 passed, 673 filtered out** (`0.01s`).
+- `cargo test --test phase4_permissions_suite -j 2` → **12 passed** (`6.41s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+
+### Next step
+Phase 4: Orb Mic and Voice (start in a new conversation).

@@ -112,6 +112,76 @@ pub(crate) fn background_click_enabled_for_value(val: Option<&str>) -> bool {
     )
 }
 
+/// Resolve a human-readable label for a UIA control using the fallback chain:
+/// `Name` -> `HelpText` -> `LegacyIAccessibleName` -> humanized `AutomationId`.
+/// Returns an empty string if all fields are empty or blank.
+pub fn resolve_element_label(
+    name: &str,
+    help_text: &str,
+    legacy_name: &str,
+    automation_id: &str,
+) -> String {
+    let trimmed_name = name.trim();
+    if !trimmed_name.is_empty() {
+        return trimmed_name.to_string();
+    }
+    let trimmed_help = help_text.trim();
+    if !trimmed_help.is_empty() {
+        return trimmed_help.to_string();
+    }
+    let trimmed_legacy = legacy_name.trim();
+    if !trimmed_legacy.is_empty() {
+        return trimmed_legacy.to_string();
+    }
+    humanize_automation_id(automation_id)
+}
+
+fn humanize_automation_id(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut words = Vec::new();
+    for raw_part in trimmed.split(['_', '-', '.']) {
+        if raw_part.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut prev_lower = false;
+        for ch in raw_part.chars() {
+            if ch.is_uppercase() && prev_lower && !current.is_empty() {
+                words.push(current);
+                current = String::new();
+            }
+            prev_lower = ch.is_lowercase() || ch.is_ascii_digit();
+            current.push(ch);
+        }
+        if !current.is_empty() {
+            words.push(current);
+        }
+    }
+    if words.is_empty() {
+        return String::new();
+    }
+    words
+        .into_iter()
+        .enumerate()
+        .map(|(idx, w)| {
+            let lower = w.to_ascii_lowercase();
+            if idx == 0 {
+                let mut chars = lower.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            } else {
+                lower
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Guard check for background `ValuePattern::SetValue`: never touch password fields,
 /// disabled controls, or cross-process elements.
 pub(crate) fn check_set_value_allowed(
@@ -642,6 +712,7 @@ fn push_node(
 mod native {
     use super::*;
     use crate::desktop::win32;
+    use windows::core::Interface;
     use windows::Win32::{
         Foundation::{E_ACCESSDENIED, HWND, POINT},
         System::{
@@ -653,12 +724,13 @@ mod native {
         },
         UI::Accessibility::{
             CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
-            IUIAutomationScrollPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-            ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED,
-            UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_ImageControlTypeId,
-            UIA_InvokePatternId, UIA_IsPasswordPropertyId, UIA_PROPERTY_ID, UIA_ScrollPatternId,
-            UIA_TextControlTypeId, UIA_ValuePatternId,
+            IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
+            IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
+            ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, UIA_ComboBoxControlTypeId,
+            UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
+            UIA_HasKeyboardFocusPropertyId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+            UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_PROPERTY_ID,
+            UIA_ScrollPatternId, UIA_TextControlTypeId, UIA_ValuePatternId,
         },
     };
 
@@ -1082,7 +1154,7 @@ mod native {
             let el_role = unsafe { el.CurrentLocalizedControlType() }
                 .map(|s| s.to_string().trim().to_ascii_lowercase())
                 .unwrap_or_default();
-            let el_name = unsafe { el.CurrentName() }
+            let raw_name = unsafe { el.CurrentName() }
                 .ok()
                 .map(|s| s.to_string())
                 .unwrap_or_default();
@@ -1090,6 +1162,25 @@ mod native {
                 .ok()
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty());
+            let el_name = if !raw_name.trim().is_empty() {
+                raw_name
+            } else {
+                let help_text = unsafe { el.CurrentHelpText() }
+                    .ok()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let legacy_name = if help_text.trim().is_empty() {
+                    unsafe { el.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) }
+                        .ok()
+                        .and_then(|p| p.cast::<IUIAutomationLegacyIAccessiblePattern>().ok())
+                        .and_then(|p| unsafe { p.CurrentName() }.ok())
+                        .map(|s| s.to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                resolve_element_label(&raw_name, &help_text, &legacy_name, el_id.as_deref().unwrap_or(""))
+            };
             let role_ok = want_role
                 .as_deref()
                 .is_none_or(|r| el_role == r || el_role.contains(r));
@@ -1691,5 +1782,26 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unnamed_button_label_improves_from_uia_metadata() {
+        assert_eq!(
+            resolve_element_label("", "Close tab", "", ""),
+            "Close tab"
+        );
+        assert_eq!(
+            resolve_element_label("", "", "Search", ""),
+            "Search"
+        );
+        assert_eq!(
+            resolve_element_label("Send", "Close tab", "Search", "btn_send"),
+            "Send"
+        );
+        assert_eq!(
+            resolve_element_label("", "", "", "closeTabButton"),
+            "Close tab button"
+        );
+        assert_eq!(resolve_element_label("   ", "", "", ""), "");
     }
 }

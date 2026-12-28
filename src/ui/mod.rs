@@ -12,6 +12,8 @@ slint::include_modules!();
 
 pub mod action_timer;
 pub mod app;
+pub mod bubble_win32;
+pub mod bubbles;
 pub mod confirm;
 pub mod cursor_win32;
 pub mod executor;
