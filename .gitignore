@@ -5,19 +5,39 @@ reference/
 target/
 **/target/
 
-# Local runtime data & secrets
+# Local git worktrees
+.worktrees/
+
+# Local AI agent tooling & instructions
+.agents/
+CLAUDE.md
+opencode.jsonc
+
+# Local runtime data, logs & secrets
 .env
+.env.*
+!.env.example
 *.local.toml
 *.key
 *.pem
+logs/
+*.log
+*.jsonl
+
+# Scratch & temp files
+*.tmp
+*.bak
+__pycache__/
+*.py[cod]
+UPdate.txt
 
 # IDE / OS noise
 .vscode/
 .idea/
 Thumbs.db
 desktop.ini
-*.log
+.DS_Store
 
+# Existing local ignores (note: already-tracked files under these paths remain tracked)
 docs/screenshots/
 assets/
-UPdate.txt
