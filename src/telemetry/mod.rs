@@ -8,6 +8,7 @@ pub mod action_log;
 pub mod history;
 pub mod ledger;
 pub mod pricing;
+pub mod step_timing;
 pub mod trace;
 pub mod usage;
 

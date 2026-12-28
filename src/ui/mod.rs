@@ -15,6 +15,7 @@ pub mod app;
 pub mod confirm;
 pub mod cursor_win32;
 pub mod executor;
+pub mod heartbeat;
 pub mod keys_vm;
 pub mod main_vm;
 pub mod memory_vm;

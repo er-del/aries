@@ -762,6 +762,23 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     });
 
     tlog("creating ConfirmPromptWindow");
+    let heartbeat_path = data_dir.join("telemetry").join("ui_heartbeat.log");
+    let ui_heartbeat = std::sync::Arc::new(crate::ui::heartbeat::UiHeartbeat::start(
+        Duration::from_secs(2),
+        heartbeat_path,
+    ));
+    ui_heartbeat.beat("startup_confirm_window");
+    let heartbeat_timer = slint::Timer::default();
+    {
+        let hb = std::sync::Arc::clone(&ui_heartbeat);
+        heartbeat_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(500),
+            move || {
+                hb.beat("event_loop_tick");
+            },
+        );
+    }
     // Confirmation prompt (Ask mode)
     let confirm = ConfirmPromptWindow::new()?;
     confirm.set_action_timer_enabled(init_action_timer);
@@ -1514,24 +1531,36 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let conf_w = confirm.as_weak();
         let ac = active_confirm.clone();
+        let hb_timer = std::sync::Arc::clone(&ui_heartbeat);
         confirm.on_allow_timer_triggered(move || {
-            let mut slot = ac.lock().unwrap();
-            if let Some(pending) = slot.as_mut() {
-                let current = pending.controller.target.clone();
-                let mut probe = pending.controller.clone();
-                match probe.try_allow_once_with_physical_gate(&current) {
-                    Ok(()) => {
-                        pending.timer_attested = true;
-                        if let Some(c) = conf_w.upgrade() {
-                            c.set_decision_notice("".into());
-                            c.invoke_begin_allow_timer();
+            hb_timer.beat("on_allow_timer_triggered");
+            let outcome = {
+                let mut slot = ac.lock().unwrap();
+                if let Some(pending) = slot.as_mut() {
+                    let current = pending.controller.target.clone();
+                    let mut probe = pending.controller.clone();
+                    match probe.try_allow_once_with_physical_gate(&current) {
+                        Ok(()) => {
+                            pending.timer_attested = true;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            pending.timer_attested = false;
+                            Err(err.plain_message())
                         }
                     }
-                    Err(err) => {
-                        pending.timer_attested = false;
-                        if let Some(c) = conf_w.upgrade() {
-                            c.set_decision_notice(err.plain_message().into());
-                        }
+                } else {
+                    return;
+                }
+            };
+            if let Some(c) = conf_w.upgrade() {
+                match outcome {
+                    Ok(()) => {
+                        c.set_decision_notice("".into());
+                        c.invoke_begin_allow_timer();
+                    }
+                    Err(msg) => {
+                        c.set_decision_notice(msg.into());
                     }
                 }
             }
@@ -1553,9 +1582,23 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let ac = active_confirm.clone();
     #[cfg(windows)]
     let disp_conf = dispatch_cmd.clone();
+    let hb_allow = std::sync::Arc::clone(&ui_heartbeat);
     confirm.on_allow_once_clicked(move || {
-        let mut slot = ac.lock().unwrap();
-        if let Some(pending) = slot.as_mut() {
+        hb_allow.beat("on_allow_once_clicked");
+        enum AllowAction {
+            Mcp(u64, u64, Arc<Mutex<Option<tokio::sync::oneshot::Sender<crate::overlay::confirm_pipe::ConfirmPipeReply>>>>),
+            Bridge(u64, u64, std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>),
+            #[cfg(windows)]
+            Dispatch(String, Option<isize>, String),
+            #[cfg(not(windows))]
+            HideOnly,
+            Notice(String),
+        }
+        let action = {
+            let mut slot = ac.lock().unwrap();
+            let Some(pending) = slot.as_mut() else {
+                return;
+            };
             let current = pending.controller.target.clone();
             let attested = pending.timer_attested;
             pending.timer_attested = false;
@@ -1573,47 +1616,68 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 Ok(()) => {
                     if let Some((review_id, presentation_id, tx_slot)) = pending.mcp_reply.clone() {
                         *slot = None;
-                        if let Some(tx) = tx_slot.lock().unwrap().take() {
-                            let _ = tx.send(crate::overlay::confirm_pipe::ConfirmPipeReply {
-                                review_id,
-                                presentation_id,
-                                allow: true,
-                                verified_physical: true,
-                                reason: "approved".into(),
-                            });
-                        }
-                        if let Some(c) = conf_w.upgrade() {
-                            let _ = c.hide();
-                        }
-                        return;
-                    }
-                    if let Some((review_id, presentation_id, tx)) = pending.bridge.clone() {
+                        AllowAction::Mcp(review_id, presentation_id, tx_slot)
+                    } else if let Some((review_id, presentation_id, tx)) = pending.bridge.clone() {
                         *slot = None;
-                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
-                            review_id,
-                            presentation_id,
-                            allow: true,
-                            verified_physical: true,
-                        });
-                        if let Some(c) = conf_w.upgrade() {
-                            let _ = c.hide();
-                        }
-                        return;
+                        AllowAction::Bridge(review_id, presentation_id, tx)
+                    } else {
+                        #[cfg(windows)]
+                        let act = AllowAction::Dispatch(
+                            pending.command_text.clone(),
+                            pending.target_hwnd,
+                            pending.target_title.clone(),
+                        );
+                        #[cfg(not(windows))]
+                        let act = AllowAction::HideOnly;
+                        *slot = None;
+                        act
                     }
-                    let cmd = pending.command_text.clone();
-                    let hwnd = pending.target_hwnd;
-                    let title = pending.target_title.clone();
-                    *slot = None;
-                    if let Some(c) = conf_w.upgrade() {
-                        let _ = c.hide();
-                    }
-                    #[cfg(windows)]
-                    disp_conf(cmd, hwnd, title, true, false);
                 }
-                Err(err) => {
-                    if let Some(c) = conf_w.upgrade() {
-                        c.set_decision_notice(err.plain_message().into());
-                    }
+                Err(err) => AllowAction::Notice(err.plain_message().to_string()),
+            }
+        };
+        match action {
+            AllowAction::Mcp(review_id, presentation_id, tx_slot) => {
+                if let Some(tx) = tx_slot.lock().unwrap().take() {
+                    let _ = tx.send(crate::overlay::confirm_pipe::ConfirmPipeReply {
+                        review_id,
+                        presentation_id,
+                        allow: true,
+                        verified_physical: true,
+                        reason: "approved".into(),
+                    });
+                }
+                if let Some(c) = conf_w.upgrade() {
+                    let _ = c.hide();
+                }
+            }
+            AllowAction::Bridge(review_id, presentation_id, tx) => {
+                let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
+                    review_id,
+                    presentation_id,
+                    allow: true,
+                    verified_physical: true,
+                });
+                if let Some(c) = conf_w.upgrade() {
+                    let _ = c.hide();
+                }
+            }
+            #[cfg(windows)]
+            AllowAction::Dispatch(cmd, hwnd, title) => {
+                if let Some(c) = conf_w.upgrade() {
+                    let _ = c.hide();
+                }
+                disp_conf(cmd, hwnd, title, true, false);
+            }
+            #[cfg(not(windows))]
+            AllowAction::HideOnly => {
+                if let Some(c) = conf_w.upgrade() {
+                    let _ = c.hide();
+                }
+            }
+            AllowAction::Notice(msg) => {
+                if let Some(c) = conf_w.upgrade() {
+                    c.set_decision_notice(msg.into());
                 }
             }
         }

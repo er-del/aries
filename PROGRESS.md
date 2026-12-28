@@ -501,3 +501,26 @@ Applied per user request **without rebuilding** (`cargo build`/`check`/`test` in
 - Crash and missing cursor: causes unknown. Need `logs\run.log` and telemetry `action_log-*.jsonl` copies.
 - Not confirmed that voice clicks go through the changed permission rule.
 - Run `cargo clippy --all-targets -- -D warnings` and `cargo test` for the permission change. Nothing committed.
+
+## Fix Plan Phase 0: Baseline and measure — DONE (live 5-task run pending user go-ahead)
+
+### Done
+- Committed previous uncommitted WIP as `637ba8d` (excluding `logs/`, `CLAUDE.md`, `reference/`, `opencode.jsonc`, `.agents/`).
+- Added `src/telemetry/step_timing.rs` (`StepTimer` with all 7 stages: `SpeechEnd`, `ModelReply`, `ScreenRead`, `Decider`, `Permission`, `Action`, `Verify` + JSONL flush) and `src/ui/heartbeat.rs` (`UiHeartbeat`, 2 s stall watchdog writing `%LOCALAPPDATA%\Aries\telemetry\ui_heartbeat.log`).
+- Wired `UiHeartbeat` (500 ms Slint timer + confirm callback beats) into `src/ui/app.rs` and fixed the `active_confirm` mutex-across-Slint-call lock scope in `on_allow_timer_triggered` and `on_allow_once_clicked`.
+- Inspected `logs/crash_events.txt` (`AppHangB1` at `18:01:28` and `18:10:44`, `AppHangTransient` at `18:04:21`) and `logs/action_log-2026-12-28.jsonl` (confirmed `Return` → `waiting_confirmation`, `Ctrl+w` own-window block, and 3 `policy_denied` clicks).
+- Wrote full baseline report to `docs/BASELINE_2026-12-28.md`.
+
+### Not done
+- 5 live baseline tasks (open app, search web, type a note, send WhatsApp message to test chat, find a file) not yet run because live desktop mouse/keyboard tests require user go-ahead first.
+- Pre-existing baseline failures noted, not yet fixed: `control_suite::wake_filters_pcm_and_background_before_provisional_and_committed_commands` (timeout), `authority_suite` (2 missing turn history assertions).
+
+### How each item was verified
+- `cargo test --lib -j 2 -- telemetry::step_timing ui::heartbeat` → **3 passed** (`0.13s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found**.
+- `cargo test --lib --no-fail-fast -j 2` → **649 passed, 5 ignored, 0 failed** (`30.54s`).
+- `cargo test --test control_suite --no-fail-fast -- --test-threads=8` → **205 passed, 1 failed** (`3.16s`).
+- Sequential suites: `phase4_permissions_suite` **12/12**, `models_brain_suite` **116/116**, `phase3_providers_suite` **9/9**, `mcp_suite` **46/46**, `phase2_command_path` **26/26**, `safety_v04_suite` **31/31**, `authority_suite` **35/37**.
+
+### Next step
+Phase 1: Speed (start in a new conversation).
