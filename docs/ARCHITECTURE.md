@@ -78,7 +78,7 @@ flowchart TD
 ```
 
 - **Mode switching lock (in-memory only):** Aries **always starts in `Ask` mode**. Any stored `aries/permission_mode` value in Windows Credential Manager is ignored and deleted. `FullModeToken` can only be issued from the local Aries UI after a one-time warning (or interactive TTY in CLI) and sets `Full` mode **in memory only** for the current process run. CLI, config files, screen text, models, and MCP cannot switch to Full mode.
-- **Risk cannot be lowered:** A model decider (`RiskEscalation::Allow`) or MCP client may raise risk (keep `Review`), never lower it.
+- **The mandatory floor cannot be waived:** risky categories, unknown click labels and protected or unknown focus always require review, and no model decider or MCP client can lower that. Only after the floor passes may a decider `RiskEscalation::Allow` run the action (`Review` keeps it). Pointer moves and scrolls that pass the floor run without asking the decider. The unknown-label rule covers clicks by name only, so an unflagged click on a point or element relies on the decider.
 - **Approval binding:** Every Ask-mode approval binds `app`, `window_title`, `window_id`, `process_id`, `element_id`, and `payload_hash` (FNV-1a hash; no plaintext stored). Any change cancels approval with `TargetChanged`.
 - **Expanded Ask-mode triggers:** send/submit chords (`Ctrl+Enter`), Run dialog (`Win+R`), keyboard delete (`Delete`/`Del`), unnamed or icon-only click targets, and non-English send/delete labels require confirmation.
 

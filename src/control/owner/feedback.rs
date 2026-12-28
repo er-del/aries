@@ -255,6 +255,10 @@ impl Motor for ActionFeedback {
 }
 
 impl DesktopBackend for ActionFeedback {
+    fn live_foreground_gate(&self) -> bool {
+        self.desktop.live_foreground_gate()
+    }
+
     fn preflight<'a>(
         &'a self,
         t: &'a crate::desktop::TargetBinding,

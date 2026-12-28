@@ -196,6 +196,15 @@ mod repaint_support {
             self.inner.text_entry_evidence()
         }
 
+        // Fake windows never match the real foreground window.
+
+        fn live_foreground_gate(&self) -> bool {
+
+            false
+
+        }
+
+
         fn supports_hold(&self) -> bool {
             self.inner.supports_hold()
         }

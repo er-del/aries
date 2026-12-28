@@ -392,6 +392,17 @@ impl SafetyAdmission {
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Allow);
         }
+        // Pointer moves and scrolls press nothing, so once the mandatory floor has
+        // passed they run without asking a model. Everything else still needs review.
+        if !floor
+            && matches!(
+                update,
+                Update::Ready(Action::Move { .. } | Action::Scroll { .. })
+            )
+        {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
             let (editable, frame) = match update {
@@ -423,10 +434,10 @@ impl SafetyAdmission {
                 .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
                 .await
             {
-                // A model decider may raise risk (keep Review), never lower it to Allow.
-                Ok(RiskEscalation::Allow)
-                | Ok(RiskEscalation::Review)
-                | Err(ModelError::DeadlineExceeded) => {}
+                // Only reached when the mandatory floor passed, so Allow clears an
+                // unflagged action. It can never waive a floor rule.
+                Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
+                Ok(RiskEscalation::Review) | Err(ModelError::DeadlineExceeded) => {}
                 Err(ModelError::Transport(_) | ModelError::Http { .. } | ModelError::Io { .. }) => {
                     tracing::warn!("risk_advice_unavailable");
                 }

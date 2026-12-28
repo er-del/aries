@@ -517,7 +517,7 @@ impl Work {
             .capabilities()
             .intervention
             .is_some_and(|i| i.source == InterventionSource::Win32LowLevelHook);
-        if is_win32_live && dispatch_update.is_some() {
+        if is_win32_live && self.desktop.live_foreground_gate() && dispatch_update.is_some() {
             struct WaitReset<'a>(&'a dyn Overlay);
             impl Drop for WaitReset<'_> {
                 fn drop(&mut self) {

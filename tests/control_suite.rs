@@ -5093,7 +5093,7 @@ async fn stop_during_client_post_click_capture_returns_non_retryable_receipt() {
     let frame = control.observe(CaptureRequest::default()).await.unwrap();
     io.stall_capture.store(true, Ordering::Relaxed);
     let handle = control.clone();
-    let call = tokio::spawn(async move { submit(&handle, query_click("inbox")).await });
+    let call = tokio::spawn(async move { submit(&handle, query_click("cancel")).await });
     until_logged(&io, "capturing").await;
     control.stop().await.unwrap();
     let message = call.await.unwrap().unwrap();

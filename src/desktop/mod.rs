@@ -126,6 +126,17 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
+    /// Whether dispatch waits for the real OS foreground window to match the
+
+    /// target. Defaults to true (fail closed); only fake desktops opt out.
+
+    fn live_foreground_gate(&self) -> bool {
+
+        true
+
+    }
+
+
     fn supports_hold(&self) -> bool {
         false
     }

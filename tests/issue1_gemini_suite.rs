@@ -2441,8 +2441,7 @@ async fn a_stalled_pointing_canvas_cannot_block_physical_escape() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status.state, SessionState::Paused);
-    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert_eq!(status.state, SessionState::Terminated);
     owner.stop().await.unwrap();
 }
 
@@ -2732,34 +2731,22 @@ async fn external_f8_can_only_interrupt_and_escape_still_stops_a_hold() {
                 kind: f8(true),
             });
         } else {
-            io.physical(escape.clone());
+            io.physical(escape);
         }
         let status = owner.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(
-            status.pause_cause,
-            Some(if external {
-                PauseCause::ExternalInput
-            } else {
-                PauseCause::PhysicalTakeover
-            })
-        );
+        // External F8 pauses; one physical Escape ends the task.
+        let (state, cause) = if external {
+            (SessionState::Paused, Some(PauseCause::ExternalInput))
+        } else {
+            (SessionState::Terminated, None)
+        };
+        assert_eq!(status.state, state);
+        assert_eq!(status.pause_cause, cause);
+        assert!(io.applied.lock().unwrap().is_empty());
         io.physical(InputKind::Motion { dx: 24., dy: 0. });
         io.physical(f8(false));
         assert_eq!(owner.status().await.unwrap(), status);
-        if external {
-            owner.stop().await.unwrap();
-        } else {
-            io.physical(InputKind::Key {
-                key: "Escape".into(),
-                pressed: false,
-            });
-            io.physical(escape);
-            assert_eq!(
-                owner.status().await.unwrap().state,
-                SessionState::Terminated
-            );
-        }
+        owner.stop().await.unwrap();
     }
 }
 
