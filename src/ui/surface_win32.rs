@@ -9,7 +9,8 @@
 //! - Hover adds ONLY a subtle glow (never opens on hover).
 //! - Click Orb → morph to Pill with input focused. Collapse button or `Esc` → shrink back.
 //! - Drag anywhere on Orb or Pill (`> 4 px` movement = drag; `<= 4 px` = click); persists pos.
-//! - Zero animation while idle; respects Windows `SPI_GETCLIENTAREAANIMATION` (reduce motion).
+//! - Calm ~25 fps Aries constellation drift while Orb is shown; paused when morphed or when
+//!   Windows `SPI_GETCLIENTAREAANIMATION` (reduce motion) is disabled.
 //! - Excluded from screen capture via `WDA_EXCLUDEFROMCAPTURE`. Never offers `Switch to Full`.
 
 #[cfg(windows)]
@@ -62,6 +63,8 @@ mod win32_impl {
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     const TIMER_CARET: usize = 1;
     const TIMER_ANIM: usize = 2;
+    const TIMER_ORB_ANIM: usize = 3;
+    const ORB_ANIM_MS: u32 = 40; // ~25 fps liquid-glass constellation drift (only while Orb is visible)
     const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x11;
     const CF_UNICODETEXT_VAL: u32 = 13;
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
@@ -365,6 +368,7 @@ mod win32_impl {
         morph_to: f32,
         morph_start: Option<Instant>,
         animating: bool,
+        orb_epoch: Instant,
 
         // Anchored Orb position (top-left in physical screen coords)
         orb_pos: (i32, i32),
@@ -1089,31 +1093,69 @@ mod win32_impl {
         accent: (u8, u8, u8),
         show_ring: bool,
         full_mode: bool,
+        orb_time: f32,
+        mic_state: MicState,
+        state: SurfaceState,
     ) {
         let cx = bx + bw * 0.5;
         let cy = by + bh * 0.5;
         let r = bw.min(bh) * 0.5;
+        let listening = mic_state == MicState::Listening;
+        let thinking = mic_state == MicState::Thinking
+            || matches!(state, SurfaceState::Planning | SurfaceState::Acting);
+        let asking = mic_state == MicState::Asking
+            || matches!(
+                state,
+                SurfaceState::WaitingConfirmation
+                    | SurfaceState::WaitingForUser
+                    | SurfaceState::Paused
+            );
 
-        // 1. Tight, artifact-free ambient bloom (never clips PAD margin)
-        let aura_r = r + (if hovered { 12.0 } else { 8.5 }) * s;
-        let aura_a = if hovered {
-            if dark { 88u8 } else { 62u8 }
-        } else if show_ring {
-            if dark { 76u8 } else { 52u8 }
-        } else if dark {
-            46u8
+        // Choose cosmic halo accent inspired by aries_interactive_constellation_orb.html
+        let (hr, hg, hb) = if full_mode || matches!(state, SurfaceState::Failed | SurfaceState::Stopped) {
+            (0xef, 0x44, 0x44)
+        } else if asking {
+            (0xff, 0xb3, 0x40)
+        } else if state == SurfaceState::Done || mic_state == MicState::Done {
+            (0x30, 0xd1, 0x58)
+        } else if listening {
+            (0x65, 0xef, 0xff) // icy cyan acoustic pulse
+        } else if thinking {
+            (0xb3, 0x8f, 0xfc) // refined violet nebula
         } else {
-            34u8
+            (0x60, 0xa5, 0xfa) // celestial sapphire
+        };
+
+        let pulse = if listening {
+            0.5 + 0.5 * (orb_time * 5.2).sin()
+        } else if thinking {
+            0.5 + 0.5 * (orb_time * 3.1).sin()
+        } else {
+            0.5 + 0.5 * (orb_time * 1.4).sin()
+        };
+
+        // 1. Spatial corona halo (strictly within PAD margin so zero clipping)
+        let aura_r = r + (if hovered { 11.5 } else if listening { 11.0 + 1.8 * pulse } else { 8.5 + 1.0 * pulse }) * s;
+        let aura_a = if hovered {
+            if dark { 96u8 } else { 68u8 }
+        } else if listening {
+            if dark { (92.0 + 28.0 * pulse) as u8 } else { 72u8 }
+        } else if thinking || show_ring || full_mode {
+            if dark { 86u8 } else { 58u8 }
+        } else if dark {
+            (54.0 + 14.0 * pulse) as u8
+        } else {
+            36u8
         };
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(cx, cy),
-            r * 0.55,
+            r * 0.60,
             Point::from_xy(cx, cy),
             aura_r,
             vec![
-                GradientStop::new(0.0, rgba(accent.0, accent.1, accent.2, aura_a)),
-                GradientStop::new(0.55, rgba(accent.0, accent.1, accent.2, aura_a / 4)),
-                GradientStop::new(1.0, rgba(accent.0, accent.1, accent.2, 0)),
+                GradientStop::new(0.0, rgba(hr, hg, hb, aura_a)),
+                GradientStop::new(0.55, rgba(hr, hg, hb, aura_a / 4)),
+                GradientStop::new(1.0, rgba(hr, hg, hb, 0)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
@@ -1130,23 +1172,23 @@ mod win32_impl {
             }
         }
 
-        // 2. Subtle grounded contact shadow
-        let sh_y = cy + 3.0 * s;
+        // 2. Grounded contact shadow beneath the glass sphere
+        let sh_y = cy + 2.8 * s;
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(cx, sh_y),
             0.0,
             Point::from_xy(cx, sh_y),
-            r * 1.06,
+            r * 1.04,
             vec![
-                GradientStop::new(0.0, rgba(0x00, 0x00, 0x00, if dark { 140 } else { 70 })),
-                GradientStop::new(0.7, rgba(0x00, 0x00, 0x00, if dark { 42 } else { 20 })),
+                GradientStop::new(0.0, rgba(0x00, 0x00, 0x00, if dark { 150 } else { 75 })),
+                GradientStop::new(0.72, rgba(0x00, 0x00, 0x00, if dark { 46 } else { 22 })),
                 GradientStop::new(1.0, rgba(0x00, 0x00, 0x00, 0)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
         ) {
             let mut pb = PathBuilder::new();
-            pb.push_circle(cx, sh_y, r * 1.06);
+            pb.push_circle(cx, sh_y, r * 1.04);
             if let Some(p) = pb.finish() {
                 let paint = Paint {
                     shader,
@@ -1157,29 +1199,21 @@ mod win32_impl {
             }
         }
 
-        // 3. Sleek minimalist obsidian-glass sphere body
+        // 3. Liquid-glass deep cosmic void core (#030610 -> #0A1838 -> #010308)
         let mut sphere_pb = PathBuilder::new();
         sphere_pb.push_circle(cx, cy, r);
         let Some(sphere) = sphere_pb.finish() else {
             return;
         };
-
-        let core_top = if hovered {
-            rgba(0x1e, 0x5f, 0xa8, 0xff)
-        } else {
-            rgba(0x12, 0x3b, 0x6e, 0xff)
-        };
-        let core_mid = rgba(0x06, 0x0d, 0x18, 0xff);
-        let core_edge = rgba(0x00, 0x00, 0x00, 0xff);
         if let Some(shader) = RadialGradient::new(
-            Point::from_xy(cx - r * 0.28, cy - r * 0.34),
+            Point::from_xy(cx - r * 0.22, cy - r * 0.26),
             0.0,
             Point::from_xy(cx, cy),
-            r * 1.05,
+            r * 1.04,
             vec![
-                GradientStop::new(0.0, core_top),
-                GradientStop::new(0.48, core_mid),
-                GradientStop::new(1.0, core_edge),
+                GradientStop::new(0.0, if hovered { rgba(0x16, 0x2c, 0x5c, 0xf2) } else { rgba(0x0e, 0x1e, 0x42, 0xf0) }),
+                GradientStop::new(0.55, rgba(0x05, 0x0c, 0x1f, 0xf5)),
+                GradientStop::new(1.0, rgba(0x02, 0x04, 0x0c, 0xfa)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
@@ -1192,15 +1226,257 @@ mod win32_impl {
             pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
         }
 
-        // 4. Subtle bottom-right bounce light (gives luminous lens depth)
+        // 4. Drifting translucent nebula wisps inside the glass body (cyan & violet)
+        let neb_speed = if thinking { 1.1 } else if listening { 0.85 } else { 0.30 };
+        let nx1 = cx + r * 0.28 * (orb_time * neb_speed).cos();
+        let ny1 = cy - r * 0.22 * (orb_time * neb_speed * 0.8).sin();
         if let Some(shader) = RadialGradient::new(
-            Point::from_xy(cx + r * 0.34, cy + r * 0.42),
+            Point::from_xy(nx1, ny1),
             0.0,
-            Point::from_xy(cx + r * 0.28, cy + r * 0.34),
-            r * 0.68,
+            Point::from_xy(nx1, ny1),
+            r * 0.62,
             vec![
-                GradientStop::new(0.0, rgba(0xb9, 0xdb, 0xff, if hovered { 105 } else { 72 })),
-                GradientStop::new(1.0, rgba(0xb9, 0xdb, 0xff, 0)),
+                GradientStop::new(0.0, rgba(0x65, 0xef, 0xff, if listening { 74 } else { 38 })),
+                GradientStop::new(1.0, rgba(0x65, 0xef, 0xff, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint { shader, anti_alias: true, ..Default::default() };
+            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        let nx2 = cx - r * 0.28 * (orb_time * neb_speed * 0.9 + 1.9).cos();
+        let ny2 = cy + r * 0.26 * (orb_time * neb_speed * 0.7 + 1.2).sin();
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(nx2, ny2),
+            0.0,
+            Point::from_xy(nx2, ny2),
+            r * 0.64,
+            vec![
+                GradientStop::new(0.0, rgba(0xb3, 0x8f, 0xfc, if thinking { 84 } else { 42 })),
+                GradientStop::new(1.0, rgba(0xb3, 0x8f, 0xfc, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint { shader, anti_alias: true, ..Default::default() };
+            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 5. Soft central backlight so the official Aries emblem floats inside the glass
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx, cy),
+            0.0,
+            Point::from_xy(cx, cy),
+            r * 0.52,
+            vec![
+                GradientStop::new(0.0, rgba(hr, hg, hb, if listening { 90 } else { 52 })),
+                GradientStop::new(1.0, rgba(hr, hg, hb, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint { shader, anti_alias: true, ..Default::default() };
+            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // 6. 3D-projected Aries constellation stars & motion trails (exact geometry from reference HTML)
+        // Palette: 0 starlight white, 1 celestial blue, 2 icy cyan, 3 refined violet
+        const STAR_PAL: [(u8, u8, u8); 4] = [
+            (245, 252, 255),
+            (112, 184, 252),
+            (166, 240, 255),
+            (179, 143, 252),
+        ];
+        // Sculptural Aries twin horns + zenith beacon + nadir cradle (x, y, z, size, color_idx)
+        const ARIES_NODES: [(f32, f32, f32, f32, usize); 16] = [
+            (0.00, -0.58, 0.06, 1.20, 1),   // Nadir Star
+            (0.00, -0.34, 0.12, 1.25, 2),   // Lower Core Anchor
+            (0.00, 0.54, -0.06, 1.48, 0),   // Zenith Apex
+            (0.22, 0.46, 0.16, 1.42, 0),    // Sheratan
+            (0.44, 0.42, 0.12, 1.32, 2),    // Mesarthim
+            (0.60, 0.24, -0.04, 1.25, 1),   // 41 Ari
+            (0.62, -0.02, -0.18, 1.18, 3),  // Botein (violet)
+            (0.46, -0.24, -0.22, 1.05, 2),  // Right Curl Tip
+            (-0.22, 0.46, 0.04, 1.40, 0),   // Left Crown
+            (-0.44, 0.42, -0.08, 1.30, 2),
+            (-0.60, 0.24, -0.16, 1.20, 1),
+            (-0.62, -0.02, -0.04, 1.16, 3),
+            (-0.46, -0.24, 0.12, 1.04, 2),  // Left Curl Tip
+            (0.34, -0.42, 0.20, 1.10, 1),   // SE Anchor
+            (-0.34, -0.42, -0.16, 1.10, 1), // SW Anchor
+            (0.00, 0.68, -0.18, 1.15, 3),   // High Violet Beacon
+        ];
+        // Deterministic deep dust stars inside the liquid sphere
+        const DUST_NODES: [(f32, f32, f32, f32, usize); 14] = [
+            (-0.72, 0.30, 0.18, 0.62, 1),
+            (0.71, -0.32, 0.22, 0.58, 2),
+            (-0.26, 0.72, 0.26, 0.60, 0),
+            (0.28, 0.69, -0.26, 0.58, 3),
+            (-0.68, -0.34, -0.24, 0.62, 2),
+            (0.73, 0.22, -0.28, 0.56, 1),
+            (0.18, -0.72, -0.20, 0.58, 3),
+            (-0.22, -0.70, 0.28, 0.60, 1),
+            (-0.50, 0.56, 0.24, 0.54, 2),
+            (0.52, -0.56, 0.16, 0.56, 0),
+            (-0.76, -0.02, 0.12, 0.55, 1),
+            (0.76, 0.04, -0.12, 0.55, 2),
+            (0.08, 0.74, 0.22, 0.56, 2),
+            (-0.10, -0.74, -0.24, 0.56, 3),
+        ];
+
+        let rot_speed = if thinking { 1.45 } else if listening { 1.15 } else { 0.38 };
+        let breathe = if listening {
+            1.0 + 0.07 * (orb_time * 5.2).sin()
+        } else {
+            1.0 + 0.025 * (orb_time * 1.4).sin()
+        };
+        let project = |x: f32, y: f32, z: f32, t: f32| -> (f32, f32, f32, f32) {
+            let yaw = t * rot_speed;
+            let pitch = if thinking {
+                0.28 * (t * 0.85).sin()
+            } else {
+                0.14 * (t * 0.32).sin()
+            };
+            let (sy, cyw) = yaw.sin_cos();
+            let (sp, cp) = pitch.sin_cos();
+            let rx = x * cyw + z * sy;
+            let rz = -x * sy + z * cyw;
+            let ry = y * cp - rz * sp;
+            let fz = y * sp + rz * cp;
+            let persp = 2.6 / (2.6 - fz);
+            let scale_r = r * 0.90 * breathe;
+            (cx + rx * persp * scale_r, cy - ry * persp * scale_r, fz, persp)
+        };
+
+        // Draw deep dust field first (subtle background depth)
+        for (i, &(x, y, z, sz, cidx)) in DUST_NODES.iter().enumerate() {
+            let (sx, sy, fz, persp) = project(x, y, z, orb_time * 0.7);
+            if (sx - cx).hypot(sy - cy) > r * 0.88 {
+                continue;
+            }
+            let twinkle = 0.55 + 0.45 * (orb_time * (1.8 + i as f32 * 0.23) + i as f32).sin();
+            let depth = ((fz + 0.9) * 0.55).clamp(0.25, 1.0);
+            let col = STAR_PAL[cidx];
+            let alpha = (depth * twinkle * 150.0) as u8;
+            draw_dot(pix, sx, sy, (sz * persp * 0.85 * s).max(0.45), rgba(col.0, col.1, col.2, alpha));
+        }
+
+        struct ProjectedStar {
+            sx: f32,
+            sy: f32,
+            fz: f32,
+            persp: f32,
+            sz: f32,
+            col: (u8, u8, u8),
+            idx: usize,
+        }
+        // Collect primary Aries stars, sort back-to-front by Z, draw motion trails + halos + glint crosses
+        let mut projected: Vec<ProjectedStar> = Vec::with_capacity(ARIES_NODES.len());
+        for (idx, &(x, y, z, sz, cidx)) in ARIES_NODES.iter().enumerate() {
+            let (sx, sy, fz, persp) = project(x, y, z, orb_time);
+            projected.push(ProjectedStar {
+                sx,
+                sy,
+                fz,
+                persp,
+                sz,
+                col: STAR_PAL[cidx],
+                idx,
+            });
+        }
+        projected.sort_by(|a, b| a.fz.total_cmp(&b.fz));
+
+        for ProjectedStar {
+            sx,
+            sy,
+            fz,
+            persp,
+            sz,
+            col,
+            idx: i,
+        } in projected
+        {
+            let dist = (sx - cx).hypot(sy - cy);
+            if dist > r * 0.89 {
+                continue;
+            }
+            // Subtle curved motion trail dots (no rigid wireframe lines per HTML reference)
+            for (k, dt) in [(1.0f32, 0.20f32), (2.0f32, 0.40f32)] {
+                let (bx0, by0, bz0, _) = ARIES_NODES[i].pipe_xyz();
+                let (tx, ty, _, _) = project(bx0, by0, bz0, orb_time - dt);
+                if (tx - cx).hypot(ty - cy) <= r * 0.88 {
+                    let ta = ((1.0 - k * 0.36) * 58.0) as u8;
+                    draw_dot(pix, tx, ty, (0.55 * s).max(0.35), rgba(col.0, col.1, col.2, ta));
+                }
+            }
+            let twinkle = 0.72 + 0.28 * (orb_time * (1.3 + i as f32 * 0.19) + i as f32 * 1.7).sin();
+            let depth = ((fz + 0.85) * 0.62).clamp(0.35, 1.0);
+            let core_r = (sz * persp * 0.72 * s).max(0.55);
+            // Soft outer star halo
+            draw_dot(
+                pix,
+                sx,
+                sy,
+                core_r * 2.1,
+                rgba(col.0, col.1, col.2, (depth * twinkle * 72.0) as u8),
+            );
+            // Crisp bright star core
+            draw_dot(
+                pix,
+                sx,
+                sy,
+                core_r,
+                rgba(
+                    col.0.saturating_add(10),
+                    col.1.saturating_add(8),
+                    col.2.saturating_add(4),
+                    (depth * twinkle * 245.0).min(255.0) as u8,
+                ),
+            );
+            // Delicate 4-point glint cross on closest hero stars
+            if depth > 0.72 && sz >= 1.25 {
+                let arm = core_r * 2.4;
+                let ga = (depth * twinkle * 115.0) as u8;
+                stroke_line(pix, sx - arm, sy, sx + arm, sy, 0.45 * s, rgba(245, 252, 255, ga));
+                stroke_line(pix, sx, sy - arm, sx, sy + arm, 0.45 * s, rgba(245, 252, 255, ga));
+            }
+        }
+
+        // 7. Acoustic ripple ring inside glass when listening or active
+        if listening || thinking {
+            let phase = (orb_time * if listening { 1.4 } else { 0.9 }).fract();
+            let rr = r * (0.42 + 0.50 * phase);
+            let ra = ((1.0 - phase) * if listening { 145.0 } else { 95.0 }) as u8;
+            let mut rpb = PathBuilder::new();
+            rpb.push_circle(cx, cy, rr);
+            if let Some(rp) = rpb.finish() {
+                let mut pt = Paint::default();
+                pt.set_color(rgba(hr, hg, hb, ra));
+                pt.anti_alias = true;
+                pix.stroke_path(
+                    &rp,
+                    &pt,
+                    &Stroke {
+                        width: 0.95 * s,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+
+        // 8. Lower-right violet/ice caustic counter-bounce light
+        if let Some(shader) = RadialGradient::new(
+            Point::from_xy(cx + r * 0.36, cy + r * 0.40),
+            0.0,
+            Point::from_xy(cx + r * 0.30, cy + r * 0.32),
+            r * 0.62,
+            vec![
+                GradientStop::new(0.0, rgba(0xb3, 0x8f, 0xfc, if hovered { 92 } else { 62 })),
+                GradientStop::new(0.55, rgba(0x65, 0xef, 0xff, 26)),
+                GradientStop::new(1.0, rgba(0x65, 0xef, 0xff, 0)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
@@ -1213,24 +1489,25 @@ mod win32_impl {
             pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
         }
 
-        // 5. Crisp top-left curved specular sheen
-        if let Some(sheen_p) = rounded_path(
-            cx - r * 0.62,
-            cy - r * 0.80,
-            r * 1.24,
-            r * 0.72,
-            r * 0.38,
-        ) && let Some(shader) = LinearGradient::new(
-            Point::from_xy(cx, cy - r * 0.82),
-            Point::from_xy(cx, cy - r * 0.08),
-            vec![
-                GradientStop::new(0.0, rgba(0xff, 0xff, 0xff, if hovered { 135 } else { 108 })),
-                GradientStop::new(0.6, rgba(0xb9, 0xdb, 0xff, 26)),
-                GradientStop::new(1.0, rgba(0xff, 0xff, 0xff, 0)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
+        // 9. Upper-left liquid-glass crescent specular highlight (true oval strictly inside rim)
+        if let Some(oval_rect) = tiny_skia::Rect::from_xywh(
+            cx - r * 0.56,
+            cy - r * 0.78,
+            r * 1.12,
+            r * 0.46,
+        ) && let Some(sheen_p) = PathBuilder::from_oval(oval_rect)
+            && let Some(shader) = LinearGradient::new(
+                Point::from_xy(cx, cy - r * 0.80),
+                Point::from_xy(cx, cy - r * 0.28),
+                vec![
+                    GradientStop::new(0.0, rgba(0xff, 0xff, 0xff, if hovered { 112 } else { 82 })),
+                    GradientStop::new(0.65, rgba(0xb9, 0xdb, 0xff, 20)),
+                    GradientStop::new(1.0, rgba(0xff, 0xff, 0xff, 0)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            )
+        {
             let paint = Paint {
                 shader,
                 anti_alias: true,
@@ -1239,26 +1516,26 @@ mod win32_impl {
             pix.fill_path(&sheen_p, &paint, FillRule::Winding, Transform::identity(), None);
         }
 
-        // 6. Crisp minimalist hairline outer rim + subtle inner highlight
+        // 10. Crisp sapphire Fresnel outer rim + hairline inner micro-ring
         let mut rim_pb = PathBuilder::new();
         rim_pb.push_circle(cx, cy, r - 0.55 * s);
         if let Some(rp) = rim_pb.finish() {
             let mut p = Paint::default();
             p.set_color(if full_mode {
-                rgba(0xef, 0x44, 0x44, 0xf0)
-            } else if show_ring {
-                rgba(accent.0, accent.1, accent.2, 0xf0)
+                rgba(0xef, 0x44, 0x44, 0xf2)
+            } else if listening || thinking || show_ring {
+                rgba(hr, hg, hb, 0xe8)
             } else if hovered {
-                rgba(0xff, 0xff, 0xff, 0x88)
+                rgba(0xa5, 0xf3, 0xfc, 0xc2)
             } else {
-                rgba(0xff, 0xff, 0xff, 0x38)
+                rgba(0x93, 0xc5, 0xfd, 0x7a)
             });
             p.anti_alias = true;
             pix.stroke_path(
                 &rp,
                 &p,
                 &Stroke {
-                    width: if show_ring || full_mode { 1.6 * s } else { 0.9 * s },
+                    width: if show_ring || full_mode || listening { 1.45 * s } else { 1.0 * s },
                     ..Default::default()
                 },
                 Transform::identity(),
@@ -1266,21 +1543,32 @@ mod win32_impl {
             );
         }
         let mut in_pb = PathBuilder::new();
-        in_pb.push_circle(cx, cy, r - 1.7 * s);
+        in_pb.push_circle(cx, cy, r - 1.85 * s);
         if let Some(ip) = in_pb.finish() {
             let mut p = Paint::default();
-            p.set_color(rgba(0xb9, 0xdb, 0xff, if hovered { 42 } else { 22 }));
+            p.set_color(rgba(0xe0, 0xf2, 0xfe, if hovered { 58 } else { 32 }));
             p.anti_alias = true;
             pix.stroke_path(
                 &ip,
                 &p,
                 &Stroke {
-                    width: 0.6 * s,
+                    width: 0.55 * s,
                     ..Default::default()
                 },
                 Transform::identity(),
                 None,
             );
+        }
+
+        let _ = accent;
+    }
+
+    trait NodeXyz {
+        fn pipe_xyz(self) -> (f32, f32, f32, f32);
+    }
+    impl NodeXyz for (f32, f32, f32, f32, usize) {
+        fn pipe_xyz(self) -> (f32, f32, f32, f32) {
+            (self.0, self.1, self.2, self.3)
         }
     }
 
@@ -1393,6 +1681,7 @@ mod win32_impl {
         status_title: &'a str,
         status_detail: &'a str,
         recents: &'a [SurfaceRecent],
+        orb_time: f32,
     }
 
     fn render_surface_frame(
@@ -1469,8 +1758,12 @@ mod win32_impl {
                 accent,
                 active_or_alert,
                 inp.full_mode,
+                inp.orb_time,
+                inp.mic_state,
+                inp.state,
             );
-            let ls = 28.0 * s;
+            // Official Aries emblem suspended cleanly inside the glass & constellation ring
+            let ls = 19.5 * s;
             draw_aries_logo_transparent(
                 pix,
                 bx + (bw - ls) * 0.5,
@@ -2411,6 +2704,11 @@ mod win32_impl {
                 self.animating = true;
                 unsafe {
                     SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+                    if next == SurfaceForm::Orb {
+                        SetTimer(self.hwnd, TIMER_ORB_ANIM, ORB_ANIM_MS, None);
+                    } else {
+                        KillTimer(self.hwnd, TIMER_ORB_ANIM);
+                    }
                 }
             } else {
                 self.morph = to;
@@ -2419,6 +2717,7 @@ mod win32_impl {
                 self.animating = false;
                 unsafe {
                     KillTimer(self.hwnd, TIMER_ANIM);
+                    KillTimer(self.hwnd, TIMER_ORB_ANIM);
                 }
             }
             self.render_and_present();
@@ -2481,6 +2780,11 @@ mod win32_impl {
                 status_title: &self.status_title,
                 status_detail: &self.status_detail,
                 recents: &self.recents,
+                orb_time: if animations_enabled() {
+                    self.orb_epoch.elapsed().as_secs_f32()
+                } else {
+                    0.35
+                },
             };
             let hits = render_surface_frame(&mut cache.pix, &mut self.fonts, &mut self.swash, &inp);
             self.hit_orb = hits.hit_orb;
@@ -3051,6 +3355,8 @@ mod win32_impl {
                         st.render_and_present();
                     } else if wp == TIMER_ANIM {
                         st.tick_animation();
+                    } else if wp == TIMER_ORB_ANIM && st.form == SurfaceForm::Orb && !st.dragging {
+                        st.render_and_present();
                     }
                 });
                 0
@@ -3059,6 +3365,7 @@ mod win32_impl {
                 unsafe {
                     KillTimer(hwnd, TIMER_CARET);
                     KillTimer(hwnd, TIMER_ANIM);
+                    KillTimer(hwnd, TIMER_ORB_ANIM);
                 }
                 0
             }
@@ -3146,6 +3453,7 @@ mod win32_impl {
                     morph_to: 0.0,
                     morph_start: None,
                     animating: false,
+                    orb_epoch: Instant::now(),
                     orb_pos,
                     rendered_expand: {
                         let wa = work_area();
@@ -3179,6 +3487,9 @@ mod win32_impl {
                 };
                 inner.render_and_present();
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                if animations_enabled() {
+                    SetTimer(hwnd, TIMER_ORB_ANIM, ORB_ANIM_MS, None);
+                }
                 SURFACE.with_borrow_mut(|slot| *slot = Some(inner));
 
                 let mut msg = MSG::default();
@@ -3251,19 +3562,21 @@ mod win32_impl {
             ];
 
             let cases = [
-                ("orb_idle_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off),
-                ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", "", MicState::Off),
-                ("pill_resting_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off),
-                ("pill_listening_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening),
-                ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", "", MicState::Off),
-                ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", "", MicState::Off),
-                ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?", MicState::Off),
-                ("panel_dark", SurfaceForm::Panel, 2.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off),
-                ("panel_light", SurfaceForm::Panel, 2.0, SurfaceState::Idle, false, false, false, false, "", "Ready", "", MicState::Off),
-                ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume", MicState::Off),
+                ("orb_idle_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.4_f32),
+                ("orb_listening_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening, 1.15_f32),
+                ("orb_thinking_dark", SurfaceForm::Orb, 0.0, SurfaceState::Planning, true, false, false, false, "", "Planning", "", MicState::Thinking, 2.3_f32),
+                ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", "", MicState::Off, 3.1_f32),
+                ("pill_resting_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.0),
+                ("pill_listening_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening, 0.0),
+                ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", "", MicState::Off, 0.0),
+                ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", "", MicState::Off, 0.0),
+                ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?", MicState::Off, 0.0),
+                ("panel_dark", SurfaceForm::Panel, 2.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.0),
+                ("panel_light", SurfaceForm::Panel, 2.0, SurfaceState::Idle, false, false, false, false, "", "Ready", "", MicState::Off, 0.0),
+                ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume", MicState::Off, 0.0),
             ];
 
-            for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail, mic_state) in cases {
+            for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail, mic_state, orb_time) in cases {
                 let inp = RenderInput {
                     s,
                     orb_lx: PAD * s,
@@ -3286,6 +3599,7 @@ mod win32_impl {
                     status_title: st_title,
                     status_detail: st_detail,
                     recents: &recents,
+                    orb_time,
                 };
                 let hits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &inp);
                 match form {

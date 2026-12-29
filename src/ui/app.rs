@@ -798,38 +798,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     ui.set_app_notes(ModelRc::new(VecModel::from(build_app_note_rows(
         &app_notes_store.borrow(),
     ))));
-    let build_stt_rows = |active_id: &str,
-                          downloading: Option<(&str, u8)>|
-     -> Vec<crate::ui::LocalSttRow> {
-        crate::ui::stt_models::LOCAL_STT_MODELS
-            .iter()
-            .map(|m| {
-                let state = if downloading.is_some_and(|(id, _)| id == m.id) {
-                    crate::ui::stt_models::SttInstallState::Downloading(
-                        downloading.unwrap().1,
-                    )
-                } else {
-                    crate::ui::stt_models::check_installed(m)
-                };
-                let is_ready = matches!(state, crate::ui::stt_models::SttInstallState::Ready);
-                let (is_downloading, progress_pct) = match state {
-                    crate::ui::stt_models::SttInstallState::Downloading(p) => (true, p as i32),
-                    _ => (false, 0),
-                };
-                crate::ui::LocalSttRow {
-                    id: m.id.into(),
-                    name: m.name.into(),
-                    size_label: m.size_label.into(),
-                    note: m.note.into(),
-                    recommended: m.recommended,
-                    state_label: state.label().into(),
-                    is_ready,
-                    is_downloading,
-                    progress_pct,
-                    active: is_ready && active_id == m.id,
-                }
-            })
-            .collect()
+    let build_stt_rows = |active_id: &str, downloading: Option<(&str, u8)>| -> Vec<crate::ui::LocalSttRow> {
+        build_local_stt_rows(active_id, downloading)
     };
     {
         let p = prefs.lock().unwrap();
@@ -3364,14 +3334,26 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let (listener, pending, auth_url) =
                         auth_t.start_sign_in(existing_id.as_deref()).await?;
                     // Never log `auth_url` (may contain `id_token_hint`).
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        let _ = std::process::Command::new("rundll32.exe")
-                            .args(["url.dll,FileProtocolHandler", &auth_url])
-                            .creation_flags(0x0800_0000)
-                            .spawn();
-                    }
+                    open_url_in_default_browser(&auth_url).map_err(|e| {
+                        let copied = copy_utf8_to_clipboard(&auth_url);
+                        let hint = if copied {
+                            " Sign-in link copied to your clipboard — paste it into your browser to continue."
+                        } else {
+                            ""
+                        };
+                        crate::models::siwc_auth::SiwcError::Callback(format!(
+                            "Could not open your browser ({e}).{hint}"
+                        ))
+                    })?;
+                    let w_opened = w.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(u) = w_opened.upgrade() {
+                            u.set_siwc_status_text(
+                                "Browser opened — complete sign-in on OpenAI's page, then return here."
+                                    .into(),
+                            );
+                        }
+                    });
                     let summary = auth_t
                         .complete_sign_in(listener, &pending, Duration::from_secs(180))
                         .await?;
@@ -3503,19 +3485,17 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
         });
     }
-    ui.on_siwc_open_usage(move || {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("rundll32.exe")
-                .args([
-                    "url.dll,FileProtocolHandler",
-                    crate::models::siwc_auth::USAGE_SETTINGS_URL,
-                ])
-                .creation_flags(0x0800_0000)
-                .spawn();
-        }
-    });
+    {
+        let ui_w = ui.as_weak();
+        ui.on_siwc_open_usage(move || {
+            if let Err(e) =
+                open_url_in_default_browser(crate::models::siwc_auth::USAGE_SETTINGS_URL)
+                && let Some(u) = ui_w.upgrade()
+            {
+                u.set_siwc_status_text(format!("Could not open usage page ({e}).").into());
+            }
+        });
+    }
 
     // ChatGPT / Codex CLI login plan
     {
@@ -3903,33 +3883,35 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
     {
+        let pr = prefs.clone();
         let ui_w = ui.as_weak();
         ui.on_test_voice_reply(move || {
+            let (engine, rate_pct) = {
+                let p = pr.lock().unwrap();
+                (p.tts_engine.clone(), p.tts_rate_pct as i32)
+            };
             let w = ui_w.clone();
-            thread::spawn(move || {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let ok = std::process::Command::new("powershell.exe")
-                        .args([
-                            "-NoProfile",
-                            "-Command",
-                            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak('Aries voice output is working.')",
-                        ])
-                        .creation_flags(0x0800_0000)
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    let msg = if ok {
-                        "Played test reply via Windows Speech."
+            if let Some(u) = ui_w.upgrade() {
+                u.set_stt_feedback(
+                    if engine == "openai" {
+                        "Generating OpenAI test speech…"
                     } else {
-                        "Could not play test reply."
-                    };
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(u) = w.upgrade() {
-                            u.set_stt_feedback(msg.into());
-                        }
-                    });
-                }
+                        "Playing local Windows Speech test…"
+                    }
+                    .into(),
+                );
+            }
+            thread::spawn(move || {
+                let msg = if engine == "openai" {
+                    play_openai_tts_test(rate_pct)
+                } else {
+                    play_windows_tts_test(rate_pct)
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_stt_feedback(msg.into());
+                    }
+                });
             });
         });
     }
@@ -3959,37 +3941,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         let w_p = w_prog.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(u) = w_p.upgrade() {
-                                let rows: Vec<crate::ui::LocalSttRow> =
-                                    crate::ui::stt_models::LOCAL_STT_MODELS
-                                        .iter()
-                                        .map(|m| {
-                                            let is_dl = m.id == id_p;
-                                            let ready = matches!(
-                                                crate::ui::stt_models::check_installed(m),
-                                                crate::ui::stt_models::SttInstallState::Ready
-                                            );
-                                            crate::ui::LocalSttRow {
-                                                id: m.id.into(),
-                                                name: m.name.into(),
-                                                size_label: m.size_label.into(),
-                                                note: m.note.into(),
-                                                recommended: m.recommended,
-                                                state_label: if is_dl {
-                                                    format!("Downloading {pct}%")
-                                                } else if ready {
-                                                    "Installed".into()
-                                                } else {
-                                                    "Not downloaded".into()
-                                                }
-                                                .into(),
-                                                is_ready: ready,
-                                                is_downloading: is_dl,
-                                                progress_pct: if is_dl { pct as i32 } else { 0 },
-                                                active: false,
-                                            }
-                                        })
-                                        .collect();
-                                u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+                                u.set_local_stt_models(ModelRc::new(VecModel::from(
+                                    build_local_stt_rows("", Some((&id_p, pct))),
+                                )));
                             }
                         });
                     },
@@ -4012,29 +3966,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = w.upgrade() {
                         u.set_stt_feedback(msg.into());
-                        let rows: Vec<crate::ui::LocalSttRow> =
-                            crate::ui::stt_models::LOCAL_STT_MODELS
-                                .iter()
-                                .map(|m| {
-                                    let ready = matches!(
-                                        crate::ui::stt_models::check_installed(m),
-                                        crate::ui::stt_models::SttInstallState::Ready
-                                    );
-                                    crate::ui::LocalSttRow {
-                                        id: m.id.into(),
-                                        name: m.name.into(),
-                                        size_label: m.size_label.into(),
-                                        note: m.note.into(),
-                                        recommended: m.recommended,
-                                        state_label: if ready { "Installed" } else { "Not downloaded" }.into(),
-                                        is_ready: ready,
-                                        is_downloading: false,
-                                        progress_pct: 0,
-                                        active: ready && m.id == active_after,
-                                    }
-                                })
-                                .collect();
-                        u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+                        u.set_local_stt_models(ModelRc::new(VecModel::from(
+                            build_local_stt_rows(&active_after, None),
+                        )));
                     }
                 });
             });
@@ -4061,28 +3995,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             if let Some(u) = ui_w.upgrade() {
                 u.set_voice_stays_local(!id_s.is_empty());
                 u.set_stt_feedback(format!("Selected local STT model: {id_s}").into());
-                let rows: Vec<crate::ui::LocalSttRow> = crate::ui::stt_models::LOCAL_STT_MODELS
-                    .iter()
-                    .map(|m| {
-                        let ready = matches!(
-                            crate::ui::stt_models::check_installed(m),
-                            crate::ui::stt_models::SttInstallState::Ready
-                        );
-                        crate::ui::LocalSttRow {
-                            id: m.id.into(),
-                            name: m.name.into(),
-                            size_label: m.size_label.into(),
-                            note: m.note.into(),
-                            recommended: m.recommended,
-                            state_label: if ready { "Installed" } else { "Not downloaded" }.into(),
-                            is_ready: ready,
-                            is_downloading: false,
-                            progress_pct: 0,
-                            active: ready && m.id == id_s,
-                        }
-                    })
-                    .collect();
-                u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+                u.set_local_stt_models(ModelRc::new(VecModel::from(
+                    build_local_stt_rows(&id_s, None),
+                )));
             }
         });
     }
@@ -4106,29 +4021,34 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let active_id = pr.lock().unwrap().local_stt_model.clone();
             if let Some(u) = ui_w.upgrade() {
                 u.set_stt_feedback(msg.into());
-                let rows: Vec<crate::ui::LocalSttRow> = crate::ui::stt_models::LOCAL_STT_MODELS
-                    .iter()
-                    .map(|m| {
-                        let ready = matches!(
-                            crate::ui::stt_models::check_installed(m),
-                            crate::ui::stt_models::SttInstallState::Ready
-                        );
-                        crate::ui::LocalSttRow {
-                            id: m.id.into(),
-                            name: m.name.into(),
-                            size_label: m.size_label.into(),
-                            note: m.note.into(),
-                            recommended: m.recommended,
-                            state_label: if ready { "Installed" } else { "Not downloaded" }.into(),
-                            is_ready: ready,
-                            is_downloading: false,
-                            progress_pct: 0,
-                            active: ready && m.id == active_id,
-                        }
-                    })
-                    .collect();
-                u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+                u.set_local_stt_models(ModelRc::new(VecModel::from(
+                    build_local_stt_rows(&active_id, None),
+                )));
             }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let ui_w = ui.as_weak();
+        ui.on_scan_stt_models(move || {
+            let active_id = pr.lock().unwrap().local_stt_model.clone();
+            let w = ui_w.clone();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_stt_feedback("Scanning local model folders and caches…".into());
+            }
+            thread::spawn(move || {
+                let (_ok, stt_msg) = crate::ui::stt_models::detect_python_stt_runtime();
+                let summary = summarize_local_stt_scan();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_stt_runtime_status(stt_msg.into());
+                        u.set_stt_feedback(summary.into());
+                        u.set_local_stt_models(ModelRc::new(VecModel::from(
+                            build_local_stt_rows(&active_id, None),
+                        )));
+                    }
+                });
+            });
         });
     }
 
@@ -4417,10 +4337,334 @@ pub(crate) fn map_bridge_status_to_mic_state(state: &str) -> super::state::MicSt
     }
 }
 
+fn build_local_stt_rows(
+    active_id: &str,
+    downloading: Option<(&str, u8)>,
+) -> Vec<crate::ui::LocalSttRow> {
+    crate::ui::stt_models::LOCAL_STT_MODELS
+        .iter()
+        .map(|m| {
+            let state = if let Some((_, pct)) = downloading.filter(|(id, _)| *id == m.id) {
+                crate::ui::stt_models::SttInstallState::Downloading(pct)
+            } else {
+                crate::ui::stt_models::check_installed(m)
+            };
+            let is_ready = matches!(state, crate::ui::stt_models::SttInstallState::Ready);
+            let is_partial = matches!(state, crate::ui::stt_models::SttInstallState::Partial(_));
+            let (is_downloading, progress_pct) = match state {
+                crate::ui::stt_models::SttInstallState::Downloading(p) => (true, p as i32),
+                _ => (false, 0),
+            };
+            crate::ui::LocalSttRow {
+                id: m.id.into(),
+                name: m.name.into(),
+                size_label: m.size_label.into(),
+                note: m.note.into(),
+                recommended: m.recommended,
+                state_label: state.label().into(),
+                is_ready,
+                is_partial,
+                is_downloading,
+                progress_pct,
+                active: is_ready && active_id == m.id,
+            }
+        })
+        .collect()
+}
+
+fn summarize_local_stt_scan() -> String {
+    let mut ready = 0usize;
+    let mut partials: Vec<String> = Vec::new();
+    for m in crate::ui::stt_models::LOCAL_STT_MODELS {
+        match crate::ui::stt_models::check_installed(m) {
+            crate::ui::stt_models::SttInstallState::Ready => ready += 1,
+            crate::ui::stt_models::SttInstallState::Partial(bytes) => {
+                let mb = (bytes / (1024 * 1024)).max(1);
+                partials.push(format!("{} ({mb} MB)", m.name));
+            }
+            _ => {}
+        }
+    }
+    if ready == 0 && partials.is_empty() {
+        "Scan complete — no local speech models found yet.".into()
+    } else if partials.is_empty() {
+        format!("Scan complete — {ready} installed model(s) ready.")
+    } else {
+        format!(
+            "Scan complete — {ready} ready; partial download(s): {} — click Resume.",
+            partials.join(", ")
+        )
+    }
+}
+
+fn validate_browser_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.contains('\0') {
+        return Err("invalid URL".into());
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("unsupported URL scheme".into());
+    }
+    Ok(())
+}
+
+fn copy_utf8_to_clipboard(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let Ok(mut child) = Command::new("clip.exe")
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child.wait().is_ok_and(|s| s.success())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
+/// Launch `url` in the system default browser without exposing `url` in logs or errors.
+fn open_url_in_default_browser(url: &str) -> Result<(), String> {
+    validate_browser_url(url)?;
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain([0]).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if ret <= 32 {
+            return Err(format!("ShellExecuteW error code {ret}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(url)
+            .status()
+            .map_err(|e| format!("launcher error: {e}"))?;
+        if !status.success() {
+            return Err(format!("launcher exited with {status}"));
+        }
+        Ok(())
+    }
+}
+
+fn tts_rate_from_pct(rate_pct: i32) -> (i32, f32) {
+    // Map UI slider percentage (-50..=100, default 0) to:
+    // - Windows System.Speech Rate (-10..=10)
+    // - OpenAI speech speed (0.25..=4.0, default 1.0)
+    let clamped = rate_pct.clamp(-50, 100);
+    let win_rate = ((clamped as f32) / 10.0).round().clamp(-10.0, 10.0) as i32;
+    let openai_speed = (1.0 + clamped as f32 / 100.0).clamp(0.5, 2.0);
+    (win_rate, openai_speed)
+}
+
+fn play_windows_tts_test(rate_pct: i32) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let (win_rate, _) = tts_rate_from_pct(rate_pct);
+        let script = format!(
+            "try {{ \
+                Add-Type -AssemblyName System.Speech -ErrorAction Stop; \
+                $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+                $s.SetOutputToDefaultAudioDevice(); \
+                $s.Rate = {win_rate}; \
+                $s.Speak('Aries speech output is working.'); \
+                $s.Dispose(); \
+                Write-Output 'System.Speech' \
+            }} catch {{ \
+                try {{ \
+                    $v = New-Object -ComObject SAPI.SpVoice; \
+                    $v.Rate = {win_rate}; \
+                    $v.Speak('Aries speech output is working.') | Out-Null; \
+                    Write-Output 'SAPI.SpVoice' \
+                }} catch {{ \
+                    [Console]::Error.WriteLine($_.Exception.Message); \
+                    exit 1 \
+                }} \
+            }}"
+        );
+        match Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let backend = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let label = if backend.is_empty() {
+                    "Windows Speech"
+                } else {
+                    backend.as_str()
+                };
+                format!("Played local test reply via {label}.")
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let short = if err.is_empty() {
+                    format!("exit code {:?}", out.status.code())
+                } else {
+                    err.chars().take(180).collect()
+                };
+                format!("Could not play local test reply: {short}")
+            }
+            Err(e) => format!("Could not launch PowerShell for speech test: {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = rate_pct;
+        "Local Windows Speech test is only available on Windows.".into()
+    }
+}
+
+fn play_openai_tts_test(rate_pct: i32) -> String {
+    let store = CredManStore::default();
+    let secret = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(crate::config::credentials::SecretValue::new)
+        .or_else(|| store.lookup("OPENAI_API_KEY").ok().flatten());
+    let Some(secret) = secret.filter(|s| !s.expose().trim().is_empty()) else {
+        return "No OpenAI API key saved yet. Add OPENAI_API_KEY under Models → API Keys, or switch to On this PC."
+            .into();
+    };
+    let (_, speed) = tts_rate_from_pct(rate_pct);
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return "Could not start HTTP runtime for OpenAI speech test.".into();
+    };
+    let bytes_res = rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        let resp = client
+            .post("https://api.openai.com/v1/audio/speech")
+            .bearer_auth(secret.expose().trim())
+            .json(&serde_json::json!({
+                "model": "gpt-4o-mini-tts",
+                "voice": "alloy",
+                "input": "Aries OpenAI speech output is working.",
+                "response_format": "wav",
+                "speed": speed,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Network error reaching OpenAI TTS: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string))
+                .unwrap_or_else(|| body.chars().take(160).collect());
+            return Err(format!("OpenAI TTS returned HTTP {}: {detail}", status.as_u16()));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("Failed reading OpenAI audio stream: {e}"))
+    });
+    let wav_bytes = match bytes_res {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => return "OpenAI TTS returned an empty audio file.".into(),
+        Err(msg) => return msg,
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        let tmp = std::env::temp_dir().join(format!(
+            "aries-tts-test-{}.wav",
+            std::process::id()
+        ));
+        if let Err(e) = std::fs::write(&tmp, &wav_bytes) {
+            return format!("Could not write temporary WAV file: {e}");
+        }
+        let escaped = tmp.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "try {{ $p = New-Object System.Media.SoundPlayer('{escaped}'); $p.PlaySync(); $p.Dispose() }} \
+             catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+        );
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output();
+        let _ = std::fs::remove_file(&tmp);
+        match out {
+            Ok(o) if o.status.success() => "Played OpenAI test reply (gpt-4o-mini-tts).".into(),
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                let short: String = if err.is_empty() {
+                    format!("exit code {:?}", o.status.code())
+                } else {
+                    err.chars().take(180).collect()
+                };
+                format!("OpenAI audio downloaded, but playback failed: {short}")
+            }
+            Err(e) => format!("OpenAI audio downloaded, but could not launch player: {e}"),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wav_bytes;
+        "OpenAI TTS playback test is only available on Windows.".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::permission::ModeSwitchError;
+
+    #[test]
+    fn browser_url_validator_allows_only_http_schemes() {
+        assert!(validate_browser_url("https://auth.openai.com/api/accounts/authorize").is_ok());
+        assert!(validate_browser_url("http://127.0.0.1:41234/auth/callback").is_ok());
+        assert!(validate_browser_url("").is_err());
+        assert!(validate_browser_url("javascript:alert(1)").is_err());
+        assert!(validate_browser_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_browser_url("https://example.com/\0bad").is_err());
+    }
+
+    #[test]
+    fn tts_rate_mapping_clamps_safely() {
+        assert_eq!(tts_rate_from_pct(0), (0, 1.0));
+        assert_eq!(tts_rate_from_pct(-100), (-5, 0.5));
+        assert_eq!(tts_rate_from_pct(200), (10, 2.0));
+    }
 
     #[test]
     fn ui_full_mode_token_requires_physical_input_and_warning() {

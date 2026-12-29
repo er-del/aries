@@ -63,6 +63,7 @@ export struct LocalSttRow {
     recommended: bool,
     state-label: string,
     is-ready: bool,
+    is-partial: bool,
     is-downloading: bool,
     progress-pct: int,
     active: bool,
@@ -665,6 +666,7 @@ export component MainWindow inherits Window {
     callback cancel-stt-download();
     callback use-stt-model(string);
     callback remove-stt-model(string);
+    callback scan-stt-models();
     callback save-hotkeys(string, string);
     callback reset-hotkeys();
     callback open-data-folder();
@@ -1082,7 +1084,7 @@ export component MainWindow inherits Window {
                                     padding: 2px;
                                     spacing: 2px;
                                     SegItem {
-                                        label: "Dry-run";
+                                        label: "Preview";
                                         selected: root.execution-style == "dry-run";
                                         clicked => { root.set-execution-style("dry-run"); }
                                     }
@@ -1113,7 +1115,7 @@ export component MainWindow inherits Window {
 
                             Text {
                                 text: root.execution-style == "dry-run"
-                                    ? "Shows what Aries would do. Nothing is clicked or typed."
+                                    ? "Preview only — shows what Aries would do without clicking or typing."
                                     : (root.execution-style == "background"
                                         ? "Works inside the target app while you keep working. Ask-first confirmations stay active."
                                         : (root.execution-style == "drive"
@@ -1431,7 +1433,7 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                     }
                                     Btn {
-                                        label: "Replay in Dry-run";
+                                        label: "Replay preview";
                                         btn-height: 22px;
                                         clicked => { root.replay-task(row.request); }
                                     }
@@ -1597,7 +1599,10 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 10px;
-                            SectionTitle { text: "SPEECH TO TEXT (ON-DEVICE OR CLOUD)"; }
+                            HorizontalLayout {
+                                SectionTitle { text: "SPEECH TO TEXT (ON-DEVICE OR CLOUD)"; horizontal-stretch: 1; }
+                                Btn { label: "Scan again"; btn-height: 24px; clicked => { root.scan-stt-models(); } }
+                            }
                             SettingRow {
                                 title: "Voice stays on this PC";
                                 subtitle: "Transcribe locally instead of streaming audio to the cloud.";
@@ -1618,42 +1623,51 @@ export component MainWindow inherits Window {
 
                             // Local STT downloader rows (Parakeet v3, Canary, Whisper Small, Whisper Turbo)
                             for m in root.local-stt-models: Rectangle {
-                                height: 52px;
+                                min-height: 64px;
                                 border-radius: Theme.radius-sm;
                                 background: Theme.surface-subtle;
                                 border-width: 1px;
-                                border-color: m.active ? Theme.accent : Theme.border-subtle;
+                                border-color: m.active ? Theme.accent : (m.is-partial ? Theme.warn-fg : Theme.border-subtle);
                                 HorizontalLayout {
-                                    padding: 10px;
-                                    spacing: 10px;
+                                    padding: 12px;
+                                    spacing: 12px;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
-                                        spacing: 2px;
+                                        spacing: 4px;
                                         alignment: center;
                                         HorizontalLayout {
-                                            spacing: 6px;
+                                            spacing: 8px;
                                             alignment: start;
                                             Text { text: m.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
                                             PillBadge { label: m.recommended ? ("Recommended · " + m.size-label) : m.size-label; }
                                             if (m.active): PillBadge { label: "In use"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                            if (!m.active && m.is-partial): PillBadge { label: "Partial"; bg: Theme.warn-bg; fg: Theme.warn-fg; outline: transparent; }
                                             Rectangle { horizontal-stretch: 1; }
                                         }
-                                        Text { text: m.is-downloading ? m.state-label : m.note; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                        Text {
+                                            text: (m.is-downloading || m.is-partial || m.is-ready) ? m.state-label : m.note;
+                                            color: m.is-partial ? Theme.warn-fg : Theme.text-muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
                                     }
-                                    if (m.is-downloading): HorizontalLayout {
-                                        spacing: 6px;
-                                        Btn { label: "Cancel"; btn-height: 24px; clicked => { root.cancel-stt-download(); } }
-                                    }
-                                    if (!m.is-downloading && m.is-ready): HorizontalLayout {
-                                        spacing: 6px;
-                                        if (!m.active): Btn { label: "Use"; primary: true; btn-height: 24px; clicked => { root.use-stt-model(m.id); } }
-                                        Btn { label: "Remove"; btn-height: 24px; clicked => { root.remove-stt-model(m.id); } }
-                                    }
-                                    if (!m.is-downloading && !m.is-ready): Btn {
-                                        label: "Download";
-                                        primary: m.recommended;
-                                        btn-height: 24px;
-                                        clicked => { root.download-stt-model(m.id); }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        if (m.is-downloading): HorizontalLayout {
+                                            spacing: 6px;
+                                            Btn { label: "Cancel"; btn-height: 26px; clicked => { root.cancel-stt-download(); } }
+                                        }
+                                        if (!m.is-downloading && m.is-ready): HorizontalLayout {
+                                            spacing: 6px;
+                                            if (!m.active): Btn { label: "Use"; primary: true; btn-height: 26px; clicked => { root.use-stt-model(m.id); } }
+                                            Btn { label: "Remove"; btn-height: 26px; clicked => { root.remove-stt-model(m.id); } }
+                                        }
+                                        if (!m.is-downloading && !m.is-ready): Btn {
+                                            label: m.is-partial ? "Resume" : "Download";
+                                            primary: m.is-partial || m.recommended;
+                                            btn-height: 26px;
+                                            clicked => { root.download-stt-model(m.id); }
+                                        }
                                     }
                                 }
                             }
@@ -1672,12 +1686,14 @@ export component MainWindow inherits Window {
                             }
                             SettingRow {
                                 title: "Voice engine";
-                                subtitle: "Windows on-device speech or OpenAI cloud TTS.";
+                                subtitle: root.tts-engine == "openai"
+                                    ? "OpenAI gpt-4o-mini-tts (needs OPENAI_API_KEY in Models → API Keys)."
+                                    : "Windows System.Speech on your default audio output device.";
                                 HorizontalLayout {
                                     spacing: 6px;
-                                    Btn { label: "On this PC"; primary: root.tts-engine == "system"; btn-height: 24px; clicked => { root.set-tts-engine("system"); } }
-                                    Btn { label: "OpenAI"; primary: root.tts-engine == "openai"; btn-height: 24px; clicked => { root.set-tts-engine("openai"); } }
-                                    Btn { label: "Test"; btn-height: 24px; clicked => { root.test-voice-reply(); } }
+                                    Btn { label: "On this PC"; primary: root.tts-engine == "system"; btn-height: 26px; clicked => { root.set-tts-engine("system"); } }
+                                    Btn { label: "OpenAI"; primary: root.tts-engine == "openai"; btn-height: 26px; clicked => { root.set-tts-engine("openai"); } }
+                                    Btn { label: "Test"; btn-height: 26px; clicked => { root.test-voice-reply(); } }
                                 }
                             }
                         }
@@ -1816,33 +1832,36 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                             for d in root.decider-providers: Rectangle {
-                                height: 42px;
+                                min-height: 64px;
                                 border-radius: Theme.radius-sm;
                                 background: Theme.surface-subtle;
                                 border-width: 1px;
                                 border-color: d.active ? Theme.accent : Theme.border-subtle;
                                 HorizontalLayout {
-                                    padding: 8px;
-                                    spacing: 8px;
+                                    padding: 12px;
+                                    spacing: 12px;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         alignment: center;
-                                        spacing: 1px;
+                                        spacing: 4px;
                                         HorizontalLayout {
-                                            spacing: 6px;
+                                            spacing: 8px;
                                             alignment: start;
-                                            Text { text: d.name; color: Theme.text-primary; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                            Text { text: d.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
                                             if (d.free-tier): PillBadge { label: "Free"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
                                             if (d.is-local): PillBadge { label: "Local"; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
                                             Rectangle { horizontal-stretch: 1; }
                                         }
-                                        Text { text: d.note; color: Theme.text-muted; font-size: 10.5px; overflow: elide; }
+                                        Text { text: d.note; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
                                     }
-                                    Btn {
-                                        label: d.active ? "Active" : "Use";
-                                        primary: d.active;
-                                        btn-height: 24px;
-                                        clicked => { root.select-decider(d.id); }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Btn {
+                                            label: d.active ? "Active" : "Use";
+                                            primary: d.active;
+                                            btn-height: 26px;
+                                            clicked => { root.select-decider(d.id); }
+                                        }
                                     }
                                 }
                             }
@@ -1943,29 +1962,35 @@ export component MainWindow inherits Window {
                     Card {
                         VerticalLayout {
                             padding: 14px;
-                            spacing: 6px;
+                            spacing: 8px;
                             SectionTitle { text: "PRIMARY PROVIDERS"; }
                             for p in root.providers: Rectangle {
-                                height: 42px;
+                                min-height: 62px;
                                 border-radius: Theme.radius-sm;
                                 background: Theme.surface-subtle;
                                 border-width: 1px;
                                 border-color: p.active ? Theme.accent : Theme.border-subtle;
                                 HorizontalLayout {
-                                    padding: 8px;
-                                    spacing: 8px;
+                                    padding: 12px;
+                                    spacing: 12px;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
                                         alignment: center;
+                                        spacing: 4px;
                                         HorizontalLayout {
-                                            spacing: 6px;
-                                            Text { text: p.name; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text { text: p.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
                                             PillBadge { label: p.is-local ? "Local" : "Hosted"; bg: p.is-local ? Theme.info-bg : Theme.surface-elevated; fg: p.is-local ? Theme.info-fg : Theme.text-secondary; outline: transparent; }
                                             if (p.key-configured): PillBadge { label: "Key saved"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
-                                        Text { text: p.default-model; color: Theme.text-muted; font-size: 10.5px; }
+                                        Text { text: p.default-model; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
                                     }
-                                    Btn { label: p.active ? "Active" : "Select"; primary: p.active; btn-height: 24px; clicked => { root.select-provider(p.id); } }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Btn { label: p.active ? "Active" : "Select"; primary: p.active; btn-height: 26px; clicked => { root.select-provider(p.id); } }
+                                    }
                                 }
                             }
                         }

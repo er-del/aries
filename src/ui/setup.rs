@@ -220,13 +220,15 @@ mod tests {
         std::fs::create_dir_all(&out_dir).unwrap();
 
         for (slug, step, dark) in [
-            ("welcome_light", 0, false),
-            ("provider_light", 1, false),
+            ("welcome_dark", 0, true),
+            ("provider_dark", 1, true),
+            ("key_dark", 2, true),
             ("dry_run_dark", 4, true),
             ("consent_light", 5, false),
+            ("hotkeys_dark", 6, true),
         ] {
-            let lw = 640u32;
-            let lh = 460u32;
+            let lw = 660u32;
+            let lh = 492u32;
             w.set_size(slint::PhysicalSize::new(lw, lh));
             w.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
                 scale_factor: 1.0,

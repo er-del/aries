@@ -32,6 +32,10 @@ pub struct LocalSttModelSpec {
     /// Official direct download URL for the primary model archive/weights.
     pub download_url: &'static str,
     pub filename: &'static str,
+    /// Hugging Face hub cache folder name (`models--<org>--<repo>`) for auto-discovery.
+    pub hf_cache_dir: &'static str,
+    /// Optional legacy `~/.cache/whisper/<file>` filename.
+    pub whisper_cache_file: Option<&'static str>,
 }
 
 pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
@@ -44,6 +48,8 @@ pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
         recommended: true,
         download_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
         filename: "encoder-model.int8.onnx",
+        hf_cache_dir: "models--istupakov--parakeet-tdt-0.6b-v3-onnx",
+        whisper_cache_file: None,
     },
     LocalSttModelSpec {
         id: "canary:180m-flash",
@@ -54,6 +60,8 @@ pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
         recommended: false,
         download_url: "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/main/encoder-model.int8.onnx",
         filename: "encoder-model.int8.onnx",
+        hf_cache_dir: "models--istupakov--canary-180m-flash-onnx",
+        whisper_cache_file: None,
     },
     LocalSttModelSpec {
         id: "whisper:small",
@@ -64,6 +72,8 @@ pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
         recommended: false,
         download_url: "https://huggingface.co/Systran/faster-whisper-small/resolve/main/model.bin",
         filename: "model.bin",
+        hf_cache_dir: "models--Systran--faster-whisper-small",
+        whisper_cache_file: Some("small.pt"),
     },
     LocalSttModelSpec {
         id: "whisper:turbo",
@@ -74,12 +84,15 @@ pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
         recommended: false,
         download_url: "https://huggingface.co/Systran/faster-whisper-large-v3-turbo/resolve/main/model.bin",
         filename: "model.bin",
+        hf_cache_dir: "models--Systran--faster-whisper-large-v3-turbo",
+        whisper_cache_file: Some("large-v3-turbo.pt"),
     },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SttInstallState {
     Missing,
+    Partial(u64),
     Downloading(u8),
     Ready,
     Failed(String),
@@ -89,6 +102,10 @@ impl SttInstallState {
     pub fn label(&self) -> String {
         match self {
             Self::Missing => "Not downloaded".into(),
+            Self::Partial(bytes) => {
+                let mb = (*bytes / (1024 * 1024)).max(1);
+                format!("Partial ({mb} MB) — click Resume")
+            }
             Self::Downloading(pct) => format!("Downloading {pct}%"),
             Self::Ready => "Installed".into(),
             Self::Failed(msg) => format!("Failed: {msg}"),
@@ -118,10 +135,54 @@ pub fn model_file(spec: &LocalSttModelSpec) -> PathBuf {
 
 pub fn check_installed(spec: &LocalSttModelSpec) -> SttInstallState {
     let path = model_file(spec);
-    match fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() > 1024 => SttInstallState::Ready,
-        _ => SttInstallState::Missing,
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.is_file()
+        && meta.len() > 1024
+    {
+        return SttInstallState::Ready;
     }
+    // Check standard Hugging Face Hub cache (`~/.cache/huggingface/hub/models--...`).
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        let hf_snaps = home
+            .join(".cache")
+            .join("huggingface")
+            .join("hub")
+            .join(spec.hf_cache_dir)
+            .join("snapshots");
+        if let Ok(entries) = fs::read_dir(hf_snaps) {
+            for ent in entries.flatten() {
+                let candidate = ent.path().join(spec.filename);
+                if let Ok(meta) = fs::metadata(candidate)
+                    && meta.is_file()
+                    && meta.len() > 1024
+                {
+                    return SttInstallState::Ready;
+                }
+            }
+        }
+        // Check legacy OpenAI Whisper cache (`~/.cache/whisper/*.pt`).
+        if let Some(wf) = spec.whisper_cache_file {
+            let legacy = home.join(".cache").join("whisper").join(wf);
+            if let Ok(meta) = fs::metadata(legacy)
+                && meta.is_file()
+                && meta.len() > 1024
+            {
+                return SttInstallState::Ready;
+            }
+        }
+    }
+    // Surface partial downloads honestly so the user knows it can resume.
+    let part = model_dir(spec).join(format!("{}.part", spec.filename));
+    if let Ok(meta) = fs::metadata(part)
+        && meta.is_file()
+        && meta.len() > 0
+    {
+        return SttInstallState::Partial(meta.len());
+    }
+    SttInstallState::Missing
 }
 
 /// Remove a downloaded model directory cleanly.
@@ -201,23 +262,40 @@ where
             .user_agent("Aries/0.1 (local-stt-downloader)")
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
-        let resp = client
-            .get(spec.download_url)
+        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let mut req = client.get(spec.download_url);
+        if existing_len > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Download failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Server returned HTTP {}", resp.status().as_u16()));
+        let status = resp.status();
+        let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        if !status.is_success() && !resumed {
+            return Err(format!("Server returned HTTP {}", status.as_u16()));
         }
-        let total = resp.content_length().unwrap_or(0);
-        let mut file =
-            fs::File::create(&part_path).map_err(|e| format!("Could not create temp file: {e}"))?;
-        let mut downloaded: u64 = 0;
+        let start_offset = if resumed { existing_len } else { 0 };
+        let total = resp
+            .content_length()
+            .map(|c| c.saturating_add(start_offset))
+            .unwrap_or(0);
+        let mut file = if resumed {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_path)
+                .map_err(|e| format!("Could not open temp file to resume: {e}"))?
+        } else {
+            fs::File::create(&part_path).map_err(|e| format!("Could not create temp file: {e}"))?
+        };
+        let mut downloaded: u64 = start_offset;
         let mut last_pct: u8 = 255;
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             if cancel.load(Ordering::Acquire) {
-                return Err("Cancelled".into());
+                return Err("Cancelled (partial file kept for resume)".into());
             }
             let bytes = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
             file.write_all(&bytes)
@@ -238,9 +316,7 @@ where
         Ok::<PathBuf, String>(final_path)
     });
 
-    if result.is_err() {
-        let _ = fs::remove_file(&part_path);
-    }
+    // Keep `.part` on interruption/cancel so the next click resumes instead of losing progress.
     result
 }
 
@@ -265,5 +341,19 @@ mod tests {
             ]
         );
         assert!(find_spec("parakeet:v3").unwrap().recommended);
+    }
+
+    #[test]
+    fn partial_state_label_reports_megabytes_for_resume() {
+        assert_eq!(
+            SttInstallState::Partial(282_270_352).label(),
+            "Partial (269 MB) — click Resume"
+        );
+        assert_eq!(
+            SttInstallState::Partial(512).label(),
+            "Partial (1 MB) — click Resume"
+        );
+        assert_eq!(SttInstallState::Missing.label(), "Not downloaded");
+        assert_eq!(SttInstallState::Ready.label(), "Installed");
     }
 }

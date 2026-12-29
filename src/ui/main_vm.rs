@@ -373,6 +373,7 @@ mod tests {
                         recommended: m.recommended,
                         state_label: "Not downloaded".into(),
                         is_ready: false,
+                        is_partial: false,
                         is_downloading: false,
                         progress_pct: 0,
                         active: false,
