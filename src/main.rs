@@ -1116,6 +1116,13 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         return doctor::run(&app, all_routes, auth, cli.json, hud).await;
     }
     if matches!(cli.command, Some(Command::Ui)) {
+        #[cfg(windows)]
+        unsafe {
+            // Detach the auto-allocated console window when launching the GUI directly
+            // (so no empty background terminal stays open behind the main menu).
+            // CLI subcommands keep their console stdout/stderr untouched.
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
         return aries::ui::app::launch_desktop_ui();
     }
     match cli.command {

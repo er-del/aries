@@ -14,9 +14,14 @@ pub fn format_run_command(exe_path: &str) -> String {
 }
 
 #[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
 pub fn is_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
     let Ok(out) = std::process::Command::new("reg")
         .args(["query", RUN_KEY_PATH, "/v", RUN_VALUE_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
         return false;
@@ -31,9 +36,11 @@ pub fn is_enabled() -> bool {
 
 #[cfg(windows)]
 pub fn set_enabled(enable: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
     if !enable {
         let out = std::process::Command::new("reg")
             .args(["delete", RUN_KEY_PATH, "/v", RUN_VALUE_NAME, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Could not update Windows startup setting: {e}"))?;
         // Missing value is already disabled.
@@ -62,6 +69,7 @@ pub fn set_enabled(enable: bool) -> Result<(), String> {
             &cmd,
             "/f",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Could not update Windows startup setting: {e}"))?;
     if out.status.success() {

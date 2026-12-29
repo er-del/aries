@@ -713,3 +713,26 @@ Phase 5: Context and Smarts (start in a new conversation).
 
 ### Next step
 Live Verification Gate (with user go-ahead before touching the real desktop): run the 5 baseline tasks, 5-app cursor matrix, and voice barge-in/echo/noise check.
+
+## Freefall-Inspired Main Menu Redesign, Helper Decision Model & Terminal Fix — DONE
+
+### Done
+- **Background terminal fix:** Detached auto-allocated console window via `FreeConsole()` on `Command::Ui` in [src/main.rs](src/main.rs) (keeping CLI stdout/stderr intact), replaced `cmd /C start ""` in [src/daemon/server.rs](src/daemon/server.rs) with direct spawn + `CREATE_NO_WINDOW`, and added `CREATE_NO_WINDOW` to `reg` calls in [src/ui/launch_at_login.rs](src/ui/launch_at_login.rs).
+- **Pill expand button removed:** Removed `hit_expand` / `ex_x` / `draw_icon_expand` in [src/ui/surface_win32.rs](src/ui/surface_win32.rs), keeping `hit_collapse` (minimize-to-Orb) and leaving everything else on the Pill & Orb untouched.
+- **Redesigned Main Menu (`780×560`):** Replaced the old Aries tab strip in [ui/main_window.slint](ui/main_window.slint) with Freefall's clean sidebar + workspace layout using Aries's official logo ([assets/aries.svg](assets/aries.svg)) and matte obsidian `Theme.*` tokens: `Ask` (inline mic bar, Live toggle, 4-way `Dry-run | Background | Drive (Full) | Guide` bar with Drive strictly gated by Safety + `physical_gate`, Answer/Now/Recent/Reminders cards, physical-input voice consent card), `History` (search, filters, 6-clock breakdown bars `See/Send/Think/Act/App/Check/Waited`, Replay in Dry-run, Copy log, CSV export), and 7 Settings panes (`General`, `Voice`, `Models`, `Safety`, `Shortcuts`, `Privacy`, `About`). Custom dark-mode `LineEdit`, `TextEdit`, and toggle `CheckBox` components replace light-gray defaults.
+- **Helper / Decision model wiring:** Added Google Gemini Decisions API wire adapter ([src/models/wire/gemini_decisions.rs](src/models/wire/gemini_decisions.rs), `gemini-decision-2` / `gemini-decision-1` via `GEMINI_API_KEY` + `x-goog-api-key`), added `WireProtocol::GeminiDecisions` + `"jev"`/`"typesafe"` (`SystemOne`) routing in [src/models/catalog.rs](src/models/catalog.rs), [src/models/decider/mod.rs](src/models/decider/mod.rs), [src/models/motor/vision.rs](src/models/motor/vision.rs), and [src/models/routing.rs](src/models/routing.rs), plus `[decision_providers.*]` in [config/models.toml](config/models.toml) (Local default, Gemini Decision, TypeSafe JEV direct, JEV via OpenRouter `typesafe/jev-1.14`, Ollama, OpenAI Decisions, Custom Endpoint, Disabled).
+- **ChatGPT / Codex CLI login detection:** Added [src/ui/codex_plan.rs](src/ui/codex_plan.rs) (runs only `codex login status` with `CREATE_NO_WINDOW`, never reads credential files, supports `codex login`, default model `gpt-6-luna`).
+- **Local STT model downloader:** Added [src/ui/stt_models.rs](src/ui/stt_models.rs) (`Parakeet v3`, `Canary 180M Flash`, `Whisper Small`, `Whisper Turbo` under `%LOCALAPPDATA%\Aries\models\stt\`, real streaming HTTP download with progress/cancel, disk status, remove, and Python STT runtime probe).
+- **Per-app notes & preferences:** Added [src/ui/app_notes.rs](src/ui/app_notes.rs) (`app_notes.json`, max 200 chars, running-app enumeration) and backward-compatible `UiPreferences` fields in [src/ui/state.rs](src/ui/state.rs); wired callbacks in [src/ui/app.rs](src/ui/app.rs) and loaders/screenshot tests in [src/ui/main_vm.rs](src/ui/main_vm.rs). Updated [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+### How verified
+- `cargo test --lib -j 2 -- ui::main_vm:: ui::surface_win32:: ui::codex_plan:: ui::stt_models:: ui::app_notes:: ui::launch_at_login:: models::wire::gemini_decisions::` → **9 passed, 0 failed** (`6.53s`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+- Visually inspected `target/surface_previews/pill_idle_dark.png` and `docs/screenshots/main_window/{home_dark,history_dark,models_dark,voice_dark,safety_full_dark,privacy_dark}.png`.
+
+### Not verified / honest caveats
+- Live HTTP calls against Gemini Decisions API, TypeSafe JEV, OpenRouter JEV, and Hugging Face STT downloads were not executed end-to-end (unit-tested parsers/catalog/status only).
+- `codex login` live flow was not triggered on this machine (status detection classifier unit-tested).
+- Live GUI launch verifying no background console terminal stays open will be tested after the release build finishes (or noted honestly if blocked).
+- `cargo build --release -j 2` → **exit `0`** (`10m 20s`, `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
+- Minor polish: `PillBadge` chips inside `Models` / `Voice` rows still stretch slightly wider than their text label.

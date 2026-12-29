@@ -116,6 +116,7 @@ pub enum WireProtocol {
     OpenAiTranscribe,
     AnthropicMessages,
     GeminiHttp,
+    GeminiDecisions,
     GeminiLive,
     DashScopeRealtime,
     OllamaChat,
@@ -144,6 +145,7 @@ impl WireProtocol {
             }
             "anthropic" | "anthropic-messages" => Some(Self::AnthropicMessages),
             "gemini-http" => Some(Self::GeminiHttp),
+            "gemini-decision" | "gemini-decisions" => Some(Self::GeminiDecisions),
             "gemini-live" => Some(Self::GeminiLive),
             "dashscope-realtime" | "qwen-omni-realtime" => Some(Self::DashScopeRealtime),
             "ollama" | "ollama-chat" => Some(Self::OllamaChat),
@@ -164,6 +166,7 @@ impl WireProtocol {
             Self::OpenAiTranscribe => "openai-transcribe",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiHttp => "gemini-http",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::GeminiLive => "gemini-live",
             Self::DashScopeRealtime => "dashscope-realtime",
             Self::OllamaChat => "ollama-chat",
@@ -183,6 +186,7 @@ impl WireProtocol {
             Self::OpenAiTranscribe => "openai-transcribe",
             Self::AnthropicMessages => "anthropic",
             Self::GeminiHttp => "gemini-http",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::GeminiLive => "gemini-live",
             Self::DashScopeRealtime => "qwen-omni-realtime",
             Self::OllamaChat => "ollama",
@@ -460,10 +464,11 @@ impl Catalog {
                 }
             }
             "gemini-http" => WireProtocol::GeminiHttp,
+            "gemini-decision" | "gemini-decisions" => WireProtocol::GeminiDecisions,
             "gemini-live" => WireProtocol::GeminiLive,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
             "ollama" => WireProtocol::OllamaChat,
-            "opencode" | "opencode-systemone" => WireProtocol::SystemOne,
+            "opencode" | "opencode-systemone" | "jev" | "typesafe" => WireProtocol::SystemOne,
             // Legacy compatibility lock: kind="vlx"|"os_then_vlx"|"systemone" without
             // an explicit protocol resolves to LegacyVlx.
             "vlx" | "os_then_vlx" | "systemone" => WireProtocol::LegacyVlx,
@@ -542,6 +547,7 @@ impl Catalog {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
                 WireProtocol::OpenAiDecisions
+                | WireProtocol::GeminiDecisions
                 | WireProtocol::SystemOne
                 | WireProtocol::LegacyVlx => {
                     matches!(role, CapabilityRole::Decide | CapabilityRole::Verify)
@@ -634,6 +640,10 @@ impl Catalog {
                         | "deepseek-chat"
                         | "gemini"
                         | "gemini-http"
+                        | "gemini-decision"
+                        | "gemini-decisions"
+                        | "jev"
+                        | "typesafe"
                         | "vllm"
                         | "vllm-omni"
                         | "sglang"
@@ -679,6 +689,10 @@ impl Catalog {
                         | "deepseek-chat"
                         | "gemini"
                         | "gemini-http"
+                        | "gemini-decision"
+                        | "gemini-decisions"
+                        | "jev"
+                        | "typesafe"
                         | "vllm"
                         | "vllm-omni"
                         | "sglang"
@@ -719,6 +733,7 @@ impl Catalog {
                     | WireProtocol::OpenAiTranscribe
                     | WireProtocol::OpenAiRealtime
                     | WireProtocol::OpenAiDecisions
+                    | WireProtocol::GeminiDecisions
             ) || (protocol == WireProtocol::OpenAiChat
                 && matches!(
                     kind,
@@ -820,6 +835,9 @@ pub(crate) fn resolve_endpoint(
         }
         (_, WireProtocol::GeminiLive) => Some("wss://generativelanguage.googleapis.com"),
         (_, WireProtocol::GeminiHttp) => Some("https://generativelanguage.googleapis.com"),
+        (_, WireProtocol::GeminiDecisions) => {
+            Some("https://generativelanguage.googleapis.com/v1beta")
+        }
         (EnginePresetId::OpenCodeSystemOne, WireProtocol::SystemOne) => {
             Some("https://opencode.ai/inference/systemone/v1/systemone")
         }
@@ -948,6 +966,10 @@ fn default_env_var(
             | WireProtocol::OpenAiDecisions
             | WireProtocol::OpenAiTranscribe,
         ) if host.eq_ignore_ascii_case("api.openai.com") => Some("OPENAI_API_KEY"),
+        (_, WireProtocol::GeminiDecisions) => Some("GEMINI_API_KEY"),
+        (_, WireProtocol::SystemOne) if host.eq_ignore_ascii_case("api.typesafe.ai") => {
+            Some("TYPESAFE_API_KEY")
+        }
         _ => None,
     })
 }
@@ -997,7 +1019,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             decision_vision: engine != EnginePresetId::OpenCodeSystemOne,
             ..Capabilities::default()
         },
-        WireProtocol::OpenAiDecisions => Capabilities {
+        WireProtocol::OpenAiDecisions | WireProtocol::GeminiDecisions => Capabilities {
             decision_text: true,
             decision_vision: true,
             ..Capabilities::default()

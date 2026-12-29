@@ -12,8 +12,10 @@ slint::include_modules!();
 
 pub mod action_timer;
 pub mod app;
+pub mod app_notes;
 pub mod bubble_win32;
 pub mod bubbles;
+pub mod codex_plan;
 pub mod confirm;
 pub mod cursor_win32;
 pub mod executor;
@@ -32,6 +34,7 @@ pub mod schedule;
 pub mod setup;
 pub mod state;
 pub mod status_bar;
+pub mod stt_models;
 pub mod surface_win32;
 pub mod update_ui;
 

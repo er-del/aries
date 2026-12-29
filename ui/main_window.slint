@@ -1,21 +1,29 @@
-import { ScrollView } from "std-widgets.slint";
-import { Theme } from "theme.slint";
-import { ModernToggle } from "benson_components.slint";
+// Aries Main Menu — redesigned after Freefall's clean sidebar + popover/settings/history layout.
+// Uses Aries's official logo (assets/aries.svg), Aries's obsidian Theme.* tokens, and wires all
+// Aries + Freefall features cleanly with zero old Aries tab strip.
+//
+// Layout & feature structure adapted from Freefall (MIT License, Copyright (c) 2026 Freefall contributors).
 
-export enum MainTab {
-    home,
-    models,
-    memory,
-    schedule,
-    activity,
-    settings,
-}
+import { Theme } from "theme.slint";
+import { ScrollView, Slider } from "std-widgets.slint";
 
 export struct ScheduleRow {
     id: string,
     label: string,
     detail: string,
     paused: bool,
+}
+
+export enum MainTab {
+    home,
+    history,
+    general,
+    voice,
+    models,
+    safety,
+    shortcuts,
+    privacy,
+    about,
 }
 
 export struct ProviderRow {
@@ -29,6 +37,37 @@ export struct ProviderRow {
     active: bool,
 }
 
+export struct DeciderRow {
+    id: string,
+    name: string,
+    adapter: string,
+    base-url: string,
+    default-model: string,
+    free-tier: bool,
+    is-local: bool,
+    key-configured: bool,
+    note: string,
+    active: bool,
+}
+
+export struct LocalSttRow {
+    id: string,
+    name: string,
+    size-label: string,
+    note: string,
+    recommended: bool,
+    state-label: string,
+    is-ready: bool,
+    is-downloading: bool,
+    progress-pct: int,
+    active: bool,
+}
+
+export struct AppNoteRow {
+    app: string,
+    note: string,
+}
+
 export struct MemoryRow {
     id: string,
     phrase: string,
@@ -40,82 +79,253 @@ export struct MemoryRow {
 
 export struct ActivityRow {
     time: string,
+    request: string,
     source: string,
-    action: string,
-    decision: string,
-    outcome: string,
     model-calls: int,
+    outcome: string,
+    latency-ms: int,
     is-blocked: bool,
+    is-zero-calls: bool,
+    day-group: string,
+    see-ms: int,
+    send-ms: int,
+    think-ms: int,
+    act-ms: int,
+    app-ms: int,
+    check-ms: int,
+    waited-ms: int,
 }
 
-component NavItem inherits Rectangle {
+export struct TaskStepRow {
+    text: string,
+    status: string, // "done" | "active" | "waiting" | "todo" | "failed"
+    timing: string,
+}
+
+component NavRow inherits Rectangle {
     in property <string> label;
     in property <image> icon;
+    in property <color> badge-bg: transparent;
+    in property <bool> show-badge: false;
     in property <bool> selected: false;
     callback clicked;
 
+    height: 30px;
+    border-radius: Theme.radius-sm;
+    background: root.selected
+        ? (Theme.dark ? #ffffff18 : #0f172a12)
+        : (touch.has-hover ? (Theme.dark ? #ffffff0e : #0f172a08) : transparent);
     accessible-role: tab;
-    accessible-label: label;
-    height: 36px;
-    border-radius: Theme.radius-md;
-    background: selected ? Theme.surface-elevated : (ta.has-hover ? Theme.surface-bg : transparent);
-    border-width: selected ? 1px : (fs.has-focus ? 2px : 0px);
-    border-color: fs.has-focus ? Theme.focus-ring : Theme.border;
-    animate background { duration: Theme.anim-fast; }
+    accessible-label: root.label;
+    accessible-checked: root.selected;
 
-    if (selected): Rectangle {
-        x: 4px; y: 9px; width: 3px; height: 18px;
-        border-radius: 2px; background: Theme.accent;
-    }
-
-    HorizontalLayout {
-        padding-left: 12px; padding-right: 12px; spacing: 10px;
-        VerticalLayout {
-            alignment: center;
-            Image {
-                source: root.icon;
-                width: 16px; height: 16px;
-                colorize: selected ? Theme.accent : Theme.text-secondary;
-            }
-        }
-        Text {
-            text: root.label;
-            color: selected ? Theme.text-primary : Theme.text-secondary;
-            font-family: Theme.font-family;
-            font-size: Theme.font-sm;
-            font-weight: selected ? 600 : 400;
-            vertical-alignment: center;
-        }
-    }
-
-    fs := FocusScope {
-        key-pressed(e) => {
-            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
-            return reject;
-        }
-    }
-    ta := TouchArea {
+    touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 20px;
+            height: 20px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 5px;
+            background: root.show-badge ? root.badge-bg : (root.selected ? Theme.accent : transparent);
+
+            Image {
+                width: 12px;
+                height: 12px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                source: root.icon;
+                colorize: (root.show-badge || root.selected) ? #ffffff : Theme.text-secondary;
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: root.selected ? Theme.text-primary : Theme.text-secondary;
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
 }
 
-component SmallPill inherits Rectangle {
+component SectionTitle inherits Text {
+    color: Theme.text-muted;
+    font-family: Theme.font-family;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+}
+
+component Card inherits Rectangle {
+    border-radius: Theme.radius-md;
+    background: Theme.surface-bg;
+    border-width: 1px;
+    border-color: Theme.border;
+}
+
+component PillBadge inherits Rectangle {
     in property <string> label;
     in property <color> bg: Theme.surface-elevated;
     in property <color> fg: Theme.text-secondary;
     in property <color> outline: Theme.border;
 
-    height: 22px;
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    preferred-width: label-txt.preferred-width + 16px;
     border-radius: Theme.radius-pill;
-    background: bg;
+    background: root.bg;
     border-width: 1px;
-    border-color: outline;
-    width: t.preferred-width + 14px;
-    t := Text {
-        text: root.label; color: root.fg;
-        font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600;
-        horizontal-alignment: center; vertical-alignment: center;
+    border-color: root.outline;
+
+    label-txt := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        height: parent.height;
+        text: root.label;
+        color: root.fg;
+        font-family: Theme.font-family;
+        font-size: 10.5px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component LineEdit inherits Rectangle {
+    in-out property <string> text: "";
+    in property <string> placeholder-text: "";
+    in property <InputType> input-type: InputType.text;
+    callback accepted(string);
+    callback edited(string);
+
+    height: 30px;
+    border-radius: Theme.radius-sm;
+    background: Theme.surface-subtle;
+    border-width: inp.has-focus ? 1.5px : 1px;
+    border-color: inp.has-focus ? Theme.accent : Theme.border;
+
+    if (root.text == "" && root.placeholder-text != ""): Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder-text;
+        color: Theme.text-muted;
+        font-family: Theme.font-family;
+        font-size: 12px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    inp := TextInput {
+        x: 10px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 20px;
+        height: 18px;
+        text <=> root.text;
+        color: Theme.text-primary;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: #ffffff;
+        font-family: Theme.font-family;
+        font-size: 12px;
+        single-line: true;
+        input-type: root.input-type;
+        vertical-alignment: center;
+        accepted => { root.accepted(root.text); }
+        edited => { root.edited(root.text); }
+    }
+}
+
+component TextEdit inherits Rectangle {
+    in-out property <string> text: "";
+    height: 64px;
+    border-radius: Theme.radius-sm;
+    background: Theme.surface-subtle;
+    border-width: ta.has-focus ? 1.5px : 1px;
+    border-color: ta.has-focus ? Theme.accent : Theme.border;
+
+    ta := TextInput {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: parent.height - 16px;
+        text <=> root.text;
+        color: Theme.text-primary;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: #ffffff;
+        font-family: Theme.font-family;
+        font-size: 12px;
+        single-line: false;
+        wrap: word-wrap;
+    }
+}
+
+component CheckBox inherits Rectangle {
+    in property <string> text: "";
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    height: 22px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    preferred-width: root.text == "" ? 34px : (cb-label.preferred-width + 44px);
+    horizontal-stretch: 0;
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 34px;
+            height: 19px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 10px;
+            background: root.checked ? Theme.accent : (Theme.dark ? #ffffff22 : #0f172a22);
+            border-width: 1px;
+            border-color: root.checked ? Theme.accent : Theme.border;
+            animate background { duration: Theme.anim-fast; }
+
+            Rectangle {
+                width: 15px;
+                height: 15px;
+                y: 2px;
+                x: root.checked ? 17px : 2px;
+                border-radius: 7.5px;
+                background: #ffffff;
+                animate x { duration: Theme.anim-fast; }
+            }
+        }
+
+        cb-label := Text {
+            visible: root.text != "";
+            text: root.text;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 }
 
@@ -124,1083 +334,1895 @@ component Btn inherits Rectangle {
     in property <bool> primary: false;
     in property <bool> danger: false;
     in property <bool> enabled-btn: true;
+    in property <length> btn-height: 28px;
     callback clicked;
 
+    height: root.btn-height;
+    min-width: 56px;
+    border-radius: Theme.radius-sm;
+    opacity: root.enabled-btn ? 1.0 : 0.45;
+    background: root.danger
+        ? (t.has-hover ? #b3261e : Theme.danger-fg)
+        : (root.primary
+            ? (t.has-hover ? Theme.film-cobalt-hover : Theme.accent)
+            : (t.has-hover ? Theme.surface-elevated : Theme.surface-subtle));
+    border-width: (root.primary || root.danger) ? 0px : 1px;
+    border-color: Theme.border;
     accessible-role: button;
-    accessible-label: label;
-    height: 30px;
-    width: t.preferred-width + 24px;
-    border-radius: Theme.radius-md;
-    opacity: enabled-btn ? 1.0 : 0.45;
-    background: primary ? (ta.has-hover && enabled-btn ? Theme.accent.brighter(0.12) : Theme.accent)
-        : danger ? (ta.has-hover && enabled-btn ? Theme.danger-bg.darker(0.08) : Theme.danger-bg)
-        : (ta.has-hover && enabled-btn ? Theme.surface-elevated : Theme.surface-subtle);
-    border-width: primary ? 0px : (fs.has-focus ? 2px : 1px);
-    border-color: fs.has-focus ? Theme.focus-ring : (danger ? Theme.danger-fg : Theme.border);
-    animate background { duration: Theme.anim-fast; }
+    accessible-label: root.label;
+    accessible-enabled: root.enabled-btn;
 
-    t := Text {
-        text: root.label;
-        color: primary ? Theme.text-on-accent : (danger ? Theme.danger-fg : Theme.text-primary);
-        font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600;
-        horizontal-alignment: center; vertical-alignment: center;
-    }
-    fs := FocusScope {
-        key-pressed(e) => {
-            if (root.enabled-btn && (e.text == Key.Return || e.text == " ")) { root.clicked(); return accept; }
-            return reject;
-        }
-    }
-    ta := TouchArea {
+    t := TouchArea {
+        enabled: root.enabled-btn;
         mouse-cursor: root.enabled-btn ? pointer : default;
-        clicked => {
-            if (root.enabled-btn) { root.clicked(); }
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: (root.primary || root.danger) ? Theme.text-on-accent : Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
         }
     }
 }
 
+component SegItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> locked: false;
+    callback clicked;
+
+    horizontal-stretch: 1;
+    height: 26px;
+    border-radius: 6px;
+    background: root.selected ? Theme.surface-bg : (seg-t.has-hover ? (Theme.dark ? #ffffff0b : #0f172a08) : transparent);
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.border;
+
+    seg-t := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.locked ? (root.label + " 🔒") : root.label;
+        color: root.selected ? Theme.text-primary : (root.locked ? Theme.text-muted : Theme.text-secondary);
+        font-family: Theme.font-family;
+        font-size: 11.5px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component SettingRow inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> subtitle: "";
+    spacing: 12px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        alignment: center;
+        Text {
+            text: root.title;
+            color: Theme.text-primary;
+            font-family: Theme.font-family;
+            font-size: 12.5px;
+            font-weight: 500;
+            wrap: word-wrap;
+        }
+        if (root.subtitle != ""): Text {
+            text: root.subtitle;
+            color: Theme.text-muted;
+            font-family: Theme.font-family;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+    @children
+}
+
 export component MainWindow inherits Window {
     title: "Aries";
-    icon: @image-url("../assets/aries.svg");
-    preferred-width: 940px;
-    preferred-height: 620px;
-    min-width: 720px;
+    preferred-width: 780px;
+    preferred-height: 560px;
+    min-width: 680px;
     min-height: 480px;
     background: Theme.canvas-bg;
+    icon: @image-url("../assets/aries.svg");
 
+    // Theme & Accessibility
     in-out property <bool> dark-mode <=> Theme.dark;
     in-out property <bool> high-contrast <=> Theme.high-contrast;
     in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+    in-out property <string> theme-choice: "System";
 
+    // Navigation
     in-out property <MainTab> active-tab: MainTab.home;
+
+    // Live status & Home popover state
     in-out property <string> status-label: "Ready";
+    in-out property <string> status-kind: "ok"; // "ok" | "active" | "warn" | "error"
+    in-out property <string> ask-draft: "";
+    in-out property <string> answer-text: "";
+    in-out property <bool> answer-is-error: false;
+    in-out property <string> now-task-title: "";
+    in-out property <string> now-task-elapsed: "0:00";
+    in-out property <[TaskStepRow]> now-steps: [];
+    in-out property <bool> live-mode: false;
+    in-out property <string> execution-style: "dry-run"; // "dry-run" | "background" | "drive" | "guide"
+    in-out property <bool> mic-on: false;
+    in-out property <string> mic-state: "Off";
+    in-out property <bool> show-voice-consent: false;
+    in-out property <string> sending-disclosure: "Ready — nothing streams until you start a turn.";
+    in-out property <string> update-banner: "";
+    in-out property <string> diagnostic-feedback: "";
+
+    // Permission mode (Full/Drive ONLY unlockable inside Safety!)
     in-out property <bool> full-mode-active: false;
     in-out property <bool> full-switch-allowed: false;
+    in-out property <bool> show-full-warning: false;
+    in-out property <bool> needs-setup: false;
+
+    // Models & Helper / Decision model
     in-out property <string> active-provider: "Google Gemini";
     in-out property <string> active-provider-id: "gemini";
     in-out property <string> active-model: "gemini-3.5-flash-lite";
     in-out property <bool> active-is-local: false;
-    in-out property <string> bar-hotkey: "Ctrl+Alt+Space";
-    in-out property <string> stop-hotkey: "Ctrl+Alt+S / Esc";
-    in-out property <bool> mouse-pauses: false;
-    in-out property <bool> keyboard-pauses: false;
-    in-out property <string> data-dir: "%LOCALAPPDATA%\\Aries";
-    in-out property <bool> start-with-windows: false;
-    in-out property <string> custom-instructions: "";
-    in-out property <string> cursor-speed-label: "Fast";
-    in-out property <bool> cursor-motion-trails: true;
-    in-out property <bool> action-timer-enabled: true;
-    in-out property <bool> confirm-reset-memory: false;
-    in-out property <string> theme-choice: "System";
-    in-out property <string> screenshot-consent-label: "Not set (text-only)";
-    in-out property <string> memory-search: "";
+    in-out property <string> custom-endpoint: "";
+    in-out property <string> custom-model: "";
+    in-out property <string> custom-endpoint-feedback: "";
+    in-out property <string> decider-provider-id: "local";
+    in-out property <string> decider-provider-name: "Built-in Local (Offline)";
+    in-out property <string> decider-model: "local";
+    in-out property <string> decider-endpoint: "";
+    in-out property <string> decider-feedback: "";
+    in-out property <[ProviderRow]> providers: [];
+    in-out property <[DeciderRow]> decider-providers: [];
     in-out property <string> api-key-draft: "";
     in-out property <string> key-feedback: "";
+
+    // ChatGPT / Codex CLI login plan
+    in-out property <bool> use-chatgpt-plan: false;
+    in-out property <bool> codex-usable: false;
+    in-out property <bool> codex-can-sign-in: false;
+    in-out property <string> codex-status-text: "Not checked yet";
+
+    // General & Companion / Drawing settings
+    in-out property <string> speed-mode: "balanced"; // "careful" | "balanced" | "fast"
+    in-out property <bool> show-buddy: true;
+    in-out property <bool> follow-cursor: true;
+    in-out property <bool> drawing-on: true;
+    in-out property <bool> drawings-visible: false;
+    in-out property <string> cursor-speed-label: "Fast";
+    in-out property <bool> cursor-motion-trails: true;
+    in-out property <bool> launch-at-login: false;
+    in-out property <bool> start-with-windows: false;
+    in-out property <bool> updates-automatically: false;
+    in-out property <string> call-me-name: "";
+    in-out property <bool> chimes-enabled: false;
+    in-out property <string> data-dir: "%LOCALAPPDATA%\\Aries";
+    in-out property <string> app-version: "0.1.0";
+
+    // Safety settings
+    in-out property <bool> confirm-risky: true;
+    in-out property <int> confirm-countdown-secs: 3;
+    in-out property <bool> action-timer-enabled: true;
+    in-out property <string> pointer-tolerance: "standard"; // "sensitive" | "standard" | "assistive"
+    in-out property <bool> mouse-pauses: false;
+    in-out property <bool> keyboard-pauses: false;
+
+    // Shortcuts
+    in-out property <string> bar-hotkey: "Ctrl+Alt+Space";
+    in-out property <string> stop-hotkey: "Ctrl+Alt+S / Esc";
+    in-out property <string> stop-extra-hotkey: "";
+    in-out property <string> shortcut-feedback: "";
+
+    // Voice & Local STT downloader
+    in-out property <string> microphone-name: "System default";
+    in-out property <int> silence-duration-ms: 600;
+    in-out property <int> keep-listening-secs: 30;
+    in-out property <bool> voice-stays-local: false;
+    in-out property <string> voice-language: "Auto";
+    in-out property <string> stt-runtime-status: "Checking Python runtime…";
+    in-out property <string> stt-feedback: "";
+    in-out property <[LocalSttRow]> local-stt-models: [];
+    in-out property <bool> speak-replies: false;
+    in-out property <string> tts-engine: "system"; // "system" | "openai"
+    in-out property <int> tts-rate-pct: 100;
+
+    // Privacy, Memory & Per-app notes
+    in-out property <string> capture-mode: "screen"; // "screen" | "app"
+    in-out property <string> private-app: "";
+    in-out property <bool> stealth-exclude-capture: true;
+    in-out property <bool> hide-password-managers: true;
+    in-out property <bool> remembers-conversation: true;
+    in-out property <string> custom-instructions: "";
+    in-out property <string> screenshot-consent-label: "Not set (text-only)";
+    in-out property <string> memory-search: "";
     in-out property <string> pending-delete-id: "";
     in-out property <string> editing-memory-id: "";
     in-out property <string> edit-phrase-draft: "";
     in-out property <string> edit-summary-draft: "";
-    in-out property <string> activity-filter: "All";
-    in-out property <int> skipped-log-lines: 0;
-    in-out property <bool> show-full-warning: false;
-    in-out property <bool> needs-setup: false;
-
-    in-out property <[ProviderRow]> providers: [];
+    in-out property <bool> confirm-reset-memory: false;
     in-out property <[MemoryRow]> memory-rows: [];
-    in-out property <[ActivityRow]> activity-rows: [];
-    in-out property <[ScheduleRow]> schedule-rows: [];
+    in-out property <[AppNoteRow]> app-notes: [];
+    in-out property <string> note-app-draft: "";
+    in-out property <string> note-text-draft: "";
+    in-out property <string> note-feedback: "";
 
-    // Benson Schedule & Preferences live bindings
+    // History & Activity
+    in-out property <string> activity-filter: "All";
+    in-out property <string> history-search: "";
+    in-out property <int> selected-history-index: 0;
+    in-out property <int> skipped-log-lines: 0;
+    in-out property <[ActivityRow]> activity-rows: [];
+
+    // Schedule (preserved from Aries)
+    in-out property <[ScheduleRow]> schedule-rows: [];
     in-out property <string> schedule-text-draft: "";
     in-out property <string> schedule-time-draft: "09:00";
     in-out property <bool> schedule-is-reminder: true;
     in-out property <string> schedule-feedback: "";
-    in-out property <bool> launch-at-login: false;
-    in-out property <bool> updates-automatically: false;
-    in-out property <bool> chimes-enabled: false;
-    in-out property <bool> stealth-exclude-capture: true;
-    in-out property <bool> remembers-conversation: true;
-    in-out property <string> call-me-name: "";
-    callback add-schedule(string, string, bool);
-    callback toggle-schedule-paused(string);
-    callback delete-schedule(string);
+
+    // Callbacks
+    callback submit-ask(string);
+    callback toggle-mic();
+    callback allow-voice();
+    callback open-command-bar();
+    callback stop-task();
+    callback toggle-live-mode(bool);
+    callback set-execution-style(string);
+    callback copy-answer();
+    callback insert-answer();
+    callback dismiss-answer();
+    callback replay-task(string);
+    callback copy-history-log();
+    callback copy-diagnostic-report();
+    callback check-updates();
+    callback quit-app();
+
+    callback open-setup-wizard();
+    callback request-full-mode();
+    callback confirm-enable-full();
+    callback cancel-full-mode();
+    callback switch-to-ask();
+
+    callback select-provider(string);
+    callback save-provider-key(string, string);
+    callback test-provider(string);
+    callback remove-provider-key(string);
+    callback save-custom-endpoint(string, string);
+
+    callback select-decider(string);
+    callback save-decider-config(string, string, string);
+    callback check-codex-plan();
+    callback sign-in-codex();
+    callback toggle-use-chatgpt-plan(bool);
+
+    callback toggle-theme();
+    callback set-high-contrast(bool);
+    callback set-reduce-motion(bool);
+    callback toggle-mouse-pauses();
+    callback toggle-keyboard-pauses();
+    callback toggle-start-with-windows(bool);
     callback toggle-launch-at-login();
     callback toggle-updates-automatically();
     callback toggle-chimes-enabled();
     callback toggle-stealth-exclude-capture();
     callback toggle-remembers-conversation();
-    callback save-call-me-name(string);
-
-    in-out property <bool> mic-on: false;
-    in-out property <string> mic-state: "";
-    in-out property <bool> show-voice-consent: false;
-    callback toggle-mic();
-    callback allow-voice();
-
-    callback open-command-bar();
-    callback open-setup-wizard();
-    callback save-custom-instructions(string);
+    callback toggle-show-buddy(bool);
+    callback toggle-follow-cursor(bool);
+    callback toggle-drawing-on(bool);
+    callback toggle-drawings-visible(bool);
+    callback toggle-confirm-risky(bool);
+    callback set-confirm-countdown(int);
+    callback set-pointer-tolerance(string);
+    callback set-speed-mode(string);
     callback cycle-cursor-speed();
     callback toggle-cursor-motion-trails();
     callback toggle-action-timer();
-    callback confirm-reset-memory-action();
-    callback toggle-mouse-pauses();
-    callback toggle-keyboard-pauses();
+    callback save-custom-instructions(string);
+    callback save-call-me-name(string);
+    callback set-capture-mode(string, string);
+    callback toggle-hide-password-managers(bool);
+    callback set-voice-stays-local(bool);
+    callback set-silence-duration(int);
+    callback set-keep-listening(int);
+    callback cycle-voice-language();
+    callback toggle-speak-replies(bool);
+    callback set-tts-engine(string);
+    callback test-voice-reply();
+    callback download-stt-model(string);
+    callback cancel-stt-download();
+    callback use-stt-model(string);
+    callback remove-stt-model(string);
+    callback save-hotkeys(string, string);
+    callback reset-hotkeys();
+    callback open-data-folder();
     callback toggle-screenshot-consent();
-    callback test-provider(string);
-    callback select-provider(string);
-    callback save-provider-key(string, string);
-    callback remove-provider-key(string);
+
+    callback add-app-note(string, string);
+    callback remove-app-note(string);
+
+    callback memory-search-changed(string);
     callback edit-memory(string);
     callback save-edit-memory(string, string, string);
     callback cancel-edit-memory();
     callback delete-memory(string);
     callback confirm-delete-memory(string);
     callback cancel-delete-memory();
-    callback memory-search-changed(string);
     callback export-memory();
+    callback request-reset-memory();
+    callback confirm-reset-memory-action();
+    callback cancel-reset-memory();
+
     callback set-activity-filter(string);
-    callback switch-to-ask();
-    callback request-enable-full();
-    callback confirm-enable-full();
-    callback cancel-enable-full();
-    callback toggle-theme();
+    callback history-search-changed(string);
+    callback export-activity-csv();
+
+    callback add-schedule(string, string, bool);
+    callback toggle-schedule-paused(string);
+    callback delete-schedule(string);
 
     HorizontalLayout {
-        padding: 0; spacing: 0;
+        spacing: 0px;
 
-        // Left navigation rail
+        // ============================================================
+        // LEFT SIDEBAR (Freefall clean split-view structure)
+        // ============================================================
         Rectangle {
-            width: 212px;
+            width: 186px;
             background: Theme.surface-subtle;
-            border-width: 0px;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
 
             VerticalLayout {
-                padding: Theme.space-4;
-                spacing: Theme.space-2;
+                padding: 10px;
+                spacing: 3px;
 
-                // Brand header (official Aries logo)
+                // Official Aries Logo + Name + Live Status
                 HorizontalLayout {
-                    height: 36px; spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        Image { source: @image-url("../assets/aries.svg"); width: 28px; height: 28px; }
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    padding-top: 2px;
+                    padding-bottom: 10px;
+                    spacing: 8px;
+                    alignment: start;
+
+                    Image {
+                        width: 22px;
+                        height: 22px;
+                        source: @image-url("../assets/aries.svg");
                     }
+
                     VerticalLayout {
                         alignment: center;
-                        Text { text: "Aries"; color: Theme.text-primary; font-family: Theme.font-display; font-size: Theme.font-lg; font-weight: 600; }
-                        Text { text: root.full-mode-active ? "Full mode" : "Ask mode"; color: root.full-mode-active ? Theme.danger-fg : Theme.ok-fg; font-family: Theme.font-family; font-size: 11px; font-weight: 600; }
+                        spacing: 1px;
+                        Text {
+                            text: "Aries";
+                            color: Theme.text-primary;
+                            font-family: Theme.font-display;
+                            font-size: 13.5px;
+                            font-weight: 700;
+                        }
+                        HorizontalLayout {
+                            spacing: 5px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: 3px;
+                                border-radius: 3px;
+                                background: root.status-kind == "error" ? Theme.danger-fg
+                                    : (root.status-kind == "warn" ? Theme.warn-fg
+                                    : (root.status-kind == "active" ? Theme.accent : Theme.ok-fg));
+                            }
+                            Text {
+                                text: root.status-label;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 10.5px;
+                                overflow: elide;
+                            }
+                        }
                     }
                 }
 
-                Rectangle { height: Theme.space-2; }
+                // Primary workspace
+                NavRow {
+                    label: "Ask";
+                    icon: @image-url("../assets/ui/icons/home.svg");
+                    selected: root.active-tab == MainTab.home;
+                    clicked => { root.active-tab = MainTab.home; }
+                }
+                NavRow {
+                    label: "History";
+                    icon: @image-url("../assets/ui/icons/history.svg");
+                    selected: root.active-tab == MainTab.history;
+                    clicked => { root.active-tab = MainTab.history; }
+                }
 
-                NavItem { label: "Home"; icon: @image-url("../assets/ui/icons/home.svg"); selected: root.active-tab == MainTab.home; clicked => { root.active-tab = MainTab.home; } }
-                NavItem { label: "Models"; icon: @image-url("../assets/ui/icons/cpu.svg"); selected: root.active-tab == MainTab.models; clicked => { root.active-tab = MainTab.models; } }
-                NavItem { label: "Memory"; icon: @image-url("../assets/ui/icons/database.svg"); selected: root.active-tab == MainTab.memory; clicked => { root.active-tab = MainTab.memory; } }
-                NavItem { label: "Schedule"; icon: @image-url("../assets/ui/icons/clock.svg"); selected: root.active-tab == MainTab.schedule; clicked => { root.active-tab = MainTab.schedule; } }
-                NavItem { label: "Activity"; icon: @image-url("../assets/ui/icons/activity.svg"); selected: root.active-tab == MainTab.activity; clicked => { root.active-tab = MainTab.activity; } }
-                NavItem { label: "Settings"; icon: @image-url("../assets/ui/icons/settings.svg"); selected: root.active-tab == MainTab.settings; clicked => { root.active-tab = MainTab.settings; } }
+                Rectangle { height: 8px; }
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                Rectangle { height: 6px; }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-bottom: 2px;
+                    SectionTitle { text: "SETTINGS"; }
+                }
+
+                NavRow {
+                    label: "General";
+                    icon: @image-url("../assets/ui/icons/settings.svg");
+                    show-badge: true;
+                    badge-bg: #64748b;
+                    selected: root.active-tab == MainTab.general;
+                    clicked => { root.active-tab = MainTab.general; }
+                }
+                NavRow {
+                    label: "Voice";
+                    icon: @image-url("../assets/ui/icons/mic.svg");
+                    show-badge: true;
+                    badge-bg: #e05a2b;
+                    selected: root.active-tab == MainTab.voice;
+                    clicked => { root.active-tab = MainTab.voice; }
+                }
+                NavRow {
+                    label: "Models";
+                    icon: @image-url("../assets/ui/icons/cpu.svg");
+                    show-badge: true;
+                    badge-bg: #0f74f5;
+                    selected: root.active-tab == MainTab.models;
+                    clicked => { root.active-tab = MainTab.models; }
+                }
+                NavRow {
+                    label: "Safety";
+                    icon: @image-url("../assets/ui/icons/shield.svg");
+                    show-badge: true;
+                    badge-bg: #d97706;
+                    selected: root.active-tab == MainTab.safety;
+                    clicked => { root.active-tab = MainTab.safety; }
+                }
+                NavRow {
+                    label: "Shortcuts";
+                    icon: @image-url("../assets/ui/icons/command.svg");
+                    show-badge: true;
+                    badge-bg: #475569;
+                    selected: root.active-tab == MainTab.shortcuts;
+                    clicked => { root.active-tab = MainTab.shortcuts; }
+                }
+                NavRow {
+                    label: "Privacy";
+                    icon: @image-url("../assets/ui/icons/lock.svg");
+                    show-badge: true;
+                    badge-bg: #16a34a;
+                    selected: root.active-tab == MainTab.privacy;
+                    clicked => { root.active-tab = MainTab.privacy; }
+                }
+                NavRow {
+                    label: "About";
+                    icon: @image-url("../assets/ui/icons/info.svg");
+                    show-badge: true;
+                    badge-bg: #6b7280;
+                    selected: root.active-tab == MainTab.about;
+                    clicked => { root.active-tab = MainTab.about; }
+                }
 
                 Rectangle { vertical-stretch: 1; }
 
-                // Persistent Full-mode indicator in rail when active
-                if (root.full-mode-active): Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: Theme.danger-bg;
-                    border-width: 1px;
-                    border-color: Theme.danger-fg;
-                    VerticalLayout {
-                        padding: Theme.space-2; spacing: 6px;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/shield-alert.svg"); width: 14px; height: 14px; colorize: Theme.danger-fg; } }
-                            Text { text: "Full mode active"; color: Theme.danger-fg; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; }
+                // Compact footer (Freefall Popover style)
+                Rectangle { height: 1px; background: Theme.border-subtle; }
+                HorizontalLayout {
+                    padding-top: 6px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    alignment: space-between;
+                    Text {
+                        text: root.full-mode-active ? "Full mode" : "Ask first";
+                        color: root.full-mode-active ? Theme.warn-fg : Theme.text-muted;
+                        font-family: Theme.font-family;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        width: 36px;
+                        height: 20px;
+                        mouse-cursor: pointer;
+                        clicked => { root.quit-app(); }
+                        Text {
+                            text: "Quit";
+                            color: Theme.text-muted;
+                            font-family: Theme.font-family;
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
                         }
-                        Btn { label: "Switch to Ask"; danger: true; clicked => { root.switch-to-ask(); } }
                     }
                 }
             }
         }
 
-        // Hairline rail divider
-        Rectangle { width: 1px; background: Theme.border; }
-
-        // Main content area (scrollable per tab, wraps cleanly on resize)
+        // ============================================================
+        // RIGHT CONTENT AREA
+        // ============================================================
         Rectangle {
             horizontal-stretch: 1;
-            background: Theme.surface-bg;
+            background: Theme.canvas-bg;
 
-            // ---- SCHEDULE TAB (ported from Benson ScheduleCard) ----
-            if (root.active-tab == MainTab.schedule): ScrollView {
-                width: parent.width;
-                height: parent.height;
-                content-width: self.visible-width;
-
-                VerticalLayout {
-                    padding: Theme.space-6; spacing: Theme.space-4; alignment: start;
-                    Text { text: "Schedule"; color: Theme.text-primary; font-family: Theme.font-display; font-size: Theme.font-lg; font-weight: 600; }
-                    Text { text: "Daily reminders and timed commands saved locally in schedules.json. Timed actions still pass through your permission gate."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
-
-                    Rectangle {
-                        border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                        VerticalLayout {
-                            padding: Theme.space-3; spacing: Theme.space-2;
-                            HorizontalLayout {
-                                spacing: Theme.space-2;
-                                Rectangle {
-                                    horizontal-stretch: 1; height: 34px;
-                                    border-radius: Theme.radius-sm; background: Theme.surface-bg;
-                                    border-width: 1px; border-color: sched-text.has-focus ? Theme.focus-ring : Theme.border;
-                                    sched-text := TextInput {
-                                        x: 10px; width: parent.width - 20px; height: parent.height;
-                                        text <=> root.schedule-text-draft;
-                                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm;
-                                        vertical-alignment: center; single-line: true;
-                                    }
-                                    if (root.schedule-text-draft == ""): Text {
-                                        x: 10px; height: parent.height; text: "What should Aries remind you of or do?";
-                                        color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
-                                        vertical-alignment: center; accessible-role: none;
-                                    }
-                                }
-                                Rectangle {
-                                    width: 82px; height: 34px;
-                                    border-radius: Theme.radius-sm; background: Theme.surface-bg;
-                                    border-width: 1px; border-color: sched-time.has-focus ? Theme.focus-ring : Theme.border;
-                                    sched-time := TextInput {
-                                        x: 10px; width: parent.width - 20px; height: parent.height;
-                                        text <=> root.schedule-time-draft;
-                                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm;
-                                        horizontal-alignment: center; vertical-alignment: center; single-line: true;
-                                    }
-                                }
-                                Btn {
-                                    label: root.schedule-is-reminder ? "Reminder" : "Action";
-                                    clicked => { root.schedule-is-reminder = !root.schedule-is-reminder; }
-                                }
-                                Btn {
-                                    label: "Add"; primary: true;
-                                    clicked => { root.add-schedule(root.schedule-text-draft, root.schedule-time-draft, root.schedule-is-reminder); }
-                                }
-                            }
-                            if (root.schedule-feedback != ""): Text {
-                                text: root.schedule-feedback;
-                                color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    if (root.schedule-rows.length == 0): Rectangle {
-                        height: 84px; border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                        VerticalLayout {
-                            padding: Theme.space-3; alignment: center;
-                            Text {
-                                text: "No schedules yet. Add a daily reminder or timed command above.";
-                                color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
-                                horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    for srow in root.schedule-rows: Rectangle {
-                        border-radius: Theme.radius-sm; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-subtle;
-                        HorizontalLayout {
-                            padding: Theme.space-3; spacing: Theme.space-3; alignment: space-between;
-                            VerticalLayout {
-                                horizontal-stretch: 1; spacing: 2px;
-                                Text { text: srow.label; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
-                                Text { text: srow.detail; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            HorizontalLayout {
-                                spacing: 10px; alignment: end;
-                                VerticalLayout {
-                                    alignment: center;
-                                    ModernToggle {
-                                        checked: !srow.paused;
-                                        accessible-name: "Schedule active";
-                                        toggled(_on) => { root.toggle-schedule-paused(srow.id); }
-                                    }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Btn { label: "Delete"; danger: true; clicked => { root.delete-schedule(srow.id); } }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // ---- HOME TAB ----
+            // ---- 1. ASK (Freefall Popover main menu) ----
             if (root.active-tab == MainTab.home): ScrollView {
-                width: parent.width;
-                height: parent.height;
-                content-width: self.visible-width;
-
                 VerticalLayout {
-                    padding: Theme.space-6; spacing: Theme.space-4; alignment: start;
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
 
-                HorizontalLayout {
-                    alignment: space-between;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 2px;
-                        Text { text: "Home"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                        Text { text: "Status, active model, and shortcuts at a glance."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Btn { label: "Open command bar"; primary: true; clicked => { root.open-command-bar(); } }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: Theme.space-3; alignment: start;
-                    Btn { label: root.mic-on ? "Turn mic off" : "Turn mic on"; danger: root.mic-on; clicked => { root.toggle-mic(); } }
-                    VerticalLayout {
-                        alignment: center;
-                        SmallPill {
-                            label: root.mic-on ? "Mic on · " + root.mic-state : "Mic off";
-                            bg: root.mic-on ? Theme.danger-bg : Theme.surface-bg;
-                            fg: root.mic-on ? Theme.danger-fg : Theme.text-secondary;
-                        }
-                    }
-                    Text { text: "Ctrl+Alt+M"; color: Theme.text-muted; font-size: Theme.font-xs; vertical-alignment: center; }
-                }
-
-                if (root.show-voice-consent): Rectangle {
-                    border-radius: Theme.radius-md; background: Theme.warn-bg; border-width: 1px; border-color: Theme.warn-fg;
-                    VerticalLayout {
-                        padding: Theme.space-3; spacing: Theme.space-2;
-                        Text {
-                            text: "Voice sends your microphone audio and screenshots to Google Gemini. On the free tier Google may review and use them.";
-                            color: Theme.text-primary; font-size: Theme.font-sm; wrap: word-wrap;
-                        }
-                        HorizontalLayout {
-                            spacing: Theme.space-2; alignment: end;
-                            Btn { label: "Cancel"; clicked => { root.show-voice-consent = false; } }
-                            Btn { label: "Allow and turn mic on"; primary: true; clicked => { root.allow-voice(); } }
-                        }
-                    }
-                }
-                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
-
-                // 3 status cards
-                HorizontalLayout {
-                    spacing: Theme.space-3;
-
-                    Rectangle {
-                        horizontal-stretch: 1; min-width: 140px; height: 96px; border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                        VerticalLayout {
-                            padding: Theme.space-3; spacing: 6px; alignment: center;
-                            HorizontalLayout {
-                                spacing: 6px; alignment: start;
-                                VerticalLayout { alignment: center; Image { source: root.full-mode-active ? @image-url("../assets/ui/icons/shield-alert.svg") : @image-url("../assets/ui/icons/shield.svg"); width: 13px; height: 13px; colorize: root.full-mode-active ? Theme.danger-fg : Theme.text-muted; } }
-                                Text { text: "Status"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
-                            }
-                            Text { text: root.status-label; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 600; overflow: elide; }
-                            SmallPill {
-                                label: root.full-mode-active ? "Full mode" : "Ask mode (safe)";
-                                bg: root.full-mode-active ? Theme.danger-bg : Theme.ok-bg;
-                                fg: root.full-mode-active ? Theme.danger-fg : Theme.ok-fg;
-                                outline: root.full-mode-active ? Theme.danger-fg : Theme.ok-fg;
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1; min-width: 140px; height: 96px; border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                        VerticalLayout {
-                            padding: Theme.space-3; spacing: 6px; alignment: center;
-                            HorizontalLayout {
-                                spacing: 6px; alignment: start;
-                                VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/cpu.svg"); width: 13px; height: 13px; colorize: Theme.text-muted; } }
-                                Text { text: "Active model"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
-                            }
-                            Text { text: root.active-model; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; overflow: elide; }
-                            Text { text: root.active-provider + (root.active-is-local ? " · Local" : " · Hosted"); color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1; min-width: 140px; height: 96px; border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                        VerticalLayout {
-                            padding: Theme.space-3; spacing: 6px; alignment: center;
-                            HorizontalLayout {
-                                spacing: 6px; alignment: start;
-                                VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/command.svg"); width: 13px; height: 13px; colorize: Theme.text-muted; } }
-                                Text { text: "Hotkeys"; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; }
-                            }
-                            Text { text: "Bar: " + root.bar-hotkey; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; overflow: elide; }
-                            Text { text: "Stop: " + root.stop-hotkey; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
-                        }
-                    }
-                }
-
-                if (root.needs-setup): Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: Theme.warn-bg;
-                    border-width: 1px;
-                    border-color: Theme.warn-fg;
+                    // Header row
                     HorizontalLayout {
-                        padding: Theme.space-3; spacing: Theme.space-3; alignment: space-between;
-                        Text { horizontal-stretch: 1; text: "No API key or local model is ready yet. Open Models to configure a provider."; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; vertical-alignment: center; wrap: word-wrap; }
-                        VerticalLayout { alignment: center; Btn { label: "Open Models"; clicked => { root.active-tab = MainTab.models; } } }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 6px; alignment: start;
-                    VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/history.svg"); width: 14px; height: 14px; colorize: Theme.text-secondary; } }
-                    Text { text: "Recent activity"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-base; font-weight: 600; vertical-alignment: center; }
-                }
-                if (root.activity-rows.length == 0): Rectangle {
-                    height: 84px; border-radius: Theme.radius-md;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    VerticalLayout {
-                        padding: Theme.space-3; alignment: center;
-                        Text {
-                            text: "No actions recorded yet. Press " + root.bar-hotkey + " to give Aries a task.";
-                            color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
-                            horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
-                        }
-                    }
-                }
-                for row in root.activity-rows: Rectangle {
-                    height: 44px; border-radius: Theme.radius-sm;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-subtle;
-                    HorizontalLayout {
-                        padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-3;
-                        Text { text: row.time; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 48px; vertical-alignment: center; }
-                        Text { text: row.action; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                        spacing: 8px;
+                        alignment: space-between;
                         VerticalLayout {
-                            alignment: center;
-                            SmallPill {
-                                label: row.model-calls == 0 ? "0 calls" : row.model-calls + " call";
-                                bg: row.model-calls == 0 ? Theme.ok-bg : Theme.surface-bg;
-                                fg: row.model-calls == 0 ? Theme.ok-fg : Theme.text-secondary;
-                                outline: Theme.border;
-                            }
-                        }
-                    }
-                }
-                }
-            }
-
-            // ---- MODELS TAB ----
-            if (root.active-tab == MainTab.models): ScrollView {
-                width: parent.width;
-                height: parent.height;
-                content-width: self.visible-width;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
-
-                VerticalLayout {
-                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
-                Text { text: "Models & Providers"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                Text { text: "Loaded from config/models.toml. Keys for " + root.active-provider + " are stored masked in Windows Credential Manager."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
-
-                // Masked API key entry for the selected active provider
-                Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: Theme.surface-subtle;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    HorizontalLayout {
-                        padding: Theme.space-3; spacing: Theme.space-2;
-                        Rectangle {
-                            horizontal-stretch: 1; height: 34px; border-radius: Theme.radius-sm;
-                            background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
-                            TextInput {
-                                x: 10px; width: parent.width - 20px; height: parent.height;
-                                text <=> root.api-key-draft;
-                                input-type: password;
+                            spacing: 2px;
+                            Text {
+                                text: root.call-me-name != "" ? ("Hi " + root.call-me-name) : "Ask Aries";
                                 color: Theme.text-primary;
-                                font-family: Theme.font-family; font-size: Theme.font-xs;
-                                vertical-alignment: center;
-                                accessible-label: "API key for active provider";
+                                font-family: Theme.font-display;
+                                font-size: 18px;
+                                font-weight: 700;
                             }
-                            if (root.api-key-draft == ""): Text {
-                                x: 10px; width: parent.width - 20px;
-                                text: "Paste API key for " + root.active-provider + " (masked, never logged)…";
-                                color: Theme.text-muted; font-size: Theme.font-xs;
-                                vertical-alignment: center; height: parent.height; overflow: elide;
+                            Text {
+                                text: root.sending-disclosure;
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11px;
+                                overflow: elide;
                             }
                         }
-                        VerticalLayout {
-                            alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PillBadge {
+                                label: root.active-model;
+                                bg: Theme.surface-elevated;
+                                fg: Theme.text-secondary;
+                            }
+                            PillBadge {
+                                label: "Helper: " + root.decider-provider-name;
+                                bg: Theme.info-bg;
+                                fg: Theme.info-fg;
+                                outline: transparent;
+                            }
+                        }
+                    }
+
+                    // Optional update banner
+                    if (root.update-banner != ""): Card {
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            Image { width: 14px; height: 14px; y: 2px; source: @image-url("../assets/ui/icons/download.svg"); colorize: Theme.info-fg; }
+                            Text { text: root.update-banner; color: Theme.text-primary; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                            Btn { label: "Check"; btn-height: 24px; clicked => { root.check-updates(); } }
+                        }
+                    }
+
+                    // Freefall-style command bar: circular mic + input + shortcut chip
+                    Card {
+                        background: Theme.surface-bg;
+                        border-color: root.mic-on ? Theme.accent : Theme.border-strong;
+                        border-radius: 12px;
+
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 32px;
+                                height: 32px;
+                                border-radius: 16px;
+                                background: root.mic-on ? Theme.accent : transparent;
+                                border-width: 1.5px;
+                                border-color: Theme.accent;
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-mic(); }
+                                }
+                                Image {
+                                    width: 15px;
+                                    height: 15px;
+                                    x: 8.5px;
+                                    y: 8.5px;
+                                    source: root.mic-on
+                                        ? @image-url("../assets/ui/icons/mic-listening.svg")
+                                        : @image-url("../assets/ui/icons/mic.svg");
+                                    colorize: root.mic-on ? #ffffff : Theme.accent;
+                                }
+                            }
+
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: 32px;
+                                text <=> root.ask-draft;
+                                placeholder-text: "Ask Aries to do something…";
+                                accepted(val) => {
+                                    root.submit-ask(val);
+                                    root.ask-draft = "";
+                                }
+                            }
+
+                            PillBadge {
+                                y: 6px;
+                                label: root.bar-hotkey;
+                                bg: Theme.surface-subtle;
+                                fg: Theme.text-muted;
+                            }
+
                             Btn {
-                                label: "Save key"; primary: true;
+                                label: "Run";
+                                primary: true;
+                                btn-height: 30px;
+                                y: 1px;
                                 clicked => {
-                                    root.save-provider-key(root.active-provider-id, root.api-key-draft);
-                                    root.api-key-draft = "";
+                                    root.submit-ask(root.ask-draft);
+                                    root.ask-draft = "";
                                 }
                             }
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            Btn { label: "Remove"; danger: true; clicked => { root.remove-provider-key(root.active-provider-id); } }
-                        }
                     }
-                }
-                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
 
-                if (root.providers.length == 0): Text { text: "No providers loaded from config/models.toml."; color: Theme.text-muted; font-size: Theme.font-sm; }
-
-                for p in root.providers: Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: Theme.surface-subtle;
-                    border-width: p.active ? 1.5px : 1px;
-                    border-color: p.active ? Theme.accent : Theme.border;
                     HorizontalLayout {
-                        padding: Theme.space-3; spacing: Theme.space-3;
-                        VerticalLayout {
-                            horizontal-stretch: 1; spacing: 3px;
-                            HorizontalLayout {
-                                spacing: Theme.space-2;
-                                Text { text: p.name; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; overflow: elide; }
-                                SmallPill { label: p.is-local ? "Local" : "Hosted"; bg: p.is-local ? Theme.info-bg : Theme.surface-bg; fg: p.is-local ? Theme.info-fg : Theme.text-secondary; }
-                                if (p.has-vision): SmallPill { label: "Vision"; bg: Theme.surface-bg; fg: Theme.text-secondary; }
-                                if (p.key-configured || p.is-local): SmallPill { label: "Ready"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: Theme.ok-fg; }
-                            }
-                            Text { text: "Default: " + p.default-model; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
-                            Text { text: p.data-note; color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap; }
-                        }
-                        VerticalLayout {
-                            alignment: center; spacing: Theme.space-1;
-                            Btn { label: "Test"; clicked => { root.test-provider(p.id); } }
-                            if (!p.active): Btn { label: "Use"; primary: true; clicked => { root.select-provider(p.id); } }
-                        }
-                    }
-                }
-                }
-            }
-
-            // ---- MEMORY TAB ----
-            if (root.active-tab == MainTab.memory): ScrollView {
-                width: parent.width;
-                height: parent.height;
-                content-width: self.visible-width;
-
-                VerticalLayout {
-                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
-                HorizontalLayout {
-                    alignment: space-between;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 2px;
-                        Text { text: "Memory"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                        Text { text: "Saved phrases and UI selectors. Edited entries must pass verification again before reuse."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
-                    }
-                    VerticalLayout { alignment: center; Btn { label: "Export"; clicked => { root.export-memory(); } } }
-                }
-
-                // Lock notice: password fields never stored
-                Rectangle {
-                    min-height: 36px; border-radius: Theme.radius-sm;
-                    background: Theme.info-bg; border-width: 1px; border-color: Theme.border;
-                    HorizontalLayout {
-                        padding: Theme.space-2; padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: 8px;
-                        VerticalLayout { alignment: center; Image { source: @image-url("../assets/ui/icons/lock.svg"); width: 14px; height: 14px; colorize: Theme.info-fg; } }
-                        Text { horizontal-stretch: 1; text: "Password-field text and secrets are never saved in Memory."; color: Theme.info-fg; font-family: Theme.font-family; font-size: Theme.font-xs; vertical-alignment: center; wrap: word-wrap; }
-                    }
-                }
-
-                // Search bar
-                Rectangle {
-                    height: 36px; border-radius: Theme.radius-sm;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-strong;
-                    Image {
-                        x: 11px; y: (parent.height - 14px) / 2;
-                        source: @image-url("../assets/ui/icons/search.svg");
-                        width: 14px; height: 14px; colorize: Theme.text-muted;
-                    }
-                    TextInput {
-                        x: 32px; width: parent.width - 44px; height: parent.height;
-                        text <=> root.memory-search;
-                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs;
-                        vertical-alignment: center;
-                        accessible-label: "Search saved memory";
-                        edited => { root.memory-search-changed(self.text); }
-                    }
-                    if (root.memory-search == ""): Text {
-                        x: 32px; text: "Search phrases or actions…";
-                        color: Theme.text-muted; font-size: Theme.font-xs;
-                        vertical-alignment: center; height: parent.height;
-                    }
-                }
-
-                // Inline edit bar (editing clears verified=false so re-verification is required)
-                if (root.editing-memory-id != ""): Rectangle {
-                    border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1.5px; border-color: Theme.accent;
-                    VerticalLayout {
-                        padding: Theme.space-3; spacing: Theme.space-2;
-                        Text { text: "Edit memory entry (clears Verified status)"; color: Theme.text-primary; font-size: Theme.font-xs; font-weight: 600; }
-                        Rectangle {
-                            height: 32px; border-radius: Theme.radius-sm; background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
-                            TextInput {
-                                x: 10px; width: parent.width - 20px; height: parent.height;
-                                text <=> root.edit-phrase-draft;
-                                color: Theme.text-primary; font-size: Theme.font-xs; vertical-alignment: center;
-                                accessible-label: "Edit phrase";
-                            }
-                        }
-                        Rectangle {
-                            height: 32px; border-radius: Theme.radius-sm; background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
-                            TextInput {
-                                x: 10px; width: parent.width - 20px; height: parent.height;
-                                text <=> root.edit-summary-draft;
-                                color: Theme.text-primary; font-size: Theme.font-xs; vertical-alignment: center;
-                                accessible-label: "Edit action summary";
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: Theme.space-2; alignment: end;
-                            Btn { label: "Cancel"; clicked => { root.cancel-edit-memory(); } }
-                            Btn { label: "Save edit"; primary: true; clicked => { root.save-edit-memory(root.editing-memory-id, root.edit-phrase-draft, root.edit-summary-draft); } }
-                        }
-                    }
-                }
-
-                // Confirm-before-delete bar
-                if (root.pending-delete-id != ""): Rectangle {
-                    border-radius: Theme.radius-sm; background: Theme.danger-bg; border-width: 1px; border-color: Theme.danger-fg;
-                    HorizontalLayout {
-                        padding: Theme.space-2; spacing: Theme.space-2; alignment: space-between;
-                        Text { horizontal-stretch: 1; text: "Delete this memory entry? This cannot be undone."; color: Theme.danger-fg; font-size: Theme.font-xs; font-weight: 600; vertical-alignment: center; wrap: word-wrap; }
-                        HorizontalLayout {
-                            spacing: Theme.space-1;
-                            Btn { label: "Cancel"; clicked => { root.cancel-delete-memory(); } }
-                            Btn { label: "Confirm delete"; danger: true; clicked => { root.confirm-delete-memory(root.pending-delete-id); } }
-                        }
-                    }
-                }
-
-                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.text-secondary; font-size: Theme.font-xs; wrap: word-wrap; }
-
-                if (root.memory-rows.length == 0): Rectangle {
-                    height: 96px; border-radius: Theme.radius-md;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    VerticalLayout {
-                        padding: Theme.space-3; alignment: center;
-                        Text { text: "No saved memory entries yet. Repeated tasks will appear here automatically."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                    }
-                }
-
-                for m in root.memory-rows: Rectangle {
-                    min-height: 58px; border-radius: Theme.radius-md;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    HorizontalLayout {
-                        padding: Theme.space-2; padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-3;
-                        VerticalLayout {
-                            horizontal-stretch: 1; alignment: center; spacing: 2px;
-                            HorizontalLayout {
-                                spacing: Theme.space-2;
-                                Text { text: m.phrase; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; overflow: elide; }
-                                SmallPill {
-                                    label: m.verified ? "Verified" : "Needs re-verify";
-                                    bg: m.verified ? Theme.ok-bg : Theme.warn-bg;
-                                    fg: m.verified ? Theme.ok-fg : Theme.warn-fg;
-                                    outline: m.verified ? Theme.ok-fg : Theme.warn-fg;
-                                }
-                            }
-                            Text { text: m.action-summary + " · " + m.uses + " uses"; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; overflow: elide; }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            HorizontalLayout {
-                                spacing: Theme.space-1;
-                                if (m.read-only): SmallPill {
-                                    label: "Read-only";
-                                    bg: Theme.surface-bg;
-                                    fg: Theme.text-muted;
-                                }
-                                if (!m.read-only): Btn { label: "Edit"; clicked => { root.edit-memory(m.id); } }
-                                if (!m.read-only): Btn { label: "Delete"; danger: true; clicked => { root.delete-memory(m.id); } }
-                            }
-                        }
-                    }
-                }
-                }
-            }
-
-            // ---- ACTIVITY TAB ----
-            if (root.active-tab == MainTab.activity): ScrollView {
-                width: parent.width;
-                height: parent.height;
-                content-width: self.visible-width;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
-
-                VerticalLayout {
-                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
-                Text { text: "Activity"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-                Text { text: "Local JSONL action log showing decisions, outcomes, and model calls used."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
-
-                HorizontalLayout {
-                    spacing: Theme.space-2;
-                    Btn { label: "All"; primary: root.activity-filter == "All"; clicked => { root.set-activity-filter("All"); } }
-                    Btn { label: "Allowed"; primary: root.activity-filter == "Allowed"; clicked => { root.set-activity-filter("Allowed"); } }
-                    Btn { label: "Blocked"; primary: root.activity-filter == "Blocked"; clicked => { root.set-activity-filter("Blocked"); } }
-                    Btn { label: "0 calls"; primary: root.activity-filter == "ZeroCalls"; clicked => { root.set-activity-filter("ZeroCalls"); } }
-                }
-
-                if (root.skipped-log-lines > 0): Rectangle {
-                    min-height: 32px; border-radius: Theme.radius-sm; background: Theme.warn-bg; border-width: 1px; border-color: Theme.warn-fg;
-                    HorizontalLayout {
-                        padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
+                        padding-left: 2px;
+                        padding-right: 2px;
+                        spacing: 6px;
                         Text {
+                            text: "Press " + root.bar-hotkey + " from any app · Mic: " + root.mic-state;
+                            color: Theme.text-muted;
+                            font-size: 11px;
                             horizontal-stretch: 1;
-                            text: "Skipped " + root.skipped-log-lines + " damaged log line(s) safely.";
-                            color: Theme.warn-fg; font-family: Theme.font-family; font-size: Theme.font-xs;
-                            vertical-alignment: center; wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Instant: \"open Notepad\", \"scroll down\"";
+                            color: Theme.text-muted;
+                            font-size: 11px;
                         }
                     }
-                }
 
-                if (root.activity-rows.length == 0): Rectangle {
-                    height: 96px; border-radius: Theme.radius-md;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    VerticalLayout {
-                        padding: Theme.space-3; alignment: center;
-                        Text { text: "No matching entries in the action log yet."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                    }
-                }
-
-                for row in root.activity-rows: Rectangle {
-                    height: 44px; border-radius: Theme.radius-sm;
-                    background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-subtle;
-                    HorizontalLayout {
-                        padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-2;
-                        Text { text: row.time; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; width: 44px; vertical-alignment: center; }
-                        VerticalLayout { alignment: center; SmallPill { label: row.source; bg: Theme.surface-bg; fg: Theme.text-secondary; } }
-                        Text { text: row.action; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                    // Physical-input voice consent card (shown when mic clicked before consenting)
+                    if (root.show-voice-consent): Card {
+                        border-color: Theme.accent;
                         VerticalLayout {
-                            alignment: center;
-                            SmallPill {
-                                label: row.outcome;
-                                bg: row.is-blocked ? Theme.danger-bg : Theme.surface-bg;
-                                fg: row.is-blocked ? Theme.danger-fg : Theme.text-secondary;
-                                outline: row.is-blocked ? Theme.danger-fg : Theme.border;
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: "Allow microphone for live voice? Audio streams only while the mic is turned on.";
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            SmallPill {
-                                label: row.model-calls == 0 ? "0 calls" : row.model-calls + " call";
-                                bg: row.model-calls == 0 ? Theme.ok-bg : Theme.surface-bg;
-                                fg: row.model-calls == 0 ? Theme.ok-fg : Theme.text-secondary;
-                                outline: row.model-calls == 0 ? Theme.ok-fg : Theme.border;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Btn { label: "Allow and turn mic on"; primary: true; clicked => { root.allow-voice(); } }
+                                Btn { label: "Cancel"; clicked => { root.show-voice-consent = false; } }
                             }
                         }
                     }
-                }
-                }
-            }
 
-            // ---- SETTINGS TAB ----
-            if (root.active-tab == MainTab.settings): ScrollView {
-                width: parent.width;
-                height: parent.height;
-                content-width: self.visible-width;
-
-                VerticalLayout {
-                    padding: Theme.space-6; spacing: Theme.space-3; alignment: start;
-                Text { text: "Settings"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 22px; font-weight: 600; }
-
-                Rectangle {
-                    border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
-                    VerticalLayout {
-                        padding: Theme.space-4; spacing: Theme.space-3;
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Theme"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Current: " + root.theme-choice; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; Btn { label: root.dark-mode ? "Switch to Light" : "Switch to Dark"; clicked => { root.toggle-theme(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Command bar hotkey"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Stop hotkey: " + root.stop-hotkey + " · Hotkey rebinding is not configurable yet."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; SmallPill { label: root.bar-hotkey; bg: Theme.surface-bg; fg: Theme.text-primary; } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
+                    // Live toggle + 4-way Freefall mode bar
+                    Card {
                         VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    y: 10px;
+                                    border-radius: 3.5px;
+                                    background: root.live-mode ? Theme.accent : Theme.text-muted;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text { text: "Live"; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; }
+                                    Text {
+                                        text: root.live-mode ? "Listening and watching while you work" : "Talk while Aries watches and acts";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                    }
+                                }
+                                CheckBox {
+                                    text: root.live-mode ? "On" : "Off";
+                                    checked <=> root.live-mode;
+                                    toggled => { root.toggle-live-mode(self.checked); }
+                                }
+                            }
+
+                            // 4-way segmented bar (Full/Drive remains gated by Safety authorization)
+                            Rectangle {
+                                height: 32px;
+                                border-radius: 9px;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    SegItem {
+                                        label: "Dry-run";
+                                        selected: root.execution-style == "dry-run";
+                                        clicked => { root.set-execution-style("dry-run"); }
+                                    }
+                                    SegItem {
+                                        label: "Background";
+                                        selected: root.execution-style == "background";
+                                        clicked => { root.set-execution-style("background"); }
+                                    }
+                                    SegItem {
+                                        label: "Drive (Full)";
+                                        selected: root.execution-style == "drive";
+                                        locked: !root.full-switch-allowed;
+                                        clicked => {
+                                            if (root.full-switch-allowed) {
+                                                root.set-execution-style("drive");
+                                            } else {
+                                                root.active-tab = MainTab.safety;
+                                            }
+                                        }
+                                    }
+                                    SegItem {
+                                        label: "Guide";
+                                        selected: root.execution-style == "guide";
+                                        clicked => { root.set-execution-style("guide"); }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: root.execution-style == "dry-run"
+                                    ? "Shows what Aries would do. Nothing is clicked or typed."
+                                    : (root.execution-style == "background"
+                                        ? "Works inside the target app while you keep working. Ask-first confirmations stay active."
+                                        : (root.execution-style == "drive"
+                                            ? "Uses your real mouse and keyboard (Full mode). Press Esc twice to stop immediately."
+                                            : "Explains, points, and highlights steps. You do the clicking."));
+                                color: Theme.text-secondary;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Answer card (when present)
+                    if (root.answer-text != ""): Card {
+                        border-color: root.answer-is-error ? Theme.danger-fg : Theme.border;
+                        VerticalLayout {
+                            padding: 12px;
                             spacing: 8px;
                             HorizontalLayout {
-                                alignment: space-between; spacing: Theme.space-2;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    Text { text: "What interrupts Aries"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                    Text {
-                                        text: "Stop button, Esc, and Ctrl+Alt+S always end the task.";
-                                        color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
-                                    }
-                                }
-                                VerticalLayout { alignment: center; SmallPill { label: "Always on"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: Theme.ok-fg; } }
-                            }
-                            HorizontalLayout {
-                                alignment: space-between; spacing: Theme.space-2;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    Text { text: "Mouse also pauses"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; }
-                                    Text { text: "Off by default. When on, clicks or deliberate moves pause and release held keys until Resume."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                                }
-                                VerticalLayout { alignment: center; Btn { label: root.mouse-pauses ? "On" : "Off"; primary: root.mouse-pauses; clicked => { root.toggle-mouse-pauses(); } } }
-                            }
-                            HorizontalLayout {
-                                alignment: space-between; spacing: Theme.space-2;
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    Text { text: "Keyboard also pauses"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; }
-                                    Text { text: "Off by default. When on, typing pauses and releases held keys until Resume."; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                                }
-                                VerticalLayout { alignment: center; Btn { label: root.keyboard-pauses ? "On" : "Off"; primary: root.keyboard-pauses; clicked => { root.toggle-keyboard-pauses(); } } }
+                                SectionTitle { text: root.answer-is-error ? "WHAT HAPPENED" : "ANSWER"; horizontal-stretch: 1; }
+                                Btn { label: "Dismiss"; btn-height: 22px; clicked => { root.dismiss-answer(); } }
                             }
                             Text {
-                                text: "When both are off, Aries shows 'Waiting for you' if you type or switch windows so nothing goes to the wrong window.";
-                                color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+                                text: root.answer-text;
+                                color: Theme.text-primary;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Btn { label: "Copy"; btn-height: 24px; clicked => { root.copy-answer(); } }
+                                if (!root.answer-is-error): Btn { label: "Insert"; btn-height: 24px; clicked => { root.insert-answer(); } }
+                                if (root.answer-is-error): Btn { label: "Copy report"; btn-height: 24px; clicked => { root.copy-diagnostic-report(); } }
                             }
                         }
-                        Rectangle { height: 1px; background: Theme.border; }
+                    }
+
+                    // Now card (active task checklist)
+                    if (root.now-task-title != "" || root.now-steps.length > 0): Card {
                         VerticalLayout {
-                            spacing: 6px;
-                            Text { text: "Custom instructions"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                            padding: 12px;
+                            spacing: 8px;
                             HorizontalLayout {
-                                spacing: Theme.space-2;
+                                SectionTitle { text: "NOW"; horizontal-stretch: 1; }
+                                Text { text: root.now-task-elapsed; color: Theme.text-muted; font-size: 11.5px; }
+                                Rectangle { width: 8px; }
+                                Btn { label: "Stop"; danger: true; btn-height: 24px; clicked => { root.stop-task(); } }
+                            }
+                            Text {
+                                text: root.now-task-title;
+                                color: Theme.text-primary;
+                                font-size: 13.5px;
+                                font-weight: 600;
+                            }
+                            for st in root.now-steps: HorizontalLayout {
+                                spacing: 8px;
+                                height: 22px;
                                 Rectangle {
-                                    horizontal-stretch: 1; height: 32px; border-radius: Theme.radius-sm;
-                                    background: Theme.surface-bg; border-width: 1px; border-color: Theme.border-strong;
-                                    TextInput {
-                                        x: 10px; width: parent.width - 20px; height: parent.height;
-                                        text <=> root.custom-instructions;
-                                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs;
+                                    width: 14px;
+                                    height: 14px;
+                                    y: 4px;
+                                    border-radius: 7px;
+                                    background: st.status == "done" ? Theme.ok-bg
+                                        : (st.status == "active" ? Theme.info-bg
+                                        : (st.status == "failed" ? Theme.danger-bg : transparent));
+                                    border-width: st.status == "waiting" ? 2px : (st.status == "todo" ? 1px : 0px);
+                                    border-color: st.status == "waiting" ? Theme.warn-fg : Theme.text-muted;
+                                }
+                                Text {
+                                    text: st.text;
+                                    color: st.status == "todo" ? Theme.text-muted : Theme.text-primary;
+                                    font-size: 12px;
+                                    font-weight: (st.status == "active" || st.status == "waiting") ? 600 : 400;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: st.timing;
+                                    color: st.status == "waiting" ? Theme.warn-fg : Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // Recent tasks card
+                    Card {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                SectionTitle { text: "RECENT"; horizontal-stretch: 1; }
+                                TouchArea {
+                                    width: 48px;
+                                    height: 18px;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.active-tab = MainTab.history; }
+                                    Text { text: "See all"; color: Theme.accent; font-size: 11px; font-weight: 600; horizontal-alignment: right; }
+                                }
+                            }
+                            if (root.activity-rows.length == 0): Text {
+                                text: "Nothing yet. Ask Aries for something above.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+                            for row[idx] in root.activity-rows: Rectangle {
+                                visible: idx < 5;
+                                height: idx < 5 ? 24px : 0px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: 8px;
+                                        border-radius: 4px;
+                                        background: row.is-blocked ? Theme.danger-fg : Theme.ok-fg;
+                                    }
+                                    Text {
+                                        text: row.request;
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        horizontal-stretch: 1;
                                         vertical-alignment: center;
-                                        accessible-label: "Custom instructions";
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: row.latency-ms + " ms";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: row.time;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
                                     }
                                 }
-                                Btn { label: "Save"; clicked => { root.save-custom-instructions(root.custom-instructions); } }
                             }
                         }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Cursor speed"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Short glide so visuals never delay actions (Instant 0 ms · Fast 60 ms · Smooth 120 ms)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; Btn { label: root.cursor-speed-label; clicked => { root.cycle-cursor-speed(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Cursor motion trails"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Subtle ice-blue ribbon trail behind the Aries cursor (fades in 260 ms, respects reduce motion)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; Btn { label: root.cursor-motion-trails ? "On" : "Off"; primary: root.cursor-motion-trails; clicked => { root.toggle-cursor-motion-trails(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Ask First action timer"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Cancelable radial countdown ring (2.25 s) on confirmation actions. Press Esc or Cancel to abort."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; Btn { label: root.action-timer-enabled ? "On" : "Off"; primary: root.action-timer-enabled; clicked => { root.toggle-action-timer(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Reset memory"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Clears all saved UI phrases and selectors from ui_memory.json."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            if (!root.confirm-reset-memory): VerticalLayout { alignment: center; Btn { label: "Reset…"; danger: true; clicked => { root.confirm-reset-memory = true; } } }
-                            if (root.confirm-reset-memory): HorizontalLayout {
+                    }
+
+                    // Compact Reminders / Schedule card (preserves Aries Schedule without old tab strip)
+                    Card {
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            SectionTitle { text: "REMINDERS & SCHEDULE"; }
+                            HorizontalLayout {
                                 spacing: 6px;
-                                Btn { label: "Cancel"; clicked => { root.confirm-reset-memory = false; } }
-                                Btn { label: "Confirm reset"; danger: true; clicked => { root.confirm-reset-memory = false; root.confirm-reset-memory-action(); } }
-                            }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Hosted screenshots"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: root.screenshot-consent-label; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; Btn { label: "Toggle consent"; clicked => { root.toggle-screenshot-consent(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "First-run setup"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Re-run provider selection, connection test, dry run, and consent."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; Btn { label: "Run setup wizard"; clicked => { root.open-setup-wizard(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Data location"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: root.data-dir + " (private ACL)"; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; SmallPill { label: "Benson UI integrated"; } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        // --- Benson Preferences ---
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Start at Windows login"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Launch Aries automatically via HKCU\\...\\Run when you sign in."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; ModernToggle { checked: root.launch-at-login; accessible-name: "Start at Windows login"; toggled(_on) => { root.toggle-launch-at-login(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Automatic updates"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Check for signed release updates automatically (defaults to Off)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; ModernToggle { checked: root.updates-automatically; accessible-name: "Automatic updates"; toggled(_on) => { root.toggle-updates-automatically(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Sound chimes"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Play subtle audio cues on wake, confirmation, and completion."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; ModernToggle { checked: root.chimes-enabled; accessible-name: "Sound chimes"; toggled(_on) => { root.toggle-chimes-enabled(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Hide overlays from screenshots"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Exclude Aries overlays from screen captures and sharing (WDA_EXCLUDEFROMCAPTURE)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; ModernToggle { checked: root.stealth-exclude-capture; accessible-name: "Hide overlays from screenshots"; toggled(_on) => { root.toggle-stealth-exclude-capture(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Remember conversation"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text { text: "Keep short working memory across follow-up turns in a session."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
-                            }
-                            VerticalLayout { alignment: center; ModernToggle { checked: root.remembers-conversation; accessible-name: "Remember conversation"; toggled(_on) => { root.toggle-remembers-conversation(); } } }
-                        }
-                        Rectangle { height: 1px; background: Theme.border; }
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            Text { text: "Call me"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; width: 72px; }
-                            Rectangle {
-                                horizontal-stretch: 1; height: 30px;
-                                border-radius: Theme.radius-sm; background: Theme.surface-bg;
-                                border-width: 1px; border-color: call-me-input.has-focus ? Theme.focus-ring : Theme.border;
-                                call-me-input := TextInput {
-                                    x: 8px; width: parent.width - 16px; height: parent.height;
-                                    text <=> root.call-me-name;
-                                    color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs;
-                                    vertical-alignment: center; single-line: true;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    text <=> root.schedule-text-draft;
+                                    placeholder-text: "Remind me to…";
                                 }
-                                if (root.call-me-name == ""): Text {
-                                    x: 8px; height: parent.height; text: "Preferred name (optional)";
-                                    color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs;
-                                    vertical-alignment: center; accessible-role: none;
+                                LineEdit {
+                                    width: 68px;
+                                    height: 28px;
+                                    text <=> root.schedule-time-draft;
+                                    placeholder-text: "09:00";
+                                }
+                                Btn {
+                                    label: "Add";
+                                    primary: true;
+                                    btn-height: 28px;
+                                    clicked => {
+                                        root.add-schedule(root.schedule-text-draft, root.schedule-time-draft, root.schedule-is-reminder);
+                                        root.schedule-text-draft = "";
+                                    }
                                 }
                             }
-                            Btn { label: "Save"; clicked => { root.save-call-me-name(root.call-me-name); } }
+                            if (root.schedule-feedback != ""): Text { text: root.schedule-feedback; color: Theme.text-muted; font-size: 11px; }
+                            for s in root.schedule-rows: HorizontalLayout {
+                                spacing: 8px;
+                                height: 24px;
+                                CheckBox {
+                                    text: s.label + " (" + s.detail + ")";
+                                    checked: !s.paused;
+                                    horizontal-stretch: 1;
+                                    toggled => { root.toggle-schedule-paused(s.id); }
+                                }
+                                Btn { label: "Remove"; btn-height: 22px; clicked => { root.delete-schedule(s.id); } }
+                            }
                         }
                     }
                 }
+            }
 
-                // Permission mode section (the ONLY place Full mode can be enabled)
-                Rectangle {
-                    border-radius: Theme.radius-md;
-                    background: root.full-mode-active ? Theme.danger-bg : Theme.surface-subtle;
-                    border-width: 1px;
-                    border-color: root.full-mode-active ? Theme.danger-fg : Theme.border;
+            // ---- 2. HISTORY (Freefall 6-clock split view) ----
+            if (root.active-tab == MainTab.history): VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "History";
+                        color: Theme.text-primary;
+                        font-family: Theme.font-display;
+                        font-size: 18px;
+                        font-weight: 700;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                    }
+                    LineEdit {
+                        width: 190px;
+                        height: 28px;
+                        text <=> root.history-search;
+                        placeholder-text: "Search tasks…";
+                        edited(v) => { root.history-search-changed(v); }
+                    }
+                    Btn { label: "Copy log"; btn-height: 28px; clicked => { root.copy-history-log(); } }
+                    Btn { label: "Export CSV"; btn-height: 28px; clicked => { root.export-activity-csv(); } }
+                }
+
+                // Filter chips
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for f in ["All", "ZeroCalls", "Allowed", "Blocked"]: Btn {
+                        label: f == "ZeroCalls" ? "0 calls" : f;
+                        primary: root.activity-filter == f;
+                        btn-height: 24px;
+                        clicked => { root.set-activity-filter(f); }
+                    }
+                    if (root.skipped-log-lines > 0): PillBadge {
+                        label: root.skipped-log-lines + " skipped lines";
+                        bg: Theme.warn-bg;
+                        fg: Theme.warn-fg;
+                        outline: transparent;
+                    }
+                }
+
+                // 6-clock legend
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    for leg in [
+                        { n: "See", c: #64748b },
+                        { n: "Send", c: #94a3b8 },
+                        { n: "Think", c: #0f74f5 },
+                        { n: "Act", c: #5bb0ff },
+                        { n: "App", c: #7c3aed },
+                        { n: "Check", c: #16a34a },
+                        { n: "Waited", c: #d97706 },
+                    ]: HorizontalLayout {
+                        spacing: 4px;
+                        Rectangle { width: 8px; height: 8px; y: 4px; border-radius: 2px; background: leg.c; }
+                        Text { text: leg.n; color: Theme.text-muted; font-size: 10.5px; }
+                    }
+                }
+
+                // List + timing breakdown
+                ScrollView {
+                    vertical-stretch: 1;
                     VerticalLayout {
-                        padding: Theme.space-4; spacing: Theme.space-2;
-                        HorizontalLayout {
-                            alignment: space-between; spacing: Theme.space-2;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                Text { text: "Permission mode"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
-                                Text {
-                                    text: root.full-mode-active
-                                        ? "Full mode is active. Risky actions run without confirmation prompts."
-                                        : (root.full-switch-allowed
-                                            ? "Ask mode (default): risky actions wait for your approval. Password typing is refused."
-                                            : "Ask mode (locked): physical-input hook unavailable, so Enable Full is disabled.");
-                                    color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
-                                }
+                        spacing: 6px;
+                        if (root.activity-rows.length == 0): Card {
+                            HorizontalLayout {
+                                padding: 16px;
+                                Text { text: "No matching tasks recorded yet."; color: Theme.text-muted; font-size: 12.5px; }
                             }
-                            if (root.full-mode-active): VerticalLayout { alignment: center; Btn { label: "Switch to Ask"; danger: true; clicked => { root.switch-to-ask(); } } }
-                            if (!root.full-mode-active): VerticalLayout { alignment: center; Btn { label: "Enable Full…"; enabled-btn: root.full-switch-allowed; clicked => { root.show-full-warning = true; } } }
                         }
-
-                        Text {
-                            text: "Remote or on-screen injected input may not be accepted for mode switches or approvals.";
-                            color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap;
-                        }
-                        if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.danger-fg; font-size: 11px; wrap: word-wrap; }
-
-                        if (root.show-full-warning): Rectangle {
-                            border-radius: Theme.radius-sm; background: Theme.surface-bg; border-width: 1px; border-color: Theme.danger-fg;
+                        for row[idx] in root.activity-rows: Card {
+                            border-color: root.selected-history-index == idx ? Theme.accent : Theme.border;
                             VerticalLayout {
-                                padding: Theme.space-3; spacing: 6px;
-                                Text { text: "What Full mode cannot protect against:"; color: Theme.danger-fg; font-family: Theme.font-family; font-size: Theme.font-xs; font-weight: 600; }
-                                Text { text: "• Prompt injection from web pages, docs, or screen text triggering risky actions."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap; }
-                                Text { text: "• Accidental destructive commands or credentials typed into the wrong/phishing window."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap; }
-                                Text { text: "• Malware or same-user apps modifying Credential Manager or calling Win32 APIs directly."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap; }
+                                padding: 10px;
+                                spacing: 6px;
                                 HorizontalLayout {
-                                    spacing: Theme.space-2; alignment: end;
-                                    Btn { label: "Cancel"; clicked => { root.show-full-warning = false; root.cancel-enable-full(); } }
-                                    Btn { label: "Enable Full mode"; danger: true; enabled-btn: root.full-switch-allowed; clicked => { root.show-full-warning = false; root.confirm-enable-full(); } }
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: 5px;
+                                        border-radius: 4px;
+                                        background: row.is-blocked ? Theme.danger-fg : Theme.ok-fg;
+                                    }
+                                    Text {
+                                        text: row.request;
+                                        color: Theme.text-primary;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    PillBadge { label: row.source; }
+                                    Text { text: row.day-group + " · " + row.time; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
+                                    Text { text: row.latency-ms + " ms"; color: Theme.text-primary; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
+                                }
+                                // Stacked 6-clock bar
+                                Rectangle {
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Theme.surface-subtle;
+                                    HorizontalLayout {
+                                        spacing: 1px;
+                                        Rectangle { horizontal-stretch: max(1, row.see-ms); background: #64748b; border-radius: 2px; }
+                                        Rectangle { horizontal-stretch: max(0, row.send-ms); background: #94a3b8; border-radius: 2px; }
+                                        Rectangle { horizontal-stretch: max(1, row.think-ms); background: #0f74f5; border-radius: 2px; }
+                                        Rectangle { horizontal-stretch: max(1, row.act-ms); background: #5bb0ff; border-radius: 2px; }
+                                        Rectangle { horizontal-stretch: max(0, row.app-ms); background: #7c3aed; border-radius: 2px; }
+                                        Rectangle { horizontal-stretch: max(0, row.check-ms); background: #16a34a; border-radius: 2px; }
+                                        if (row.waited-ms > 0): Rectangle { horizontal-stretch: row.waited-ms; background: #d97706; border-radius: 2px; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: row.outcome + (row.model-calls == 0 ? " · 0 model calls" : " · " + row.model-calls + " model call");
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Btn {
+                                        label: "Replay in Dry-run";
+                                        btn-height: 22px;
+                                        clicked => { root.replay-task(row.request); }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                // Visible Slint attribution required by LicenseRef-Slint-Royalty-free-2.0
-                Text {
-                    text: "Built with Slint (LicenseRef-Slint-Royalty-free-2.0) · Aries (MIT OR Apache-2.0)";
-                    color: Theme.text-muted; font-family: Theme.font-family; font-size: 11px; wrap: word-wrap;
+            // ---- 3. SETTINGS -> GENERAL ----
+            if (root.active-tab == MainTab.general): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "General"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            SectionTitle { text: "BEHAVIOUR"; }
+                            SettingRow {
+                                title: "Preferred name";
+                                subtitle: "Used in greetings inside the main menu.";
+                                LineEdit {
+                                    width: 140px;
+                                    height: 28px;
+                                    text <=> root.call-me-name;
+                                    placeholder-text: "Your name";
+                                    accepted(v) => { root.save-call-me-name(v); }
+                                }
+                            }
+                            SettingRow {
+                                title: "Action speed";
+                                subtitle: "Careful waits for the screen to settle after every step.";
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    for sp in ["careful", "balanced", "fast"]: Btn {
+                                        label: sp;
+                                        primary: root.speed-mode == sp;
+                                        btn-height: 24px;
+                                        clicked => { root.set-speed-mode(sp); }
+                                    }
+                                }
+                            }
+                            SettingRow {
+                                title: "Show floating companion";
+                                subtitle: "Keep the Aries orb visible on screen.";
+                                CheckBox { checked <=> root.show-buddy; toggled => { root.toggle-show-buddy(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Follow cursor when idle";
+                                subtitle: "Gently track near your mouse pointer when standing by.";
+                                CheckBox { checked <=> root.follow-cursor; toggled => { root.toggle-follow-cursor(self.checked); } }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            SectionTitle { text: "DRAWING ON SCREEN"; }
+                            SettingRow {
+                                title: "Let Aries draw on screen";
+                                subtitle: "Boxes, arrows, numbered steps, and notes. Esc clears them.";
+                                CheckBox { checked <=> root.drawing-on; toggled => { root.toggle-drawing-on(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Let the model see its drawings";
+                                subtitle: "Disabled automatically in Private mode.";
+                                CheckBox { checked <=> root.drawings-visible; toggled => { root.toggle-drawings-visible(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Cursor glide speed";
+                                subtitle: "Controls Aries pointer movement animations.";
+                                Btn { label: root.cursor-speed-label; btn-height: 26px; clicked => { root.cycle-cursor-speed(); } }
+                            }
+                            SettingRow {
+                                title: "Cursor motion trails";
+                                subtitle: "Subtle ice-blue ribbon behind the Aries pointer.";
+                                CheckBox { checked <=> root.cursor-motion-trails; toggled => { root.toggle-cursor-motion-trails(); } }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            SectionTitle { text: "STARTUP & SETUP"; }
+                            SettingRow {
+                                title: "Open Aries at Windows login";
+                                subtitle: "Uses your user Run key (no admin rights needed).";
+                                CheckBox { checked <=> root.launch-at-login; toggled => { root.toggle-launch-at-login(); } }
+                            }
+                            SettingRow {
+                                title: "Check for updates once a day";
+                                subtitle: "Notify only — nothing downloads without your confirmation.";
+                                CheckBox { checked <=> root.updates-automatically; toggled => { root.toggle-updates-automatically(); } }
+                            }
+                            SettingRow {
+                                title: "Subtle audio chimes";
+                                subtitle: "Soft sound cues on wake, confirm, and completion.";
+                                CheckBox { checked <=> root.chimes-enabled; toggled => { root.toggle-chimes-enabled(); } }
+                            }
+                            SettingRow {
+                                title: "First-run setup";
+                                subtitle: "Opens onboarding again without erasing your keys or consent.";
+                                Btn { label: "Run onboarding again"; btn-height: 26px; clicked => { root.open-setup-wizard(); } }
+                            }
+                        }
+                    }
                 }
+            }
+
+            // ---- 4. SETTINGS -> VOICE (includes Local STT downloader!) ----
+            if (root.active-tab == MainTab.voice): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "Voice"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "MICROPHONE & TURN DETECTION"; }
+                            SettingRow {
+                                title: "Input device";
+                                subtitle: "24 kHz mono, 40 ms chunks.";
+                                PillBadge { label: root.microphone-name; }
+                            }
+                            SettingRow {
+                                title: "End-of-speech silence window";
+                                subtitle: "Milliseconds of silence before ending your turn (" + root.silence-duration-ms + " ms).";
+                                Slider {
+                                    width: 150px;
+                                    minimum: 200;
+                                    maximum: 2000;
+                                    value: root.silence-duration-ms;
+                                    released(v) => { root.set-silence-duration(round(v)); }
+                                }
+                            }
+                            SettingRow {
+                                title: "Keep listening after reply";
+                                subtitle: "Open-mic follow-up window (" + root.keep-listening-secs + " s).";
+                                Slider {
+                                    width: 150px;
+                                    minimum: 5;
+                                    maximum: 120;
+                                    value: root.keep-listening-secs;
+                                    released(v) => { root.set-keep-listening(round(v)); }
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "SPEECH TO TEXT (ON-DEVICE OR CLOUD)"; }
+                            SettingRow {
+                                title: "Voice stays on this PC";
+                                subtitle: "Transcribe locally instead of streaming audio to the cloud.";
+                                CheckBox { checked <=> root.voice-stays-local; toggled => { root.set-voice-stays-local(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Spoken language";
+                                subtitle: "Used for transcription and reply hints.";
+                                Btn { label: root.voice-language; btn-height: 26px; clicked => { root.cycle-voice-language(); } }
+                            }
+                            Text {
+                                text: root.stt-runtime-status;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            if (root.stt-feedback != ""): Text { text: root.stt-feedback; color: Theme.info-fg; font-size: 11px; wrap: word-wrap; }
+
+                            // Local STT downloader rows (Parakeet v3, Canary, Whisper Small, Whisper Turbo)
+                            for m in root.local-stt-models: Rectangle {
+                                height: 52px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: m.active ? Theme.accent : Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding: 10px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text { text: m.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; }
+                                            PillBadge { label: m.recommended ? ("Recommended · " + m.size-label) : m.size-label; }
+                                            if (m.active): PillBadge { label: "In use"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                        }
+                                        Text { text: m.is-downloading ? m.state-label : m.note; color: Theme.text-muted; font-size: 11px; overflow: elide; }
+                                    }
+                                    if (m.is-downloading): HorizontalLayout {
+                                        spacing: 6px;
+                                        Btn { label: "Cancel"; btn-height: 24px; clicked => { root.cancel-stt-download(); } }
+                                    }
+                                    if (!m.is-downloading && m.is-ready): HorizontalLayout {
+                                        spacing: 6px;
+                                        if (!m.active): Btn { label: "Use"; primary: true; btn-height: 24px; clicked => { root.use-stt-model(m.id); } }
+                                        Btn { label: "Remove"; btn-height: 24px; clicked => { root.remove-stt-model(m.id); } }
+                                    }
+                                    if (!m.is-downloading && !m.is-ready): Btn {
+                                        label: "Download";
+                                        primary: m.recommended;
+                                        btn-height: 24px;
+                                        clicked => { root.download-stt-model(m.id); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "SPOKEN REPLIES"; }
+                            SettingRow {
+                                title: "Speak replies aloud";
+                                subtitle: "Off by default. Answers always stay visible in text.";
+                                CheckBox { checked <=> root.speak-replies; toggled => { root.toggle-speak-replies(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Voice engine";
+                                subtitle: "Windows on-device speech or OpenAI cloud TTS.";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Btn { label: "On this PC"; primary: root.tts-engine == "system"; btn-height: 24px; clicked => { root.set-tts-engine("system"); } }
+                                    Btn { label: "OpenAI"; primary: root.tts-engine == "openai"; btn-height: 24px; clicked => { root.set-tts-engine("openai"); } }
+                                    Btn { label: "Test"; btn-height: 24px; clicked => { root.test-voice-reply(); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 5. SETTINGS -> MODELS (Primary + ChatGPT/Codex + Helper/Decision + Custom + Keys) ----
+            if (root.active-tab == MainTab.models): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "Models & Helper"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    // ChatGPT / Codex CLI login provider
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                SectionTitle { text: "CHATGPT PLAN (VIA CODEX CLI)"; horizontal-stretch: 1; }
+                                PillBadge {
+                                    label: root.codex-usable ? "Signed in" : "Optional";
+                                    bg: root.codex-usable ? Theme.ok-bg : Theme.surface-elevated;
+                                    fg: root.codex-usable ? Theme.ok-fg : Theme.text-secondary;
+                                    outline: transparent;
+                                }
+                            }
+                            Text {
+                                text: root.codex-status-text + " · Default model: gpt-6-luna. Aries never reads Codex credential files.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                CheckBox {
+                                    text: "Use my ChatGPT plan";
+                                    checked <=> root.use-chatgpt-plan;
+                                    enabled: root.codex-usable || root.use-chatgpt-plan;
+                                    toggled => { root.toggle-use-chatgpt-plan(self.checked); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Btn { label: "Check again"; btn-height: 24px; clicked => { root.check-codex-plan(); } }
+                                if (root.codex-can-sign-in): Btn { label: "Sign in with ChatGPT"; primary: true; btn-height: 24px; clicked => { root.sign-in-codex(); } }
+                            }
+                        }
+                    }
+
+                    // Helper / Decision Model (Google Gemini Decision, JEV, OpenRouter JEV, Local, Ollama, Custom)
+                    Card {
+                        border-color: Theme.accent;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                SectionTitle { text: "HELPER / DECISION MODEL"; horizontal-stretch: 1; }
+                                PillBadge { label: "Active: " + root.decider-provider-name; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
+                            }
+                            Text {
+                                text: "Handles fast yes/no safety checks, step verification, and wake filtering. Defaults to Built-in Local (free, offline).";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            for d in root.decider-providers: Rectangle {
+                                height: 42px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: d.active ? Theme.accent : Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text { text: d.name; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                            if (d.free-tier): PillBadge { label: "Free"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                            if (d.is-local): PillBadge { label: "Local"; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
+                                        }
+                                        Text { text: d.note; color: Theme.text-muted; font-size: 10.5px; overflow: elide; }
+                                    }
+                                    Btn {
+                                        label: d.active ? "Active" : "Use";
+                                        primary: d.active;
+                                        btn-height: 24px;
+                                        clicked => { root.select-decider(d.id); }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    text <=> root.decider-model;
+                                    placeholder-text: "Decision model ID (e.g. gemini-decision-2)";
+                                }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    text <=> root.decider-endpoint;
+                                    placeholder-text: "Custom endpoint URL (optional)";
+                                }
+                                Btn {
+                                    label: "Save";
+                                    primary: true;
+                                    btn-height: 28px;
+                                    clicked => { root.save-decider-config(root.decider-provider-id, root.decider-model, root.decider-endpoint); }
+                                }
+                            }
+                            if (root.decider-feedback != ""): Text { text: root.decider-feedback; color: Theme.info-fg; font-size: 11px; }
+                        }
+                    }
+
+                    // Custom primary endpoint
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            SectionTitle { text: "CUSTOM PRIMARY MODEL ENDPOINT"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    text <=> root.custom-endpoint;
+                                    placeholder-text: "https://your-server/v1";
+                                }
+                                LineEdit {
+                                    width: 170px;
+                                    height: 28px;
+                                    text <=> root.custom-model;
+                                    placeholder-text: "Model ID";
+                                }
+                                Btn {
+                                    label: "Apply";
+                                    primary: true;
+                                    btn-height: 28px;
+                                    clicked => { root.save-custom-endpoint(root.custom-endpoint, root.custom-model); }
+                                }
+                            }
+                            if (root.custom-endpoint-feedback != ""): Text { text: root.custom-endpoint-feedback; color: Theme.info-fg; font-size: 11px; }
+                        }
+                    }
+
+                    // API Keys manager (Windows Credential Manager)
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            SectionTitle { text: "API KEYS (WINDOWS CREDENTIAL MANAGER)"; }
+                            Text {
+                                text: "Active: " + root.active-provider + " · Keys stay encrypted in Windows Credential Manager, never in config files or logs.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    input-type: InputType.password;
+                                    text <=> root.api-key-draft;
+                                    placeholder-text: "Paste key for " + root.active-provider;
+                                }
+                                Btn {
+                                    label: "Save";
+                                    primary: true;
+                                    btn-height: 28px;
+                                    clicked => {
+                                        root.save-provider-key(root.active-provider-id, root.api-key-draft);
+                                        root.api-key-draft = "";
+                                    }
+                                }
+                                Btn { label: "Test"; btn-height: 28px; clicked => { root.test-provider(root.active-provider-id); } }
+                                Btn { label: "Remove"; btn-height: 28px; clicked => { root.remove-provider-key(root.active-provider-id); } }
+                            }
+                            if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.info-fg; font-size: 11px; wrap: word-wrap; }
+                        }
+                    }
+
+                    // Provider registry list
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 6px;
+                            SectionTitle { text: "PRIMARY PROVIDERS"; }
+                            for p in root.providers: Rectangle {
+                                height: 42px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: p.active ? Theme.accent : Theme.border-subtle;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text { text: p.name; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                            PillBadge { label: p.is-local ? "Local" : "Hosted"; bg: p.is-local ? Theme.info-bg : Theme.surface-elevated; fg: p.is-local ? Theme.info-fg : Theme.text-secondary; outline: transparent; }
+                                            if (p.key-configured): PillBadge { label: "Key saved"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                        }
+                                        Text { text: p.default-model; color: Theme.text-muted; font-size: 10.5px; }
+                                    }
+                                    Btn { label: p.active ? "Active" : "Select"; primary: p.active; btn-height: 24px; clicked => { root.select-provider(p.id); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 6. SETTINGS -> SAFETY (ONLY place Full / Drive mode can be enabled!) ----
+            if (root.active-tab == MainTab.safety): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "Safety"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            SectionTitle { text: "CONFIRMATIONS & GUARDRAILS"; }
+                            SettingRow {
+                                title: "Ask before sending, deleting, paying, or entering a password";
+                                subtitle: "Off: asks only before quitting an app or closing a window.";
+                                CheckBox { checked <=> root.confirm-risky; toggled => { root.toggle-confirm-risky(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Confirmation countdown (" + root.confirm-countdown-secs + " s)";
+                                subtitle: "If you do nothing before timeout, the action is cancelled.";
+                                Slider {
+                                    width: 150px;
+                                    minimum: 1;
+                                    maximum: 10;
+                                    value: root.confirm-countdown-secs;
+                                    released(v) => { root.set-confirm-countdown(round(v)); }
+                                }
+                            }
+                            SettingRow {
+                                title: "Radial countdown ring";
+                                subtitle: "Cancelable Ask-First progress ring around pending actions.";
+                                CheckBox { checked <=> root.action-timer-enabled; toggled => { root.toggle-action-timer(); } }
+                            }
+                            SettingRow {
+                                title: "Stop everything";
+                                subtitle: "Esc twice or stop hotkey always aborts immediately.";
+                                PillBadge { label: "Esc Esc"; }
+                            }
+                            SettingRow {
+                                title: "Pointer takeover tolerance";
+                                subtitle: "How easily moving your mouse pauses Aries.";
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    for tol in ["sensitive", "standard", "assistive"]: Btn {
+                                        label: tol;
+                                        primary: root.pointer-tolerance == tol;
+                                        btn-height: 24px;
+                                        clicked => { root.set-pointer-tolerance(tol); }
+                                    }
+                                }
+                            }
+                            SettingRow {
+                                title: "Pause when I move the mouse";
+                                CheckBox { checked <=> root.mouse-pauses; toggled => { root.toggle-mouse-pauses(); } }
+                            }
+                            SettingRow {
+                                title: "Pause when I type";
+                                CheckBox { checked <=> root.keyboard-pauses; toggled => { root.toggle-keyboard-pauses(); } }
+                            }
+                        }
+                    }
+
+                    // Permission Mode lock (strictly inside Safety!)
+                    Card {
+                        border-color: root.full-mode-active ? Theme.warn-fg : Theme.border;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "DRIVE / FULL MODE AUTHORIZATION"; }
+                            SettingRow {
+                                title: root.full-mode-active ? "Full (Drive) mode is ON" : "Ask-First mode is ON (recommended)";
+                                subtitle: "Full mode allows real mouse and keyboard input without per-click prompts. It can only be enabled here with a physical click.";
+                                if (root.full-mode-active): Btn { label: "Switch to Ask"; primary: true; clicked => { root.switch-to-ask(); } }
+                                if (!root.full-mode-active): Btn { label: "Allow Drive mode"; clicked => { root.show-full-warning = true; } }
+                            }
+                            if (root.show-full-warning): Rectangle {
+                                border-radius: Theme.radius-sm;
+                                background: Theme.warn-bg;
+                                border-width: 1px;
+                                border-color: Theme.warn-fg;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Confirm enabling Full (Drive) mode. Aries will act directly until you switch back to Ask or press Esc twice.";
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn { label: "Confirm Full mode"; danger: true; clicked => { root.show-full-warning = false; root.confirm-enable-full(); } }
+                                        Btn { label: "Cancel"; clicked => { root.show-full-warning = false; } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 7. SETTINGS -> SHORTCUTS ----
+            if (root.active-tab == MainTab.shortcuts): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "Shortcuts"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            SectionTitle { text: "GLOBAL KEYS"; }
+                            SettingRow {
+                                title: "Open command bar / Ask";
+                                subtitle: "Focuses the Aries command bar from any app.";
+                                LineEdit { width: 160px; height: 28px; text <=> root.bar-hotkey; }
+                            }
+                            SettingRow {
+                                title: "Stop everything";
+                                subtitle: "Always active; cannot be disabled.";
+                                PillBadge { label: "Esc Esc / " + root.stop-hotkey; }
+                            }
+                            SettingRow {
+                                title: "Extra stop hotkey (optional)";
+                                subtitle: "Additional shortcut to halt active tasks.";
+                                LineEdit { width: 160px; height: 28px; text <=> root.stop-extra-hotkey; placeholder-text: "Optional"; }
+                            }
+                            SettingRow {
+                                title: "Confirm / cancel prompt";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    PillBadge { label: "Enter"; }
+                                    PillBadge { label: "Esc"; }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Btn { label: "Save hotkeys"; primary: true; clicked => { root.save-hotkeys(root.bar-hotkey, root.stop-extra-hotkey); } }
+                                Btn { label: "Restore defaults"; clicked => { root.reset-hotkeys(); } }
+                            }
+                            if (root.shortcut-feedback != ""): Text { text: root.shortcut-feedback; color: Theme.info-fg; font-size: 11px; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+
+            // ---- 8. SETTINGS -> PRIVACY (Capture, Password Masking, Memory, Per-App Notes) ----
+            if (root.active-tab == MainTab.privacy): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "Privacy & Memory"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "WHAT LEAVES THIS PC"; }
+                            SettingRow {
+                                title: "Screen sharing scope";
+                                subtitle: "Whole screen or Private mode (single app only).";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Btn { label: "Whole screen"; primary: root.capture-mode == "screen"; btn-height: 24px; clicked => { root.set-capture-mode("screen", root.private-app); } }
+                                    Btn { label: "One app"; primary: root.capture-mode == "app"; btn-height: 24px; clicked => { root.set-capture-mode("app", root.private-app); } }
+                                }
+                            }
+                            if (root.capture-mode == "app"): SettingRow {
+                                title: "App to share";
+                                LineEdit {
+                                    width: 180px;
+                                    height: 28px;
+                                    text <=> root.private-app;
+                                    placeholder-text: "e.g. Notepad";
+                                    accepted(v) => { root.set-capture-mode("app", v); }
+                                }
+                            }
+                            SettingRow {
+                                title: "Hide Aries overlays from screenshots";
+                                subtitle: "Applies Windows WDA_EXCLUDEFROMCAPTURE to overlays.";
+                                CheckBox { checked <=> root.stealth-exclude-capture; toggled => { root.toggle-stealth-exclude-capture(); } }
+                            }
+                            SettingRow {
+                                title: "Hide password managers";
+                                subtitle: "Blacks out 1Password, Bitwarden, KeePassXC, Dashlane, and credential dialogs.";
+                                CheckBox { checked <=> root.hide-password-managers; toggled => { root.toggle-hide-password-managers(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Hosted screenshots consent";
+                                subtitle: root.screenshot-consent-label;
+                                Btn { label: "Toggle consent"; btn-height: 24px; clicked => { root.toggle-screenshot-consent(); } }
+                            }
+                        }
+                    }
+
+                    // Per-app notes
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            SectionTitle { text: "NOTES FOR ONE APP"; }
+                            Text {
+                                text: "Scoped instructions for a single app (max 200 chars). Never disables safety confirmations.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit { width: 130px; height: 28px; text <=> root.note-app-draft; placeholder-text: "App name"; }
+                                LineEdit { horizontal-stretch: 1; height: 28px; text <=> root.note-text-draft; placeholder-text: "Instruction for this app…"; }
+                                Btn {
+                                    label: "Add";
+                                    primary: true;
+                                    btn-height: 28px;
+                                    clicked => {
+                                        root.add-app-note(root.note-app-draft, root.note-text-draft);
+                                        root.note-text-draft = "";
+                                    }
+                                }
+                            }
+                            if (root.note-feedback != ""): Text { text: root.note-feedback; color: Theme.info-fg; font-size: 11px; }
+                            for n in root.app-notes: HorizontalLayout {
+                                spacing: 8px;
+                                PillBadge { label: n.app; }
+                                Text { text: n.note; color: Theme.text-primary; font-size: 11.5px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                Btn { label: "Remove"; btn-height: 22px; clicked => { root.remove-app-note(n.app); } }
+                            }
+                        }
+                    }
+
+                    // Custom instructions & Memory
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            SectionTitle { text: "MEMORY & INSTRUCTIONS"; }
+                            SettingRow {
+                                title: "Remember short conversation context";
+                                CheckBox { checked <=> root.remembers-conversation; toggled => { root.toggle-remembers-conversation(); } }
+                            }
+                            TextEdit {
+                                height: 60px;
+                                text <=> root.custom-instructions;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Btn { label: "Save instructions"; primary: true; btn-height: 26px; clicked => { root.save-custom-instructions(root.custom-instructions); } }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 26px;
+                                    text <=> root.memory-search;
+                                    placeholder-text: "Search saved memory…";
+                                    edited(v) => { root.memory-search-changed(v); }
+                                }
+                                if (!root.confirm-reset-memory): Btn { label: "Clear all"; btn-height: 26px; clicked => { root.request-reset-memory(); } }
+                                if (root.confirm-reset-memory): HorizontalLayout {
+                                    spacing: 4px;
+                                    Btn { label: "Confirm clear"; danger: true; btn-height: 26px; clicked => { root.confirm-reset-memory-action(); } }
+                                    Btn { label: "Cancel"; btn-height: 26px; clicked => { root.cancel-reset-memory(); } }
+                                }
+                            }
+                            for m in root.memory-rows: Rectangle {
+                                height: 34px;
+                                border-radius: Theme.radius-sm;
+                                background: Theme.surface-subtle;
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+                                    Text { text: m.phrase + " → " + m.action-summary; color: Theme.text-primary; font-size: 11.5px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; }
+                                    if (m.verified): PillBadge { label: "Verified"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                    Btn { label: "Edit"; enabled-btn: !m.read-only; btn-height: 22px; clicked => { root.edit-memory(m.id); } }
+                                    Btn { label: "Delete"; enabled-btn: !m.read-only; btn-height: 22px; clicked => { root.delete-memory(m.id); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 9. SETTINGS -> ABOUT ----
+            if (root.active-tab == MainTab.about): ScrollView {
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+                    alignment: start;
+                    Text { text: "About"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
+
+                    Card {
+                        HorizontalLayout {
+                            padding: 16px;
+                            spacing: 14px;
+                            Image { width: 42px; height: 42px; source: @image-url("../assets/aries.svg"); }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text { text: "Aries"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 17px; font-weight: 700; }
+                                Text { text: "Version " + root.app-version + " · Native Rust + Slint Windows 11 desktop agent."; color: Theme.text-secondary; font-size: 12px; }
+                                Text { text: "Data folder: " + root.data-dir; color: Theme.text-muted; font-size: 11px; }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "APPEARANCE"; }
+                            SettingRow {
+                                title: "Theme";
+                                subtitle: "Follow Windows or override light/dark.";
+                                Btn { label: root.theme-choice; btn-height: 26px; clicked => { root.toggle-theme(); } }
+                            }
+                            SettingRow {
+                                title: "High contrast";
+                                CheckBox { checked <=> root.high-contrast; toggled => { root.set-high-contrast(self.checked); } }
+                            }
+                            SettingRow {
+                                title: "Reduce motion";
+                                CheckBox { checked <=> root.reduce-motion; toggled => { root.set-reduce-motion(self.checked); } }
+                            }
+                        }
+                    }
+
+                    Card {
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+                            SectionTitle { text: "DIAGNOSTICS & UPDATES"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Btn { label: "Copy diagnostic report"; primary: true; clicked => { root.copy-diagnostic-report(); } }
+                                Btn { label: "Open data folder"; clicked => { root.open-data-folder(); } }
+                                Btn { label: "Check for updates"; clicked => { root.check-updates(); } }
+                            }
+                            if (root.diagnostic-feedback != ""): Text { text: root.diagnostic-feedback; color: Theme.info-fg; font-size: 11px; }
+                            Text {
+                                text: "Reports include version, active model/helper names, and settings flags — never API keys, transcripts, or screenshots.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
-

@@ -842,10 +842,11 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
     ui_args.push("ui".into());
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(exe)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new(exe)
             .args(&ui_args)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

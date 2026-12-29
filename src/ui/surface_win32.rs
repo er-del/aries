@@ -384,7 +384,6 @@ mod win32_impl {
         hit_orb_mic: Option<BoxF>,
         hit_shell: Option<BoxF>,
         hit_collapse: Option<BoxF>,
-        hit_expand: Option<BoxF>,
         hit_pill_mic: Option<BoxF>,
         hit_stop: Option<BoxF>,
         hit_resume: Option<BoxF>,
@@ -789,46 +788,6 @@ mod win32_impl {
         );
         buf.shape_until_scroll(fonts, false);
         buf.layout_runs().fold(0.0f32, |acc, r| acc.max(r.line_w))
-    }
-
-    fn draw_icon_expand(
-        pix: &mut Pixmap,
-        cx: f32,
-        cy: f32,
-        s: f32,
-        is_panel: bool,
-        col: tiny_skia::Color,
-    ) {
-        let mut pb = PathBuilder::new();
-        let d = 4.2 * s;
-        if is_panel {
-            // Chevron up (back to Pill)
-            pb.move_to(cx - d, cy + d * 0.45);
-            pb.line_to(cx, cy - d * 0.55);
-            pb.line_to(cx + d, cy + d * 0.45);
-        } else {
-            // Chevron down (open Panel)
-            pb.move_to(cx - d, cy - d * 0.45);
-            pb.line_to(cx, cy + d * 0.55);
-            pb.line_to(cx + d, cy - d * 0.45);
-        }
-        if let Some(p) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(col);
-            paint.anti_alias = true;
-            pix.stroke_path(
-                &p,
-                &paint,
-                &Stroke {
-                    width: 1.6 * s,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Default::default()
-                },
-                Transform::identity(),
-                None,
-            );
-        }
     }
 
     fn draw_icon_collapse(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, col: tiny_skia::Color) {
@@ -1403,7 +1362,6 @@ mod win32_impl {
         hit_orb_mic: Option<BoxF>,
         hit_shell: Option<BoxF>,
         hit_collapse: Option<BoxF>,
-        hit_expand: Option<BoxF>,
         hit_pill_mic: Option<BoxF>,
         hit_stop: Option<BoxF>,
         hit_resume: Option<BoxF>,
@@ -1794,30 +1752,8 @@ mod win32_impl {
         draw_icon_collapse(pix, col_x + btn_sz * 0.5, btn_y + btn_sz * 0.5, s, pal.icon);
         hits.hit_collapse = Some(BoxF { x: col_x, y: btn_y, w: btn_sz, h: btn_sz });
 
-        // Expand / Collapse Panel button
-        let ex_x = col_x - 5.0 * s - btn_sz;
-        fill_round_rect(
-            pix,
-            ex_x,
-            btn_y,
-            btn_sz,
-            btn_sz,
-            btn_sz * 0.5,
-            pal.btn_bg,
-            Some((pal.btn_border, 0.85 * s)),
-        );
-        draw_icon_expand(
-            pix,
-            ex_x + btn_sz * 0.5,
-            btn_y + btn_sz * 0.5,
-            s,
-            inp.form == SurfaceForm::Panel,
-            pal.icon,
-        );
-        hits.hit_expand = Some(BoxF { x: ex_x, y: btn_y, w: btn_sz, h: btn_sz });
-
-        // Mic button on Pill using unified MicState color token
-        let mic_x = ex_x - 5.0 * s - btn_sz;
+        // Mic button on Pill using unified MicState color token (expand button removed; collapse kept)
+        let mic_x = col_x - 5.0 * s - btn_sz;
         let (mr, mg, mb) = inp.mic_state.color_rgb();
         let mic_bg = if inp.mic_state == MicState::Off {
             pal.btn_bg
@@ -2551,7 +2487,6 @@ mod win32_impl {
             self.hit_orb_mic = hits.hit_orb_mic;
             self.hit_shell = hits.hit_shell;
             self.hit_collapse = hits.hit_collapse;
-            self.hit_expand = hits.hit_expand;
             self.hit_pill_mic = hits.hit_pill_mic;
             self.hit_stop = hits.hit_stop;
             self.hit_resume = hits.hit_resume;
@@ -2877,14 +2812,6 @@ mod win32_impl {
                     }
                     if st.hit_collapse.is_some_and(|b| b.contains(lx, ly)) {
                         st.collapse_to_orb(true);
-                        return;
-                    }
-                    if st.hit_expand.is_some_and(|b| b.contains(lx, ly)) {
-                        st.set_form(if st.form == SurfaceForm::Panel {
-                            SurfaceForm::Pill
-                        } else {
-                            SurfaceForm::Panel
-                        });
                         return;
                     }
                     if st.hit_stop.is_some_and(|b| b.contains(lx, ly)) {
@@ -3242,7 +3169,6 @@ mod win32_impl {
                     hit_orb_mic: None,
                     hit_shell: None,
                     hit_collapse: None,
-                    hit_expand: None,
                     hit_pill_mic: None,
                     hit_stop: None,
                     hit_resume: None,
@@ -3377,7 +3303,6 @@ mod win32_impl {
                     }
                     SurfaceForm::Pill => {
                         assert!(hits.hit_collapse.is_some());
-                        assert!(hits.hit_expand.is_some());
                         assert!(hits.hit_pill_mic.is_some());
                         assert!(hits.hit_input.is_some());
                     }

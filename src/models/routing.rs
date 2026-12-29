@@ -163,7 +163,10 @@ impl ProfileConfig {
         }
         Some(match self.adapter.as_str() {
             "deepseek-chat" => "DEEPSEEK_API_KEY",
-            "gemini-live" | "gemini-http" => "GEMINI_API_KEY",
+            "gemini-live" | "gemini-http" | "gemini-decision" | "gemini-decisions" => {
+                "GEMINI_API_KEY"
+            }
+            "jev" | "typesafe" => "TYPESAFE_API_KEY",
             "qwen-omni-realtime" => "DASHSCOPE_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
             "cerebras" => "CEREBRAS_API_KEY",
@@ -203,6 +206,10 @@ impl ProfileConfig {
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
                 "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-decision" | "gemini-decisions" => {
+                    Some("https://generativelanguage.googleapis.com/v1beta")
+                }
+                "jev" | "typesafe" => Some("https://api.typesafe.ai/v1"),
                 "openai-compat"
                 | "openai-responses"
                 | "openai-decisions"

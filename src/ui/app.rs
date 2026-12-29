@@ -344,7 +344,7 @@ fn load_recent_surface_items(data_dir: &std::path::Path) -> Vec<SurfaceRecent> {
                 "1 call"
             };
             SurfaceRecent {
-                title: r.action.to_string(),
+                title: r.request.to_string(),
                 meta: format!("{} · {} · {}", r.time, calls, r.source),
                 zero_calls: r.model_calls == 0,
             }
@@ -777,8 +777,133 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     ui.set_skipped_log_lines(skipped as i32);
     ui.set_needs_setup(!has_provider_ready.load(Ordering::Relaxed));
     ui.set_providers(ModelRc::new(VecModel::from(providers)));
+    let raw_activity: Vec<_> = raw_activity;
     ui.set_activity_rows(ModelRc::new(VecModel::from(raw_activity)));
     ui.set_memory_rows(ModelRc::new(VecModel::from(memory_vm.borrow().visible_rows())));
+    // Initialize Freefall-inspired main menu settings, Helper/Decision model, STT catalog, and app notes
+    let app_notes_path = crate::ui::app_notes::default_app_notes_path();
+    let app_notes_store = Rc::new(RefCell::new(crate::ui::app_notes::AppNotesStore::load(
+        &app_notes_path,
+    )));
+    let build_app_note_rows = |store: &crate::ui::app_notes::AppNotesStore| -> Vec<crate::ui::AppNoteRow> {
+        store
+            .apps
+            .iter()
+            .flat_map(|(app, notes)| {
+                notes.iter().map(move |note| crate::ui::AppNoteRow {
+                    app: app.as_str().into(),
+                    note: note.as_str().into(),
+                })
+            })
+            .collect()
+    };
+    ui.set_app_notes(ModelRc::new(VecModel::from(build_app_note_rows(
+        &app_notes_store.borrow(),
+    ))));
+    let build_stt_rows = |active_id: &str,
+                          downloading: Option<(&str, u8)>|
+     -> Vec<crate::ui::LocalSttRow> {
+        crate::ui::stt_models::LOCAL_STT_MODELS
+            .iter()
+            .map(|m| {
+                let state = if downloading.is_some_and(|(id, _)| id == m.id) {
+                    crate::ui::stt_models::SttInstallState::Downloading(
+                        downloading.unwrap().1,
+                    )
+                } else {
+                    crate::ui::stt_models::check_installed(m)
+                };
+                let is_ready = matches!(state, crate::ui::stt_models::SttInstallState::Ready);
+                let (is_downloading, progress_pct) = match state {
+                    crate::ui::stt_models::SttInstallState::Downloading(p) => (true, p as i32),
+                    _ => (false, 0),
+                };
+                crate::ui::LocalSttRow {
+                    id: m.id.into(),
+                    name: m.name.into(),
+                    size_label: m.size_label.into(),
+                    note: m.note.into(),
+                    recommended: m.recommended,
+                    state_label: state.label().into(),
+                    is_ready,
+                    is_downloading,
+                    progress_pct,
+                    active: is_ready && active_id == m.id,
+                }
+            })
+            .collect()
+    };
+    {
+        let p = prefs.lock().unwrap();
+        let deciders = crate::ui::main_vm::load_decider_providers_from_toml(
+            &toml_text,
+            &p.decider_provider,
+        );
+        let active_decider_name = deciders
+            .iter()
+            .find(|d| d.id == p.decider_provider.as_str())
+            .map(|d| d.name.to_string())
+            .unwrap_or_else(|| "Built-in Local (Offline)".into());
+        ui.set_decider_provider_id(p.decider_provider.as_str().into());
+        ui.set_decider_provider_name(active_decider_name.into());
+        ui.set_decider_model(p.decider_model.as_str().into());
+        ui.set_decider_endpoint(p.decider_endpoint.as_str().into());
+        ui.set_decider_providers(ModelRc::new(VecModel::from(deciders)));
+        ui.set_custom_endpoint(p.custom_endpoint.as_str().into());
+        ui.set_custom_model(p.custom_model.as_str().into());
+        ui.set_use_chatgpt_plan(p.use_chatgpt_plan);
+        ui.set_execution_style(p.execution_style.as_str().into());
+        ui.set_speed_mode(p.speed_mode.as_str().into());
+        ui.set_show_buddy(p.show_buddy);
+        ui.set_follow_cursor(p.follow_cursor);
+        ui.set_drawing_on(p.drawing_on);
+        ui.set_drawings_visible(p.drawings_visible);
+        ui.set_confirm_risky(p.confirm_risky);
+        ui.set_confirm_countdown_secs(p.confirm_countdown_secs.clamp(1, 10) as i32);
+        ui.set_pointer_tolerance(p.pointer_tolerance.as_str().into());
+        ui.set_capture_mode(p.capture_mode.as_str().into());
+        ui.set_private_app(p.private_app.as_str().into());
+        ui.set_hide_password_managers(p.hide_password_managers);
+        ui.set_voice_stays_local(p.voice_stays_local);
+        ui.set_silence_duration_ms(p.silence_duration_ms.clamp(200, 2000) as i32);
+        ui.set_keep_listening_secs(p.keep_listening_secs.clamp(5, 120) as i32);
+        ui.set_voice_language(if p.voice_language.is_empty() {
+            "Auto".into()
+        } else {
+            p.voice_language.as_str().into()
+        });
+        ui.set_microphone_name(if p.microphone_name.is_empty() {
+            "System default".into()
+        } else {
+            p.microphone_name.as_str().into()
+        });
+        ui.set_speak_replies(p.speak_replies);
+        ui.set_tts_engine(p.tts_engine.as_str().into());
+        ui.set_tts_rate_pct(p.tts_rate_pct as i32);
+        ui.set_stop_extra_hotkey(p.stop_extra_hotkey.as_str().into());
+        ui.set_live_mode(p.live_mode);
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_local_stt_models(ModelRc::new(VecModel::from(build_stt_rows(
+            &p.local_stt_model,
+            None,
+        ))));
+    }
+    // Check Codex CLI & local Python STT runtime off the UI thread (zero startup freeze!)
+    {
+        let ui_w = ui.as_weak();
+        thread::spawn(move || {
+            let status = crate::ui::codex_plan::check_codex_status();
+            let (_ok, stt_msg) = crate::ui::stt_models::detect_python_stt_runtime();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_codex_usable(status.usable());
+                    u.set_codex_can_sign_in(status.can_sign_in());
+                    u.set_codex_status_text(status.summary().into());
+                    u.set_stt_runtime_status(stt_msg.into());
+                }
+            });
+        });
+    }
     if !hooks_live {
         ui.set_key_feedback(
             "Physical-input verification hook is unavailable; Enable Full is disabled.".into(),
@@ -2782,6 +2907,1016 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 surf_sw.clone(),
             ) {
                 *slot.borrow_mut() = Some(sw);
+            }
+        });
+    }
+
+    // --- Freefall-inspired Main Menu callbacks ---
+    let copy_text_to_clipboard = |text: String| -> bool {
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            let Ok(mut child) = Command::new("clip.exe")
+                .creation_flags(0x0800_0000)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            child.wait().is_ok_and(|s| s.success())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = text;
+            false
+        }
+    };
+
+    // Ask / Stop / Live / Replay
+    {
+        let disp = dispatch_cmd.clone();
+        ui.on_submit_ask(move |text| {
+            let t = text.trim().to_string();
+            if !t.is_empty() {
+                let (hwnd, title) = capture_external_foreground();
+                disp(t, hwnd, title, false, false);
+            }
+        });
+    }
+    {
+        let tstop = trigger_stop.clone();
+        ui.on_stop_task(move || {
+            tstop();
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_toggle_live_mode(move |on| {
+            let local_only = {
+                let mut p = pr.lock().unwrap();
+                if on && (p.voice_stays_local || !p.local_stt_model.is_empty()) {
+                    false
+                } else {
+                    p.live_mode = on;
+                    let _ = p.save_to(&pp);
+                    p.live_mode
+                }
+            };
+            if let Some(u) = ui_w.upgrade() {
+                if on && !local_only {
+                    u.set_live_mode(false);
+                    u.set_stt_feedback(
+                        "Live mode stays off while local-only speech to text is enabled.".into(),
+                    );
+                } else if u.get_mic_on() != on {
+                    u.invoke_toggle_mic();
+                }
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_execution_style(move |style| {
+            let s = style.to_string();
+            let allowed = if s == "drive" {
+                load_authorized_mode() == PermissionMode::Full
+            } else {
+                true
+            };
+            if !allowed {
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_active_tab(MainTab::Safety);
+                }
+                return;
+            }
+            {
+                let mut p = pr.lock().unwrap();
+                p.execution_style = s.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_execution_style(s.into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_copy_answer(move || {
+            if let Some(u) = ui_w.upgrade() {
+                let text = u.get_answer_text().to_string();
+                let ok = copy_text_to_clipboard(text);
+                u.set_diagnostic_feedback(
+                    if ok { "Copied answer." } else { "Could not copy." }.into(),
+                );
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_insert_answer(move || {
+            if let Some(u) = ui_w.upgrade() {
+                let text = u.get_answer_text().to_string();
+                let ok = copy_text_to_clipboard(text);
+                u.set_diagnostic_feedback(
+                    if ok {
+                        "Copied answer to clipboard — paste where needed (safe insert)."
+                    } else {
+                        "Could not copy answer."
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_dismiss_answer(move || {
+            if let Some(u) = ui_w.upgrade() {
+                u.set_answer_text("".into());
+                u.set_answer_is_error(false);
+            }
+        });
+    }
+    {
+        let disp = dispatch_cmd.clone();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_replay_task(move |req| {
+            let text = req.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            {
+                let mut p = pr.lock().unwrap();
+                p.execution_style = "dry-run".into();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_execution_style("dry-run".into());
+                u.set_active_tab(MainTab::Home);
+            }
+            let (hwnd, title) = capture_external_foreground();
+            disp(text, hwnd, title, false, false);
+        });
+    }
+
+    // History search, copy log, CSV export
+    {
+        let aa = all_activity.clone();
+        let af = current_activity_filter.clone();
+        let ui_w = ui.as_weak();
+        ui.on_history_search_changed(move |q| {
+            let query = q.trim().to_ascii_lowercase();
+            let f = af.lock().unwrap().clone();
+            let rows: Vec<_> = filter_activity_rows(&aa.lock().unwrap(), &f)
+                .into_iter()
+                .filter(|r| {
+                    query.is_empty()
+                        || r.request.to_ascii_lowercase().contains(&query)
+                        || r.outcome.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_activity_rows(ModelRc::new(VecModel::from(rows)));
+            }
+        });
+    }
+    {
+        let aa = all_activity.clone();
+        let ui_w = ui.as_weak();
+        ui.on_copy_history_log(move || {
+            let text = aa
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| format!("{}\t{}\t{}\t{} ms", r.time, r.request, r.outcome, r.latency_ms))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let ok = copy_text_to_clipboard(text);
+            if let Some(u) = ui_w.upgrade() {
+                u.set_diagnostic_feedback(
+                    if ok { "Copied history log." } else { "Could not copy log." }.into(),
+                );
+            }
+        });
+    }
+    {
+        let aa = all_activity.clone();
+        let dd = data_dir.clone();
+        let ui_w = ui.as_weak();
+        ui.on_export_activity_csv(move || {
+            let path = dd.join("history_export.csv");
+            let mut csv = String::from("time,source,request,outcome,latency_ms,model_calls\n");
+            for r in aa.lock().unwrap().iter() {
+                csv.push_str(&format!(
+                    "\"{}\",\"{}\",\"{}\",\"{}\",{},{}\n",
+                    r.time,
+                    r.source,
+                    r.request.replace('"', "\"\""),
+                    r.outcome.replace('"', "\"\""),
+                    r.latency_ms,
+                    r.model_calls
+                ));
+            }
+            let msg = match std::fs::write(&path, csv) {
+                Ok(()) => format!("Exported history to {}", path.display()),
+                Err(e) => format!("Export failed: {e}"),
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_diagnostic_feedback(msg.into());
+            }
+        });
+    }
+
+    // Diagnostic report (never includes keys, transcripts, or screenshots!)
+    {
+        let pr = prefs.clone();
+        let ui_w = ui.as_weak();
+        ui.on_copy_diagnostic_report(move || {
+            let report = {
+                let p = pr.lock().unwrap();
+                format!(
+                    "Aries Diagnostic Report\nVersion: {}\nPrimary provider: {}\nCustom endpoint set: {}\nHelper/Decision: {} ({})\nExecution style: {}\nVoice local: {}\nLocal STT model: {}\nHide password managers: {}\nStealth capture exclude: {}\nConfirm risky: {} ({} s)\n",
+                    env!("CARGO_PKG_VERSION"),
+                    p.active_provider.as_deref().unwrap_or("gemini"),
+                    !p.custom_endpoint.trim().is_empty(),
+                    p.decider_provider,
+                    p.decider_model,
+                    p.execution_style,
+                    p.voice_stays_local,
+                    if p.local_stt_model.is_empty() { "cloud" } else { &p.local_stt_model },
+                    p.hide_password_managers,
+                    p.stealth_exclude_capture,
+                    p.confirm_risky,
+                    p.confirm_countdown_secs,
+                )
+            };
+            let ok = copy_text_to_clipboard(report);
+            if let Some(u) = ui_w.upgrade() {
+                u.set_diagnostic_feedback(
+                    if ok {
+                        "Copied diagnostic report (no keys or screenshots included)."
+                    } else {
+                        "Could not copy diagnostic report."
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_check_updates(move || {
+            let w = ui_w.clone();
+            thread::spawn(move || {
+                let msg = format!(
+                    "Running Aries v{} (local build). Automatic release downloads are opt-in.",
+                    env!("CARGO_PKG_VERSION")
+                );
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_diagnostic_feedback(msg.into());
+                    }
+                });
+            });
+        });
+    }
+    {
+        let dd = data_dir.clone();
+        ui.on_open_data_folder(move || {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer.exe").arg(&dd).spawn();
+            }
+        });
+    }
+    {
+        let sf = stop_flag.clone();
+        #[cfg(windows)]
+        let surf_q = surface.clone();
+        ui.on_quit_app(move || {
+            sf.store(true, Ordering::Relaxed);
+            #[cfg(windows)]
+            if let Some(ref s) = surf_q {
+                s.quit();
+            }
+            let _ = slint::quit_event_loop();
+        });
+    }
+
+    // Helper / Decision model selection & custom config
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let toml_d = toml_text.clone();
+        let ui_w = ui.as_weak();
+        ui.on_select_decider(move |id| {
+            let id_s = id.to_string();
+            let list = crate::ui::main_vm::load_decider_providers_from_toml(&toml_d, &id_s);
+            let picked = list.iter().find(|d| d.id == id_s.as_str()).cloned();
+            let (name, def_model, def_url) = picked
+                .map(|d| (d.name.to_string(), d.default_model.to_string(), d.base_url.to_string()))
+                .unwrap_or_else(|| (id_s.clone(), String::new(), String::new()));
+            {
+                let mut p = pr.lock().unwrap();
+                p.decider_provider = id_s.clone();
+                if !def_model.is_empty() {
+                    p.decider_model = def_model.clone();
+                }
+                if id_s != "custom" {
+                    p.decider_endpoint = def_url.clone();
+                }
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_decider_provider_id(id_s.into());
+                u.set_decider_provider_name(name.clone().into());
+                if !def_model.is_empty() {
+                    u.set_decider_model(def_model.into());
+                }
+                u.set_decider_endpoint(def_url.into());
+                u.set_decider_providers(ModelRc::new(VecModel::from(list)));
+                u.set_decider_feedback(format!("Helper decision model set to {name}.").into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_save_decider_config(move |id, model, endpoint| {
+            let id_s = id.to_string();
+            let m = model.trim().to_string();
+            let ep = endpoint.trim().to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.decider_provider = id_s;
+                p.decider_model = m.clone();
+                p.decider_endpoint = ep.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_decider_feedback(
+                    format!("Saved decision route: model='{m}' endpoint='{ep}'.").into(),
+                );
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_save_custom_endpoint(move |endpoint, model| {
+            let ep = endpoint.trim().to_string();
+            let m = model.trim().to_string();
+            if !ep.is_empty() && !(ep.starts_with("http://") || ep.starts_with("https://")) {
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_custom_endpoint_feedback("Endpoint URL must start with http:// or https://".into());
+                }
+                return;
+            }
+            {
+                let mut p = pr.lock().unwrap();
+                p.custom_endpoint = ep.clone();
+                p.custom_model = m.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_custom_endpoint_feedback(
+                    if ep.is_empty() {
+                        "Cleared custom endpoint."
+                    } else {
+                        "Saved custom endpoint."
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+
+    // ChatGPT / Codex CLI login plan
+    {
+        let ui_w = ui.as_weak();
+        ui.on_check_codex_plan(move || {
+            let w = ui_w.clone();
+            thread::spawn(move || {
+                let status = crate::ui::codex_plan::check_codex_status();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_codex_usable(status.usable());
+                        u.set_codex_can_sign_in(status.can_sign_in());
+                        u.set_codex_status_text(status.summary().into());
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_sign_in_codex(move || {
+            let msg = match crate::ui::codex_plan::launch_codex_login() {
+                Ok(m) => m,
+                Err(e) => e,
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_codex_status_text(msg.into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_toggle_use_chatgpt_plan(move |on| {
+            {
+                let mut p = pr.lock().unwrap();
+                p.use_chatgpt_plan = on;
+                if on {
+                    p.active_provider = Some("chatgpt".into());
+                }
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade()
+                && on
+            {
+                u.set_active_provider("ChatGPT Plan (Codex CLI)".into());
+                u.set_active_model(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into());
+            }
+        });
+    }
+
+    // General / Safety / Appearance toggles
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_set_high_contrast(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.high_contrast = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_set_reduce_motion(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.reduce_motion = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_show_buddy(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.show_buddy = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_follow_cursor(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.follow_cursor = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_drawing_on(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.drawing_on = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_drawings_visible(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.drawings_visible = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_speed_mode(move |mode| {
+            let m = mode.to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.speed_mode = m.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_speed_mode(m.into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_confirm_risky(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.confirm_risky = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_confirm_countdown(move |secs| {
+            let clamped = secs.clamp(1, 10) as u8;
+            {
+                let mut p = pr.lock().unwrap();
+                p.confirm_countdown_secs = clamped;
+                p.action_timer_ms = u64::from(clamped) * 1000;
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_confirm_countdown_secs(clamped as i32);
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_pointer_tolerance(move |tol| {
+            let t = tol.to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.pointer_tolerance = t.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_pointer_tolerance(t.into());
+            }
+        });
+    }
+
+    // Shortcuts
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_save_hotkeys(move |bar, extra_stop| {
+            let b = bar.trim().to_string();
+            let s = extra_stop.trim().to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.command_bar_hotkey = Some(b.clone());
+                p.stop_extra_hotkey = s.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_shortcut_feedback("Hotkeys saved (restart Aries if global registration changes).".into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_reset_hotkeys(move || {
+            {
+                let mut p = pr.lock().unwrap();
+                p.command_bar_hotkey = Some(DEFAULT_COMMAND_BAR_HOTKEY.into());
+                p.stop_extra_hotkey.clear();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_bar_hotkey(DEFAULT_COMMAND_BAR_HOTKEY.into());
+                u.set_stop_extra_hotkey("".into());
+                u.set_shortcut_feedback("Restored default hotkeys.".into());
+            }
+        });
+    }
+
+    // Privacy & Per-app notes
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_capture_mode(move |mode, app_name| {
+            let m = mode.to_string();
+            let a = app_name.trim().to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.capture_mode = m.clone();
+                p.private_app = a.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_capture_mode(m.into());
+                u.set_private_app(a.into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_hide_password_managers(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.hide_password_managers = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let notes = app_notes_store.clone();
+        let np = app_notes_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_add_app_note(move |app, note| {
+            let res = notes.borrow_mut().add_note(app.as_str(), note.as_str());
+            if let Some(u) = ui_w.upgrade() {
+                match res {
+                    Ok(()) => {
+                        let _ = notes.borrow().save(&np);
+                        let rows: Vec<crate::ui::AppNoteRow> = notes
+                            .borrow()
+                            .apps
+                            .iter()
+                            .flat_map(|(a, list)| {
+                                list.iter().map(move |n| crate::ui::AppNoteRow {
+                                    app: a.as_str().into(),
+                                    note: n.as_str().into(),
+                                })
+                            })
+                            .collect();
+                        u.set_app_notes(ModelRc::new(VecModel::from(rows)));
+                        u.set_note_feedback("App note saved.".into());
+                    }
+                    Err(e) => u.set_note_feedback(e.into()),
+                }
+            }
+        });
+    }
+    {
+        let notes = app_notes_store.clone();
+        let np = app_notes_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_remove_app_note(move |app| {
+            notes.borrow_mut().remove_app(app.as_str());
+            let _ = notes.borrow().save(&np);
+            let rows: Vec<crate::ui::AppNoteRow> = notes
+                .borrow()
+                .apps
+                .iter()
+                .flat_map(|(a, list)| {
+                    list.iter().map(move |n| crate::ui::AppNoteRow {
+                        app: a.as_str().into(),
+                        note: n.as_str().into(),
+                    })
+                })
+                .collect();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_app_notes(ModelRc::new(VecModel::from(rows)));
+                u.set_note_feedback("Removed app note.".into());
+            }
+        });
+    }
+
+    // Voice & Local STT downloader (real streaming download + cancel + remove)
+    let stt_cancel = Arc::new(AtomicBool::new(false));
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_voice_stays_local(move |on| {
+            {
+                let mut p = pr.lock().unwrap();
+                p.voice_stays_local = on;
+                if on {
+                    p.live_mode = false;
+                }
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade()
+                && on
+            {
+                u.set_live_mode(false);
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_silence_duration(move |ms| {
+            let v = ms.clamp(200, 2000) as u64;
+            {
+                let mut p = pr.lock().unwrap();
+                p.silence_duration_ms = v;
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_silence_duration_ms(v as i32);
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_keep_listening(move |secs| {
+            let v = secs.clamp(5, 120) as u64;
+            {
+                let mut p = pr.lock().unwrap();
+                p.keep_listening_secs = v;
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_keep_listening_secs(v as i32);
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        const LANGS: &[&str] = &["Auto", "en", "es", "fr", "de", "pt", "hi", "ar", "zh", "ja", "ko", "ru"];
+        ui.on_cycle_voice_language(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                let cur = if p.voice_language.is_empty() { "Auto" } else { p.voice_language.as_str() };
+                let idx = LANGS.iter().position(|l| *l == cur).unwrap_or(0);
+                let val = LANGS[(idx + 1) % LANGS.len()];
+                p.voice_language = if val == "Auto" { String::new() } else { val.into() };
+                let _ = p.save_to(&pp);
+                val
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_voice_language(next.into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_speak_replies(move |v| {
+            let mut p = pr.lock().unwrap();
+            p.speak_replies = v;
+            let _ = p.save_to(&pp);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_set_tts_engine(move |engine| {
+            let e = engine.to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.tts_engine = e.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_tts_engine(e.into());
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_test_voice_reply(move || {
+            let w = ui_w.clone();
+            thread::spawn(move || {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    let ok = std::process::Command::new("powershell.exe")
+                        .args([
+                            "-NoProfile",
+                            "-Command",
+                            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak('Aries voice output is working.')",
+                        ])
+                        .creation_flags(0x0800_0000)
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    let msg = if ok {
+                        "Played test reply via Windows Speech."
+                    } else {
+                        "Could not play test reply."
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(u) = w.upgrade() {
+                            u.set_stt_feedback(msg.into());
+                        }
+                    });
+                }
+            });
+        });
+    }
+    {
+        let cancel_dl = stt_cancel.clone();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_download_stt_model(move |id| {
+            let id_s = id.to_string();
+            cancel_dl.store(false, Ordering::Release);
+            let cancel_t = cancel_dl.clone();
+            let pr_t = pr.clone();
+            let pp_t = pp.clone();
+            let w = ui_w.clone();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_stt_feedback(format!("Starting download for {id_s}…").into());
+            }
+            thread::spawn(move || {
+                let id_for_cb = id_s.clone();
+                let w_prog = w.clone();
+                let res = crate::ui::stt_models::download_model_blocking(
+                    &id_s,
+                    cancel_t,
+                    move |pct| {
+                        let id_p = id_for_cb.clone();
+                        let w_p = w_prog.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = w_p.upgrade() {
+                                let rows: Vec<crate::ui::LocalSttRow> =
+                                    crate::ui::stt_models::LOCAL_STT_MODELS
+                                        .iter()
+                                        .map(|m| {
+                                            let is_dl = m.id == id_p;
+                                            let ready = matches!(
+                                                crate::ui::stt_models::check_installed(m),
+                                                crate::ui::stt_models::SttInstallState::Ready
+                                            );
+                                            crate::ui::LocalSttRow {
+                                                id: m.id.into(),
+                                                name: m.name.into(),
+                                                size_label: m.size_label.into(),
+                                                note: m.note.into(),
+                                                recommended: m.recommended,
+                                                state_label: if is_dl {
+                                                    format!("Downloading {pct}%")
+                                                } else if ready {
+                                                    "Installed".into()
+                                                } else {
+                                                    "Not downloaded".into()
+                                                }
+                                                .into(),
+                                                is_ready: ready,
+                                                is_downloading: is_dl,
+                                                progress_pct: if is_dl { pct as i32 } else { 0 },
+                                                active: false,
+                                            }
+                                        })
+                                        .collect();
+                                u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+                            }
+                        });
+                    },
+                );
+                let active_after = match &res {
+                    Ok(_) => {
+                        let mut p = pr_t.lock().unwrap();
+                        p.local_stt_model = id_s.clone();
+                        p.voice_stays_local = true;
+                        p.live_mode = false;
+                        let _ = p.save_to(&pp_t);
+                        id_s.clone()
+                    }
+                    Err(_) => pr_t.lock().unwrap().local_stt_model.clone(),
+                };
+                let msg = match res {
+                    Ok(path) => format!("Downloaded to {}", path.display()),
+                    Err(e) => format!("Download stopped: {e}"),
+                };
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_stt_feedback(msg.into());
+                        let rows: Vec<crate::ui::LocalSttRow> =
+                            crate::ui::stt_models::LOCAL_STT_MODELS
+                                .iter()
+                                .map(|m| {
+                                    let ready = matches!(
+                                        crate::ui::stt_models::check_installed(m),
+                                        crate::ui::stt_models::SttInstallState::Ready
+                                    );
+                                    crate::ui::LocalSttRow {
+                                        id: m.id.into(),
+                                        name: m.name.into(),
+                                        size_label: m.size_label.into(),
+                                        note: m.note.into(),
+                                        recommended: m.recommended,
+                                        state_label: if ready { "Installed" } else { "Not downloaded" }.into(),
+                                        is_ready: ready,
+                                        is_downloading: false,
+                                        progress_pct: 0,
+                                        active: ready && m.id == active_after,
+                                    }
+                                })
+                                .collect();
+                        u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+                    }
+                });
+            });
+        });
+    }
+    {
+        let cancel_btn = stt_cancel;
+        ui.on_cancel_stt_download(move || {
+            cancel_btn.store(true, Ordering::Release);
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_use_stt_model(move |id| {
+            let id_s = id.to_string();
+            {
+                let mut p = pr.lock().unwrap();
+                p.local_stt_model = id_s.clone();
+                p.voice_stays_local = !id_s.is_empty();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_voice_stays_local(!id_s.is_empty());
+                u.set_stt_feedback(format!("Selected local STT model: {id_s}").into());
+                let rows: Vec<crate::ui::LocalSttRow> = crate::ui::stt_models::LOCAL_STT_MODELS
+                    .iter()
+                    .map(|m| {
+                        let ready = matches!(
+                            crate::ui::stt_models::check_installed(m),
+                            crate::ui::stt_models::SttInstallState::Ready
+                        );
+                        crate::ui::LocalSttRow {
+                            id: m.id.into(),
+                            name: m.name.into(),
+                            size_label: m.size_label.into(),
+                            note: m.note.into(),
+                            recommended: m.recommended,
+                            state_label: if ready { "Installed" } else { "Not downloaded" }.into(),
+                            is_ready: ready,
+                            is_downloading: false,
+                            progress_pct: 0,
+                            active: ready && m.id == id_s,
+                        }
+                    })
+                    .collect();
+                u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_remove_stt_model(move |id| {
+            let id_s = id.to_string();
+            let msg = match crate::ui::stt_models::remove_model(&id_s) {
+                Ok(()) => {
+                    let mut p = pr.lock().unwrap();
+                    if p.local_stt_model == id_s {
+                        p.local_stt_model.clear();
+                        let _ = p.save_to(&pp);
+                    }
+                    format!("Removed {id_s}.")
+                }
+                Err(e) => e,
+            };
+            let active_id = pr.lock().unwrap().local_stt_model.clone();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_stt_feedback(msg.into());
+                let rows: Vec<crate::ui::LocalSttRow> = crate::ui::stt_models::LOCAL_STT_MODELS
+                    .iter()
+                    .map(|m| {
+                        let ready = matches!(
+                            crate::ui::stt_models::check_installed(m),
+                            crate::ui::stt_models::SttInstallState::Ready
+                        );
+                        crate::ui::LocalSttRow {
+                            id: m.id.into(),
+                            name: m.name.into(),
+                            size_label: m.size_label.into(),
+                            note: m.note.into(),
+                            recommended: m.recommended,
+                            state_label: if ready { "Installed" } else { "Not downloaded" }.into(),
+                            is_ready: ready,
+                            is_downloading: false,
+                            progress_pct: 0,
+                            active: ready && m.id == active_id,
+                        }
+                    })
+                    .collect();
+                u.set_local_stt_models(ModelRc::new(VecModel::from(rows)));
             }
         });
     }

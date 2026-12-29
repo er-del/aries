@@ -41,7 +41,10 @@ SOFTWARE.
 ### Freefall (MIT)
 Source: https://github.com/walidboulanouar/freefall
 Used for: ported design ideas and concepts (instant command grammar, streaming
-line-command parser, stream deduplication guard, kill switch, and safety rules).
+line-command parser, stream deduplication guard, kill switch, safety rules,
+main menu sidebar/popover/settings/history layout, Google Gemini Decisions API
+adapter, ChatGPT/Codex CLI status detection, local STT model catalog, and
+per-app notes store).
 
 ```text
 MIT License

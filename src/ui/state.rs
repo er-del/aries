@@ -203,6 +203,120 @@ pub struct UiPreferences {
     /// Process/app names Aries should leave alone.
     #[serde(default)]
     pub blocked_apps: Vec<String>,
+    // --- Freefall-inspired main menu settings (all backward-compatible) ---
+    /// Preferred mode displayed in the 4-way mode bar ("dry-run" | "background" | "drive" | "guide").
+    /// Note: "drive" still requires explicit Full mode authorization via physical click gate.
+    #[serde(default = "default_execution_style")]
+    pub execution_style: String,
+    /// Action pacing ("careful" | "balanced" | "fast").
+    #[serde(default = "default_speed_mode")]
+    pub speed_mode: String,
+    /// Show the floating companion / orb overlay.
+    #[serde(default = "default_true")]
+    pub show_buddy: bool,
+    /// Follow mouse cursor when idle.
+    #[serde(default = "default_true")]
+    pub follow_cursor: bool,
+    /// Allow Aries to draw ink annotations / step highlights on screen.
+    #[serde(default = "default_true")]
+    pub drawing_on: bool,
+    /// Include drawings inside captured screenshots (never in Private mode).
+    #[serde(default)]
+    pub drawings_visible: bool,
+    /// Ask before risky actions (sending, deleting, paying, passwords).
+    #[serde(default = "default_true")]
+    pub confirm_risky: bool,
+    /// Confirmation countdown in seconds (1..=10; timeout cancels).
+    #[serde(default = "default_confirm_countdown_secs")]
+    pub confirm_countdown_secs: u8,
+    /// Pointer takeover tolerance ("sensitive" | "standard" | "assistive").
+    #[serde(default = "default_pointer_tolerance")]
+    pub pointer_tolerance: String,
+    /// Capture scope ("screen" | "app").
+    #[serde(default = "default_capture_mode")]
+    pub capture_mode: String,
+    /// App title shared when `capture_mode == "app"`.
+    #[serde(default)]
+    pub private_app: String,
+    /// Mask password manager windows in frames before sending.
+    #[serde(default = "default_true")]
+    pub hide_password_managers: bool,
+    /// Helper / decision model provider id ("local" | "gemini_decision" | "jev" | "openrouter_jev" | "openai_decisions" | "ollama" | "custom" | "disabled").
+    #[serde(default = "default_decider_provider")]
+    pub decider_provider: String,
+    /// Helper / decision model id override.
+    #[serde(default = "default_decider_model")]
+    pub decider_model: String,
+    /// Custom decision endpoint URL when `decider_provider == "custom"`.
+    #[serde(default)]
+    pub decider_endpoint: String,
+    /// Custom primary model endpoint URL (OpenAI-compatible / custom server).
+    #[serde(default)]
+    pub custom_endpoint: String,
+    /// Custom primary model ID override.
+    #[serde(default)]
+    pub custom_model: String,
+    /// Use signed-in ChatGPT plan via Codex CLI when available.
+    #[serde(default)]
+    pub use_chatgpt_plan: bool,
+    /// Local STT model id ("" = cloud, or "parakeet:v3" / "canary:180m-flash" / "whisper:small" / "whisper:turbo").
+    #[serde(default)]
+    pub local_stt_model: String,
+    /// Keep voice transcription on this PC (disables cloud Live audio streaming).
+    #[serde(default)]
+    pub voice_stays_local: bool,
+    /// Spoken language code ("" = auto).
+    #[serde(default)]
+    pub voice_language: String,
+    /// Selected microphone device name ("" = system default).
+    #[serde(default)]
+    pub microphone_name: String,
+    /// Read replies aloud.
+    #[serde(default)]
+    pub speak_replies: bool,
+    /// TTS engine ("system" | "openai").
+    #[serde(default = "default_tts_engine")]
+    pub tts_engine: String,
+    /// Selected TTS voice id ("" = default).
+    #[serde(default)]
+    pub tts_voice: String,
+    /// TTS speech rate percent (50..=150).
+    #[serde(default = "default_tts_rate")]
+    pub tts_rate_pct: u8,
+    /// Extra stop shortcut string (optional).
+    #[serde(default)]
+    pub stop_extra_hotkey: String,
+    /// Always-on live voice + screen toggle.
+    #[serde(default)]
+    pub live_mode: bool,
+}
+
+fn default_execution_style() -> String {
+    "dry-run".into()
+}
+fn default_speed_mode() -> String {
+    "balanced".into()
+}
+fn default_confirm_countdown_secs() -> u8 {
+    3
+}
+fn default_pointer_tolerance() -> String {
+    "standard".into()
+}
+fn default_capture_mode() -> String {
+    "screen".into()
+}
+fn default_decider_provider() -> String {
+    "local".into()
+}
+fn default_decider_model() -> String {
+    "local".into()
+}
+fn default_tts_engine() -> String {
+    "system".into()
+}
+fn default_tts_rate() -> u8 {
+    100
 }
 
 impl Default for UiPreferences {
@@ -234,6 +348,34 @@ impl Default for UiPreferences {
             remembers_conversation: true,
             keep_listening_secs: default_keep_listening_secs(),
             blocked_apps: Vec::new(),
+            execution_style: default_execution_style(),
+            speed_mode: default_speed_mode(),
+            show_buddy: true,
+            follow_cursor: true,
+            drawing_on: true,
+            drawings_visible: false,
+            confirm_risky: true,
+            confirm_countdown_secs: default_confirm_countdown_secs(),
+            pointer_tolerance: default_pointer_tolerance(),
+            capture_mode: default_capture_mode(),
+            private_app: String::new(),
+            hide_password_managers: true,
+            decider_provider: default_decider_provider(),
+            decider_model: default_decider_model(),
+            decider_endpoint: String::new(),
+            custom_endpoint: String::new(),
+            custom_model: String::new(),
+            use_chatgpt_plan: false,
+            local_stt_model: String::new(),
+            voice_stays_local: false,
+            voice_language: String::new(),
+            microphone_name: String::new(),
+            speak_replies: false,
+            tts_engine: default_tts_engine(),
+            tts_voice: String::new(),
+            tts_rate_pct: default_tts_rate(),
+            stop_extra_hotkey: String::new(),
+            live_mode: false,
         }
     }
 }

@@ -6,7 +6,72 @@ use std::{fs, path::Path};
 
 use crate::telemetry::{ActionLogRecord, ActionOutcome};
 
-use super::{ActivityRow, ProviderRow};
+use super::{ActivityRow, DeciderRow, ProviderRow};
+
+/// Load helper / decision model provider rows directly from `config/models.toml` text.
+pub fn load_decider_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<DeciderRow> {
+    let Ok(val) = toml::from_str::<toml::Value>(toml_text) else {
+        return Vec::new();
+    };
+    let Some(table) = val.get("decision_providers").and_then(|v| v.as_table()) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::with_capacity(table.len());
+    for (id, entry) in table {
+        let name = entry
+            .get("display_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(id.as_str());
+        let adapter = entry
+            .get("adapter")
+            .and_then(|v| v.as_str())
+            .unwrap_or("local");
+        let base_url = entry
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let default_model = entry
+            .get("default_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let free_tier = entry
+            .get("free_tier")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_local = entry
+            .get("hosting")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.eq_ignore_ascii_case("local"));
+        let note = entry
+            .get("data_use_note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        rows.push(DeciderRow {
+            id: id.as_str().into(),
+            name: name.into(),
+            adapter: adapter.into(),
+            base_url: base_url.into(),
+            default_model: default_model.into(),
+            free_tier,
+            is_local,
+            key_configured: false,
+            note: note.into(),
+            active: id == active_id,
+        });
+    }
+    rows.sort_by_key(|r| match r.id.as_str() {
+        "local" => 0,
+        "gemini_decision" => 1,
+        "jev" => 2,
+        "openrouter_jev" => 3,
+        "ollama" => 4,
+        "openai_decisions" => 5,
+        "custom" => 6,
+        "disabled" => 7,
+        _ => 8,
+    });
+    rows
+}
 
 /// Load provider rows directly from `config/models.toml` text.
 pub fn load_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<ProviderRow> {
@@ -108,14 +173,24 @@ pub fn parse_action_log_jsonl(content: &str, max_rows: usize) -> (Vec<ActivityRo
                     .risk_category
                     .map(|c| format!("{c:?}"))
                     .unwrap_or_else(|| "Normal".into());
+                let is_zero_calls = model_calls == 0;
                 rows.push(ActivityRow {
                     time: format!("{h:02}:{m:02}").into(),
+                    request: format!("{} · {}", rec.action_kind, rec.target_summary).into(),
                     source: source.into(),
-                    action: format!("{} · {}", rec.action_kind, rec.target_summary).into(),
-                    decision: decision.into(),
-                    outcome: outcome.into(),
                     model_calls,
+                    outcome: format!("{outcome} ({decision})").into(),
+                    latency_ms: 0,
                     is_blocked,
+                    is_zero_calls,
+                    day_group: "Today".into(),
+                    see_ms: 1,
+                    send_ms: 0,
+                    think_ms: if is_zero_calls { 0 } else { 1 },
+                    act_ms: 1,
+                    app_ms: 0,
+                    check_ms: 0,
+                    waited_ms: 0,
                 });
             }
             Err(_) => skipped += 1,
@@ -199,24 +274,48 @@ mod tests {
         let mut providers = load_providers_from_toml(toml_text, "gemini");
         providers.truncate(4);
 
+        let deciders = load_decider_providers_from_toml(toml_text, "local");
+        assert!(deciders.iter().any(|d| d.id == "gemini_decision"));
+        assert!(deciders.iter().any(|d| d.id == "jev"));
+        assert!(deciders.iter().any(|d| d.id == "openrouter_jev"));
+        assert!(deciders.iter().any(|d| d.id == "local" && d.active));
+
         let activity = vec![
             ActivityRow {
                 time: "14:22".into(),
+                request: "scroll · Firefox".into(),
                 source: "memory".into(),
-                action: "scroll · Firefox".into(),
-                decision: "Normal".into(),
-                outcome: "Verified".into(),
                 model_calls: 0,
+                outcome: "Verified (Normal)".into(),
+                latency_ms: 42,
                 is_blocked: false,
+                is_zero_calls: true,
+                day_group: "Today".into(),
+                see_ms: 12,
+                send_ms: 0,
+                think_ms: 0,
+                act_ms: 20,
+                app_ms: 5,
+                check_ms: 5,
+                waited_ms: 0,
             },
             ActivityRow {
                 time: "14:20".into(),
+                request: "click · Send email".into(),
                 source: "model".into(),
-                action: "click · Send email".into(),
-                decision: "Sending".into(),
-                outcome: "Blocked".into(),
                 model_calls: 1,
+                outcome: "Blocked (Sending)".into(),
+                latency_ms: 3180,
                 is_blocked: true,
+                is_zero_calls: false,
+                day_group: "Today".into(),
+                see_ms: 180,
+                send_ms: 120,
+                think_ms: 940,
+                act_ms: 120,
+                app_ms: 60,
+                check_ms: 110,
+                waited_ms: 1650,
             },
         ];
         let memory = vec![
@@ -240,14 +339,15 @@ mod tests {
 
         let w = win();
         for (slug, tab, dark, full, warn) in [
-            ("home_light", MainTab::Home, false, false, false),
-            ("models_light", MainTab::Models, false, false, false),
-            ("memory_dark", MainTab::Memory, true, false, false),
-            ("activity_light", MainTab::Activity, false, false, false),
-            ("settings_full_dark", MainTab::Settings, true, true, true),
+            ("home_dark", MainTab::Home, true, false, false),
+            ("history_dark", MainTab::History, true, false, false),
+            ("models_dark", MainTab::Models, true, false, false),
+            ("voice_dark", MainTab::Voice, true, false, false),
+            ("safety_full_dark", MainTab::Safety, true, true, true),
+            ("privacy_dark", MainTab::Privacy, true, false, false),
         ] {
-            let lw = 940u32;
-            let lh = 620u32;
+            let lw = 780u32;
+            let lh = 560u32;
             w.set_size(slint::PhysicalSize::new(lw, lh));
             w.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
                 scale_factor: 1.0,
@@ -259,8 +359,26 @@ mod tests {
             ui.set_show_full_warning(warn);
             ui.set_skipped_log_lines(1);
             ui.set_providers(ModelRc::new(VecModel::from(providers.clone())));
+            ui.set_decider_providers(ModelRc::new(VecModel::from(deciders.clone())));
             ui.set_memory_rows(ModelRc::new(VecModel::from(memory.clone())));
             ui.set_activity_rows(ModelRc::new(VecModel::from(activity.clone())));
+            ui.set_local_stt_models(ModelRc::new(VecModel::from(
+                crate::ui::stt_models::LOCAL_STT_MODELS
+                    .iter()
+                    .map(|m| crate::ui::LocalSttRow {
+                        id: m.id.into(),
+                        name: m.name.into(),
+                        size_label: m.size_label.into(),
+                        note: m.note.into(),
+                        recommended: m.recommended,
+                        state_label: "Not downloaded".into(),
+                        is_ready: false,
+                        is_downloading: false,
+                        progress_pct: 0,
+                        active: false,
+                    })
+                    .collect::<Vec<_>>(),
+            )));
             ui.show().unwrap();
 
             let mut pixels = vec![
