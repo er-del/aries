@@ -655,6 +655,23 @@ Phase 5: Context and Smarts (start in a new conversation).
 - Clicking `"Turn mic on"` → `"Allow and turn mic on"` and toggling repeatedly on the live desktop (also note: stop `aries.exe mcp` PID `8252` if `runtime.lock` reports busy, since only one acting Aries process may hold `runtime.lock` at a time).
 - Live visual eyeball of the floating Orb & Pill over your desktop (`WDA_EXCLUDEFROMCAPTURE` hides them from BitBlt).
 
+## Live Mic Cursor Test & Muted-State Fix — DONE
+
+### Root causes verified live
+1. **Why real `aries.exe ui` mic fails right now (`CODE=5`):** Antigravity's `language_server` (`PID 4108`) keeps `C:\Users\Lenovo\Desktop\Aries\target\release\aries.exe mcp` (`PID 15200`) running even though `mcp_config.json` has `"disabled": true`. That process holds `C:\Users\Lenovo\AppData\Local\Aries\run\runtime.lock`, so the child voice runner immediately exits `CODE=5: Another acting Aries process already holds ...\runtime.lock`.
+2. **Muted-state bug caught & fixed:** [src/interactive.rs](src/interactive.rs) previously emitted `state: "ready"` (`message: "Mic off"`) when muting (and allowed async `SessionEvent::State(Paused)` to overwrite `"Mic off"` with `"Paused"`), while [src/ui/app.rs](src/ui/app.rs) mapped `"ready"` to `MicState::Listening` / `"Listening"` and fell through to `(SurfaceState::Acting, "Working…")` on the Pill. Added `mic_muted` tracking and emitted `state: "muted"` (`"Mic off"`), mapped to `MicState::Off` / `"Off"` / `(SurfaceState::Idle, "Mic off")`.
+
+### How each item was verified
+- Live cursor test on `aries.exe ui` (isolated `LOCALAPPDATA`, `01_home.png`, `live_02_consent.png`, `live_03_mic_on.png`): zero freezes (`HEARTBEAT_STALLS=0`, `35.02 MB`, `RESPONDING=True`), official Aries logo clean, `Turn mic on` opens consent banner, and synthetic `mouse_event` click on `Allow and turn mic on` is properly refused by `physical_gate` (`"Blocked: allowing voice needs a real click or keypress."`).
+- Isolated-lock live voice runner (`D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`, built `29-12-2026 11:05:04 AM`, real `GEMINI_API_KEY` from Credential Manager + real `Microphone (Realtek(R) Audio)`): `microphone_state_changed state=healthy` → mute emits `state: "muted", message: "Mic off"` → resume emits `state: "listening", message: "Listening"` + `state=healthy` (same PID) → `stop`/`quit` exits cleanly (`EXIT_CLEAN=True CODE=0`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found**.
+- `cargo test --lib -j 2 -- ui::app::tests` → **4 passed, 691 filtered out** (`0.01s`).
+- `cargo build --release -j 2` → **exit `0`** (`14m 44s`).
+
+### Remaining (honest list)
+- Real physical click on **Turn mic on → Allow and turn mic on** on the main `runtime.lock` (requires stopping Antigravity's old `aries.exe mcp` holding `runtime.lock` first, and real spoken audio test for noise/echo/Hinglish/barge-in).
+- Visual check of floating Orb/Pill over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides them from screenshots).
+
 ## Fix Plan Phase 5: Context and Smarts — DONE
 
 ### Done

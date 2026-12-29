@@ -76,6 +76,7 @@ pub async fn run_with_bridge(
     let initial_prompt_text = prompt.clone();
     let mut prompt_started = false;
     let mut manually_paused = false;
+    let mut mic_muted = false;
     if bridge.is_some() {
         aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
             |waiting| {
@@ -147,10 +148,17 @@ pub async fn run_with_bridge(
                         if status.state == state {
                             show(state, status.pause_cause, status.error_pause, locale);
                             if bridge.is_some() {
-                                emit_event(&BridgeEvent::Status {
-                                    state: "paused".into(),
-                                    message: "Paused".into(),
-                                });
+                                if mic_muted {
+                                    emit_event(&BridgeEvent::Status {
+                                        state: "muted".into(),
+                                        message: "Mic off".into(),
+                                    });
+                                } else {
+                                    emit_event(&BridgeEvent::Status {
+                                        state: "paused".into(),
+                                        message: "Paused".into(),
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -258,6 +266,7 @@ pub async fn run_with_bridge(
                         }
                         BridgeCommand::Stop => {
                             manually_paused = false;
+                            mic_muted = false;
                             b.push_event(OverlayEvent::StopClicked);
                         }
                         BridgeCommand::Pause => {
@@ -272,6 +281,7 @@ pub async fn run_with_bridge(
                             let was_manual_pause = manually_paused;
                             let _ = control.resume().await;
                             manually_paused = false;
+                            mic_muted = false;
                             if was_manual_pause
                                 && let Some(orig) = initial_prompt_text.as_deref()
                             {
@@ -305,6 +315,7 @@ pub async fn run_with_bridge(
                         BridgeCommand::SetMicEnabled { enabled } => {
                             // Keep the single long-lived runner alive: toggle pause/listening only.
                             if enabled {
+                                mic_muted = false;
                                 let _ = control.resume().await;
                                 manually_paused = false;
                                 emit_event(&BridgeEvent::Status {
@@ -312,10 +323,11 @@ pub async fn run_with_bridge(
                                     message: "Listening".into(),
                                 });
                             } else {
+                                mic_muted = true;
                                 manually_paused = true;
                                 let _ = control.pause().await;
                                 emit_event(&BridgeEvent::Status {
-                                    state: "ready".into(),
+                                    state: "muted".into(),
                                     message: "Mic off".into(),
                                 });
                             }

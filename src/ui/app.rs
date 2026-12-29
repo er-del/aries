@@ -1383,6 +1383,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         }
                                         let label = match state.as_str() {
                                             "listening" | "ready" | "done" => "Listening",
+                                            "muted" => "Off",
                                             "planning" => "Thinking",
                                             "acting" => "Acting",
                                             "confirm" => "Waiting for your confirmation",
@@ -1399,6 +1400,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                     }
                                     let mapped = match state.as_str() {
                                         "listening" => (SurfaceState::Idle, "Listening"),
+                                        "ready" => (SurfaceState::Idle, "Ready"),
+                                        "muted" => (SurfaceState::Idle, "Mic off"),
                                         "planning" => (SurfaceState::Planning, "Planning"),
                                         "acting" => (SurfaceState::Acting, "Working…"),
                                         "waiting" => (SurfaceState::WaitingForUser, "Waiting for you"),
@@ -3059,6 +3062,7 @@ pub(crate) fn decide_voice_toggle(runner_alive: bool, currently_on: bool) -> Voi
 pub(crate) fn map_bridge_status_to_mic_state(state: &str) -> super::state::MicState {
     match state {
         "listening" | "ready" => super::state::MicState::Listening,
+        "muted" => super::state::MicState::Off,
         "planning" => super::state::MicState::Thinking,
         "confirm" | "waiting" => super::state::MicState::Asking,
         "done" => super::state::MicState::Done,
@@ -3136,6 +3140,10 @@ mod tests {
         );
         assert_eq!(
             map_bridge_status_to_mic_state("stopped"),
+            MicState::Off
+        );
+        assert_eq!(
+            map_bridge_status_to_mic_state("muted"),
             MicState::Off
         );
     }
