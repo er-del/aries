@@ -234,6 +234,9 @@ pub trait SiwcSecretStore: Send + Sync {
 /// Safe non-secret diagnostic trace written to `%LOCALAPPDATA%\Aries\telemetry\siwc_trace.log`.
 /// NEVER pass tokens, auth codes, state, nonce, emails, or `auth_url` here.
 pub fn trace_siwc(stage: &str) {
+    if cfg!(test) {
+        return;
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
@@ -781,12 +784,86 @@ struct TokenEndpointResponse {
     scope: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct OAuthErrorBody {
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
+fn extract_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    for name in ["x-request-id", "openai-request-id", "cf-ray"] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(64).collect());
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_diag(text: &str, max_len: usize) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_len)
+        .collect()
+}
+
+/// Extract `(error_code, readable_message)` from flat OAuth JSON, nested OpenAI error JSON,
+/// or `detail` / `message` envelopes without exposing tokens or secrets.
+fn parse_oauth_error(
+    status: u16,
+    request_id: Option<&str>,
+    body: &str,
+    fallback: &str,
+) -> (String, String) {
+    let val = serde_json::from_str::<serde_json::Value>(body).ok();
+    let code = val
+        .as_ref()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .or_else(|| v.pointer("/error/code").and_then(|c| c.as_str()))
+                .or_else(|| v.get("error_code").and_then(|c| c.as_str()))
+                .or_else(|| v.get("code").and_then(|c| c.as_str()))
+        })
+        .map(|s| sanitize_diag(s, 64))
+        .unwrap_or_default();
+    let detail = val
+        .as_ref()
+        .and_then(|v| {
+            v.get("error_description")
+                .and_then(|d| d.as_str())
+                .or_else(|| v.pointer("/error/message").and_then(|m| m.as_str()))
+                .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                .or_else(|| v.get("detail").and_then(|d| d.as_str()))
+        })
+        .map(|s| sanitize_diag(s, 200))
+        .filter(|s| !s.is_empty());
+    let keys_hint = if detail.is_none() {
+        val.as_ref()
+            .and_then(|v| v.as_object())
+            .map(|o| {
+                let mut keys: Vec<&str> = o.keys().map(String::as_str).collect();
+                keys.sort_unstable();
+                format!("fields=[{}]", keys.join(","))
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let mut meta = vec![format!("HTTP {status}")];
+    if !code.is_empty() {
+        meta.push(code.clone());
+    }
+    if let Some(rid) = request_id.filter(|s| !s.is_empty()) {
+        meta.push(format!("req_id={rid}"));
+    }
+    let desc = detail.unwrap_or_else(|| {
+        if keys_hint.is_empty() {
+            fallback.to_string()
+        } else {
+            format!("{fallback}; {keys_hint}")
+        }
+    });
+    (code, format!("{} ({})", desc, meta.join(", ")))
 }
 
 fn split_scopes(scope: Option<&str>) -> Vec<String> {
@@ -1040,6 +1117,15 @@ impl SiwcAuthManager {
             (Some(saved), Some(returned)) if returned == saved => saved.clone(),
             (Some(_), Some(_)) => return Err(SiwcError::MismatchedClientId),
         };
+        let cid_kind = if issued_client_id.starts_with("oaiapp_") {
+            "oaiapp"
+        } else {
+            "other"
+        };
+        trace_siwc(&format!(
+            "cb_ok client_kind={cid_kind} code_len={}",
+            code.len()
+        ));
 
         let form = [
             ("grant_type", "authorization_code"),
@@ -1058,18 +1144,20 @@ impl SiwcAuthManager {
             .map_err(|e| SiwcError::Transient(format!("Token exchange network error: {e}")))?;
 
         let status = resp.status();
+        let req_id = extract_request_id(resp.headers());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let parsed = serde_json::from_str::<OAuthErrorBody>(&body).ok();
-            let err_code = parsed.as_ref().and_then(|b| b.error.as_deref()).unwrap_or("");
-            let msg = parsed
-                .as_ref()
-                .and_then(|b| b.error_description.as_deref())
-                .unwrap_or("Token exchange rejected");
-            return Err(match err_code {
-                "invalid_client" => SiwcError::InvalidClient(msg.into()),
-                "invalid_grant" => SiwcError::ReauthRequired(msg.into()),
-                _ => SiwcError::Transient(format!("HTTP {}: {msg}", status.as_u16())),
+            let (err_code, msg) = parse_oauth_error(
+                status.as_u16(),
+                req_id.as_deref(),
+                &body,
+                "Token exchange rejected",
+            );
+            trace_siwc(&format!("token_exchange_err msg={msg}"));
+            return Err(match err_code.as_str() {
+                "invalid_client" => SiwcError::InvalidClient(msg),
+                "invalid_grant" => SiwcError::ReauthRequired(msg),
+                _ => SiwcError::Transient(msg),
             });
         }
 
@@ -1232,27 +1320,26 @@ impl SiwcAuthManager {
             .map_err(|e| SiwcError::Transient(format!("Token refresh network error: {e}")))?;
 
         let status = resp.status();
+        let req_id = extract_request_id(resp.headers());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let parsed = serde_json::from_str::<OAuthErrorBody>(&body).ok();
-            let code = parsed.as_ref().and_then(|b| b.error.as_deref()).unwrap_or("");
-            let desc = parsed
-                .as_ref()
-                .and_then(|b| b.error_description.as_deref())
-                .unwrap_or("Refresh failed");
-            if TERMINAL_REFRESH_CODES.contains(&code) {
+            let (code, msg) = parse_oauth_error(
+                status.as_u16(),
+                req_id.as_deref(),
+                &body,
+                "Refresh failed",
+            );
+            trace_siwc(&format!("refresh_err msg={msg}"));
+            if TERMINAL_REFRESH_CODES.contains(&code.as_str()) {
                 let _ = self.secrets.delete_tokens(&acct.account_id);
                 return Err(SiwcError::ReauthRequired(format!(
-                    "ChatGPT session expired ({code}). Please sign in again."
+                    "ChatGPT session expired: {msg}"
                 )));
             }
             if code == "invalid_client" {
-                return Err(SiwcError::InvalidClient(desc.into()));
+                return Err(SiwcError::InvalidClient(msg));
             }
-            return Err(SiwcError::Transient(format!(
-                "Refresh temporarily failed (HTTP {}): {desc}",
-                status.as_u16()
-            )));
+            return Err(SiwcError::Transient(msg));
         }
 
         let next: TokenEndpointResponse = serde_json::from_str(&body)
@@ -1711,5 +1798,38 @@ mod tests {
         assert_eq!(cb.code.as_deref(), Some("abc"));
         assert_eq!(cb.state.as_deref(), Some("xyz"));
         assert_eq!(cb.client_id.as_deref(), Some("oaiapp_1"));
+    }
+
+    #[test]
+    fn oauth_error_parser_surfaces_status_req_id_and_alt_fields() {
+        let (c1, m1) = parse_oauth_error(
+            400,
+            Some("req_abc"),
+            r#"{"error":"invalid_grant","error_uri":"https://example.com"}"#,
+            "Token exchange rejected",
+        );
+        assert_eq!(c1, "invalid_grant");
+        assert!(m1.contains("HTTP 400"));
+        assert!(m1.contains("req_id=req_abc"));
+        assert!(m1.contains("fields=[error,error_uri]"));
+
+        let (c2, m2) = parse_oauth_error(
+            403,
+            None,
+            r#"{"error":{"code":"invalid_client","message":"bad host"}}"#,
+            "Token exchange rejected",
+        );
+        assert_eq!(c2, "invalid_client");
+        assert!(m2.contains("bad host"));
+        assert!(m2.contains("HTTP 403"));
+
+        let (c3, m3) = parse_oauth_error(
+            401,
+            None,
+            r#"{"detail":"region blocked"}"#,
+            "Token exchange rejected",
+        );
+        assert_eq!(c3, "");
+        assert!(m3.contains("region blocked"));
     }
 }
