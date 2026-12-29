@@ -20,6 +20,7 @@ pub mod motor;
 pub mod registry;
 pub mod resilience;
 pub mod routing;
+pub mod siwc_auth;
 pub mod speech;
 pub mod stream_exec;
 pub mod verify;

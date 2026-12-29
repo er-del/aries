@@ -346,8 +346,8 @@ mod tests {
             ("safety_full_dark", MainTab::Safety, true, true, true),
             ("privacy_dark", MainTab::Privacy, true, false, false),
         ] {
-            let lw = 780u32;
-            let lh = 560u32;
+            let lw = 820u32;
+            let lh = 580u32;
             w.set_size(slint::PhysicalSize::new(lw, lh));
             w.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
                 scale_factor: 1.0,

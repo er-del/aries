@@ -9,28 +9,28 @@ export global Theme {
     // Single restrained accent color (crisp azure on matte obsidian; white text on accent)
     in-out property <color> accent: dark ? #0f74f5 : #0f6cbd;
 
-    // Sleek matte obsidian dark palette & crisp neutral light palette (inspired by Benson live audit)
+    // Sleek jet-black dark palette (matches the #000000 Pill bar) & crisp neutral light palette
     out property <color> canvas-bg: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #0e1014 : #f4f5f7);
+        : (dark ? #000000 : #f4f5f7);
     out property <color> surface-bg: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #14161b : #ffffff);
+        : (dark ? #0a0a0a : #ffffff);
     out property <color> surface-elevated: high-contrast
         ? (dark ? #0a0a0a : #f5f5f5)
-        : (dark ? #1c1f26 : #f7f8fa);
+        : (dark ? #121212 : #f7f8fa);
     out property <color> surface-subtle: high-contrast
-        ? (dark ? #111111 : #f0f0f0)
-        : (dark ? #101216 : #f1f3f6);
+        ? (dark ? #050505 : #f0f0f0)
+        : (dark ? #050505 : #f1f3f6);
     out property <color> border: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #ffffff1e : #0f172a1c);
+        : (dark ? #ffffff22 : #0f172a1c);
     out property <color> border-subtle: high-contrast
         ? (dark ? #ffffff : #000000)
         : (dark ? #ffffff14 : #0f172a12);
     out property <color> border-strong: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #ffffff30 : #0f172a2e);
+        : (dark ? #ffffff36 : #0f172a2e);
     out property <color> hairline-highlight: high-contrast
         ? transparent
         : (dark ? #ffffff1c : #fffffff0);

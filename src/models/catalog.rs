@@ -111,6 +111,7 @@ impl EnginePresetId {
 pub enum WireProtocol {
     OpenAiChat,
     OpenAiResponses,
+    ChatGptSiwc,
     OpenAiRealtime,
     OpenAiDecisions,
     OpenAiTranscribe,
@@ -138,6 +139,7 @@ impl WireProtocol {
             "openai-chat" | "openai-compat" | "openai-compatible" | "openai-grounding"
             | "cloud-verify" => Some(Self::OpenAiChat),
             "openai-responses" | "responses" => Some(Self::OpenAiResponses),
+            "chatgpt-siwc" | "chatgpt_siwc" => Some(Self::ChatGptSiwc),
             "openai-realtime" | "realtime" => Some(Self::OpenAiRealtime),
             "openai-decisions" | "decisions" => Some(Self::OpenAiDecisions),
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
@@ -161,6 +163,7 @@ impl WireProtocol {
         match self {
             Self::OpenAiChat => "openai-chat",
             Self::OpenAiResponses => "openai-responses",
+            Self::ChatGptSiwc => "chatgpt-siwc",
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
             Self::OpenAiTranscribe => "openai-transcribe",
@@ -181,6 +184,7 @@ impl WireProtocol {
         match self {
             Self::OpenAiChat => "openai-compat",
             Self::OpenAiResponses => "openai-responses",
+            Self::ChatGptSiwc => "chatgpt-siwc",
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
             Self::OpenAiTranscribe => "openai-transcribe",
@@ -444,6 +448,7 @@ impl Catalog {
                 WireProtocol::OpenAiChat
             }
             "openai-responses" => WireProtocol::OpenAiResponses,
+            "chatgpt-siwc" | "chatgpt_siwc" => WireProtocol::ChatGptSiwc,
             "openai-realtime" => WireProtocol::OpenAiRealtime,
             "openai-decisions" => WireProtocol::OpenAiDecisions,
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
@@ -535,7 +540,7 @@ impl Catalog {
                             | "seppia"
                     ) && matches!(role, CapabilityRole::Speech | CapabilityRole::Motor))
                 }
-                WireProtocol::OpenAiResponses
+                WireProtocol::OpenAiResponses | WireProtocol::ChatGptSiwc
                 | WireProtocol::AnthropicMessages
                 | WireProtocol::GeminiHttp => {
                     matches!(
@@ -599,6 +604,8 @@ impl Catalog {
                     | "openai-compat"
                     | "openai-compatible"
                     | "openai-responses"
+                    | "chatgpt-siwc"
+                    | "chatgpt_siwc"
                     | "openai-realtime"
                     | "anthropic"
                     | "deepseek"
@@ -635,6 +642,8 @@ impl Catalog {
                         | "openai-compat"
                         | "openai-compatible"
                         | "openai-responses"
+                    | "chatgpt-siwc"
+                    | "chatgpt_siwc"
                         | "anthropic"
                         | "deepseek"
                         | "deepseek-chat"
@@ -683,6 +692,8 @@ impl Catalog {
                         | "openai-compat"
                         | "openai-compatible"
                         | "openai-responses"
+                    | "chatgpt-siwc"
+                    | "chatgpt_siwc"
                         | "ollama"
                         | "anthropic"
                         | "deepseek"
@@ -726,7 +737,7 @@ impl Catalog {
         let requires_model = (!engine.is_known_local_engine() || engine == EnginePresetId::Ollama)
             && (matches!(
                 protocol,
-                WireProtocol::OpenAiResponses
+                WireProtocol::OpenAiResponses | WireProtocol::ChatGptSiwc
                     | WireProtocol::AnthropicMessages
                     | WireProtocol::GeminiHttp
                     | WireProtocol::OllamaChat
@@ -856,6 +867,7 @@ pub(crate) fn resolve_endpoint(
         | (
             _,
             WireProtocol::OpenAiResponses
+            | WireProtocol::ChatGptSiwc
             | WireProtocol::OpenAiDecisions
             | WireProtocol::OpenAiTranscribe,
         ) => Some("https://api.openai.com/v1"),
@@ -1034,6 +1046,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
         },
         WireProtocol::OpenAiChat
         | WireProtocol::OpenAiResponses
+        | WireProtocol::ChatGptSiwc
         | WireProtocol::AnthropicMessages
         | WireProtocol::GeminiHttp => Capabilities {
             vision_input: true,

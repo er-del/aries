@@ -67,7 +67,7 @@ mod win32_impl {
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
 
     // Sleek compact capsule sizes matching user's reference screenshots
-    const ORB_SIZE: f32 = 46.0;
+    const ORB_SIZE: f32 = 38.0;
     const PILL_W: f32 = 364.0;
     const PILL_H: f32 = 42.0;
     const PANEL_H: f32 = 332.0;
@@ -1094,25 +1094,25 @@ mod win32_impl {
         let cy = by + bh * 0.5;
         let r = bw.min(bh) * 0.5;
 
-        // 1. Smooth radial ambient bloom (zero banding)
-        let aura_r = r + (if hovered { 18.0 } else { 13.0 }) * s;
+        // 1. Tight, artifact-free ambient bloom (never clips PAD margin)
+        let aura_r = r + (if hovered { 12.0 } else { 8.5 }) * s;
         let aura_a = if hovered {
-            if dark { 118u8 } else { 90u8 }
+            if dark { 88u8 } else { 62u8 }
         } else if show_ring {
-            if dark { 96u8 } else { 72u8 }
+            if dark { 76u8 } else { 52u8 }
         } else if dark {
-            68u8
+            46u8
         } else {
-            52u8
+            34u8
         };
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(cx, cy),
-            0.0,
+            r * 0.55,
             Point::from_xy(cx, cy),
             aura_r,
             vec![
                 GradientStop::new(0.0, rgba(accent.0, accent.1, accent.2, aura_a)),
-                GradientStop::new(0.55, rgba(accent.0, accent.1, accent.2, aura_a / 3)),
+                GradientStop::new(0.55, rgba(accent.0, accent.1, accent.2, aura_a / 4)),
                 GradientStop::new(1.0, rgba(accent.0, accent.1, accent.2, 0)),
             ],
             SpreadMode::Pad,
@@ -1130,23 +1130,23 @@ mod win32_impl {
             }
         }
 
-        // 2. Grounded soft contact shadow
-        let sh_y = cy + 4.5 * s;
+        // 2. Subtle grounded contact shadow
+        let sh_y = cy + 3.0 * s;
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(cx, sh_y),
             0.0,
             Point::from_xy(cx, sh_y),
-            r * 1.12,
+            r * 1.06,
             vec![
-                GradientStop::new(0.0, rgba(0x04, 0x0c, 0x1a, if dark { 135 } else { 78 })),
-                GradientStop::new(0.7, rgba(0x04, 0x0c, 0x1a, if dark { 52 } else { 24 })),
-                GradientStop::new(1.0, rgba(0x04, 0x0c, 0x1a, 0)),
+                GradientStop::new(0.0, rgba(0x00, 0x00, 0x00, if dark { 140 } else { 70 })),
+                GradientStop::new(0.7, rgba(0x00, 0x00, 0x00, if dark { 42 } else { 20 })),
+                GradientStop::new(1.0, rgba(0x00, 0x00, 0x00, 0)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
         ) {
             let mut pb = PathBuilder::new();
-            pb.push_circle(cx, sh_y, r * 1.12);
+            pb.push_circle(cx, sh_y, r * 1.06);
             if let Some(p) = pb.finish() {
                 let paint = Paint {
                     shader,
@@ -1157,7 +1157,7 @@ mod win32_impl {
             }
         }
 
-        // 3. Liquid cobalt 3D glass sphere body
+        // 3. Sleek minimalist obsidian-glass sphere body
         let mut sphere_pb = PathBuilder::new();
         sphere_pb.push_circle(cx, cy, r);
         let Some(sphere) = sphere_pb.finish() else {
@@ -1165,12 +1165,12 @@ mod win32_impl {
         };
 
         let core_top = if hovered {
-            rgba(0x3a, 0x94, 0xe8, 0xff)
+            rgba(0x1e, 0x5f, 0xa8, 0xff)
         } else {
-            rgba(0x24, 0x7b, 0xcb, 0xff)
+            rgba(0x12, 0x3b, 0x6e, 0xff)
         };
-        let core_mid = rgba(0x0b, 0x4f, 0x93, 0xff);
-        let core_edge = rgba(0x06, 0x26, 0x4d, 0xff);
+        let core_mid = rgba(0x06, 0x0d, 0x18, 0xff);
+        let core_edge = rgba(0x00, 0x00, 0x00, 0xff);
         if let Some(shader) = RadialGradient::new(
             Point::from_xy(cx - r * 0.28, cy - r * 0.34),
             0.0,
@@ -1239,26 +1239,26 @@ mod win32_impl {
             pix.fill_path(&sheen_p, &paint, FillRule::Winding, Transform::identity(), None);
         }
 
-        // 6. Outer glass rim + subtle inner highlight ring
+        // 6. Crisp minimalist hairline outer rim + subtle inner highlight
         let mut rim_pb = PathBuilder::new();
-        rim_pb.push_circle(cx, cy, r - 0.6 * s);
+        rim_pb.push_circle(cx, cy, r - 0.55 * s);
         if let Some(rp) = rim_pb.finish() {
             let mut p = Paint::default();
             p.set_color(if full_mode {
-                rgba(0xef, 0x44, 0x44, 0xe8)
+                rgba(0xef, 0x44, 0x44, 0xf0)
             } else if show_ring {
-                rgba(accent.0, accent.1, accent.2, 0xe8)
+                rgba(accent.0, accent.1, accent.2, 0xf0)
             } else if hovered {
-                rgba(0xff, 0xff, 0xff, 0xe0)
+                rgba(0xff, 0xff, 0xff, 0x88)
             } else {
-                rgba(0xb9, 0xdb, 0xff, 0xa8)
+                rgba(0xff, 0xff, 0xff, 0x38)
             });
             p.anti_alias = true;
             pix.stroke_path(
                 &rp,
                 &p,
                 &Stroke {
-                    width: if show_ring || full_mode { 2.0 * s } else { 1.2 * s },
+                    width: if show_ring || full_mode { 1.6 * s } else { 0.9 * s },
                     ..Default::default()
                 },
                 Transform::identity(),
@@ -1266,16 +1266,16 @@ mod win32_impl {
             );
         }
         let mut in_pb = PathBuilder::new();
-        in_pb.push_circle(cx, cy, r - 2.0 * s);
+        in_pb.push_circle(cx, cy, r - 1.7 * s);
         if let Some(ip) = in_pb.finish() {
             let mut p = Paint::default();
-            p.set_color(rgba(0xff, 0xff, 0xff, if hovered { 54 } else { 36 }));
+            p.set_color(rgba(0xb9, 0xdb, 0xff, if hovered { 42 } else { 22 }));
             p.anti_alias = true;
             pix.stroke_path(
                 &ip,
                 &p,
                 &Stroke {
-                    width: 0.75 * s,
+                    width: 0.6 * s,
                     ..Default::default()
                 },
                 Transform::identity(),

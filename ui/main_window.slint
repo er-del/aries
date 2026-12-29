@@ -50,6 +50,11 @@ export struct DeciderRow {
     active: bool,
 }
 
+export struct SiwcModelRow {
+    slug: string,
+    display-name: string,
+}
+
 export struct LocalSttRow {
     id: string,
     name: string,
@@ -280,7 +285,7 @@ component CheckBox inherits Rectangle {
 
     height: 22px;
     opacity: root.enabled ? 1.0 : 0.45;
-    preferred-width: root.text == "" ? 34px : (cb-label.preferred-width + 44px);
+    width: root.text == "" ? 34px : (cb-label.preferred-width + 44px);
     horizontal-stretch: 0;
 
     TouchArea {
@@ -431,12 +436,16 @@ component SettingRow inherits HorizontalLayout {
 
 export component MainWindow inherits Window {
     title: "Aries";
-    preferred-width: 780px;
-    preferred-height: 560px;
-    min-width: 680px;
-    min-height: 480px;
+    preferred-width: 820px;
+    preferred-height: 580px;
+    min-width: 600px;
+    min-height: 440px;
     background: Theme.canvas-bg;
     icon: @image-url("../assets/aries.svg");
+
+    // Responsive scale tokens derived from window dimensions
+    property <length> sidebar-w: max(148px, min(224px, root.width * 0.23));
+    property <length> content-pad: max(12px, min(22px, root.width * 0.025));
 
     // Theme & Accessibility
     in-out property <bool> dark-mode <=> Theme.dark;
@@ -489,7 +498,14 @@ export component MainWindow inherits Window {
     in-out property <string> api-key-draft: "";
     in-out property <string> key-feedback: "";
 
-    // ChatGPT / Codex CLI login plan
+    // Continue with ChatGPT (OpenAI SIWC OAuth PKCE — zero tokens ever passed to UI!)
+    in-out property <bool> siwc-connected: false;
+    in-out property <bool> siwc-busy: false;
+    in-out property <string> siwc-account-label: "";
+    in-out property <string> siwc-status-text: "Not signed in. Uses your own ChatGPT plan without an API key.";
+    in-out property <string> siwc-selected-model: "";
+    in-out property <[SiwcModelRow]> siwc-models: [];
+    // ChatGPT / Codex CLI login plan (optional legacy option)
     in-out property <bool> use-chatgpt-plan: false;
     in-out property <bool> codex-usable: false;
     in-out property <bool> codex-can-sign-in: false;
@@ -603,6 +619,11 @@ export component MainWindow inherits Window {
 
     callback select-decider(string);
     callback save-decider-config(string, string, string);
+    callback siwc-sign-in();
+    callback siwc-sign-out();
+    callback siwc-refresh-models();
+    callback siwc-select-model(string);
+    callback siwc-open-usage();
     callback check-codex-plan();
     callback sign-in-codex();
     callback toggle-use-chatgpt-plan(bool);
@@ -673,13 +694,17 @@ export component MainWindow inherits Window {
     callback delete-schedule(string);
 
     HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
         spacing: 0px;
 
         // ============================================================
         // LEFT SIDEBAR (Freefall clean split-view structure)
         // ============================================================
         Rectangle {
-            width: 186px;
+            width: root.sidebar-w;
             background: Theme.surface-subtle;
             border-width: 1px;
             border-color: Theme.border-subtle;
@@ -1607,9 +1632,11 @@ export component MainWindow inherits Window {
                                         alignment: center;
                                         HorizontalLayout {
                                             spacing: 6px;
-                                            Text { text: m.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; }
+                                            alignment: start;
+                                            Text { text: m.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
                                             PillBadge { label: m.recommended ? ("Recommended · " + m.size-label) : m.size-label; }
                                             if (m.active): PillBadge { label: "In use"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
                                         Text { text: m.is-downloading ? m.state-label : m.note; color: Theme.text-muted; font-size: 11px; overflow: elide; }
                                     }
@@ -1666,7 +1693,78 @@ export component MainWindow inherits Window {
                     alignment: start;
                     Text { text: "Models & Helper"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
 
-                    // ChatGPT / Codex CLI login provider
+                    // Continue with ChatGPT (OpenAI SIWC OAuth PKCE — no API key, zero tokens in UI)
+                    Card {
+                        border-color: root.siwc-connected ? Theme.accent : Theme.border;
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                SectionTitle { text: "CONTINUE WITH CHATGPT"; horizontal-stretch: 1; }
+                                PillBadge {
+                                    label: root.siwc-connected ? "Connected" : "No API key";
+                                    bg: root.siwc-connected ? Theme.ok-bg : Theme.surface-elevated;
+                                    fg: root.siwc-connected ? Theme.ok-fg : Theme.text-secondary;
+                                    outline: transparent;
+                                }
+                            }
+                            Text {
+                                text: root.siwc-connected
+                                    ? ("Account: " + root.siwc-account-label + " · " + root.siwc-status-text)
+                                    : root.siwc-status-text;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                if (!root.siwc-connected): Btn {
+                                    label: root.siwc-busy ? "Waiting for browser…" : "Continue with ChatGPT";
+                                    primary: true;
+                                    enabled-btn: !root.siwc-busy;
+                                    clicked => { root.siwc-sign-in(); }
+                                }
+                                if (root.siwc-connected): Btn {
+                                    label: "Refresh models";
+                                    enabled-btn: !root.siwc-busy;
+                                    clicked => { root.siwc-refresh-models(); }
+                                }
+                                if (root.siwc-connected): Btn {
+                                    label: "Manage usage";
+                                    clicked => { root.siwc-open-usage(); }
+                                }
+                                if (root.siwc-connected): Btn {
+                                    label: "Sign out";
+                                    danger: true;
+                                    clicked => { root.siwc-sign-out(); }
+                                }
+                            }
+                            if (root.siwc-connected && root.siwc-models.length > 0): VerticalLayout {
+                                spacing: 4px;
+                                Text { text: "Models available on your ChatGPT plan:"; color: Theme.text-secondary; font-size: 11px; }
+                                for sm in root.siwc-models: HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: sm.display-name + "  (" + sm.slug + ")";
+                                        color: Theme.text-primary;
+                                        font-size: 11.5px;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    Btn {
+                                        label: root.siwc-selected-model == sm.slug ? "Selected" : "Use";
+                                        primary: root.siwc-selected-model == sm.slug;
+                                        btn-height: 22px;
+                                        clicked => { root.siwc-select-model(sm.slug); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ChatGPT / Codex CLI login provider (optional fallback)
                     Card {
                         VerticalLayout {
                             padding: 14px;
@@ -1732,9 +1830,11 @@ export component MainWindow inherits Window {
                                         spacing: 1px;
                                         HorizontalLayout {
                                             spacing: 6px;
-                                            Text { text: d.name; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                            alignment: start;
+                                            Text { text: d.name; color: Theme.text-primary; font-size: 12px; font-weight: 600; vertical-alignment: center; }
                                             if (d.free-tier): PillBadge { label: "Free"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
                                             if (d.is-local): PillBadge { label: "Local"; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
                                         Text { text: d.note; color: Theme.text-muted; font-size: 10.5px; overflow: elide; }
                                     }

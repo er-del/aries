@@ -352,6 +352,7 @@ fn load_recent_surface_items(data_dir: &std::path::Path) -> Vec<SurfaceRecent> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn system_prefers_dark() -> bool {
     #[cfg(windows)]
     {
@@ -645,11 +646,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
 
     let initial_full = load_authorized_mode() == PermissionMode::Full;
     set_full_mode_indicator(initial_full);
-    let initial_dark = prefs
-        .lock()
-        .unwrap()
-        .dark_mode_override
-        .unwrap_or_else(system_prefers_dark);
+    // Default to sleek jet-black dark mode matching the Pill bar (Light stays toggleable).
+    let initial_dark = prefs.lock().unwrap().dark_mode_override.unwrap_or(true);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let task_stop_flag = Arc::new(AtomicBool::new(false));
@@ -3305,6 +3303,219 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
         });
     }
+
+    // ChatGPT / Codex CLI login plan (optional legacy fallback)
+    let siwc_auth = Arc::new(crate::models::siwc_auth::SiwcAuthManager::production());
+    {
+        let summary = siwc_auth.account_summary();
+        ui.set_siwc_connected(summary.connected);
+        ui.set_siwc_account_label(summary.label.into());
+        ui.set_siwc_selected_model(summary.selected_model_slug.into());
+        if summary.connected {
+            ui.set_siwc_status_text("Signed in via OpenAI (store: false, stream: true).".into());
+            // Populate live account model list off the UI thread (zero blocking).
+            let auth_m = siwc_auth.clone();
+            let ui_w = ui.as_weak();
+            thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(auth_m);
+                let res = rt.block_on(client.list_models());
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = ui_w.upgrade() {
+                        match res {
+                            Ok(models) => {
+                                let rows: Vec<crate::ui::SiwcModelRow> = models
+                                    .into_iter()
+                                    .map(|m| crate::ui::SiwcModelRow {
+                                        slug: m.slug.into(),
+                                        display_name: m.display_name.into(),
+                                    })
+                                    .collect();
+                                u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
+                            }
+                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                        }
+                    }
+                });
+            });
+        }
+    }
+    {
+        let auth_in = siwc_auth.clone();
+        let ui_w = ui.as_weak();
+        ui.on_siwc_sign_in(move || {
+            let auth_t = auth_in.clone();
+            let w = ui_w.clone();
+            let existing_id = {
+                let s = auth_in.account_summary();
+                (!s.account_id.is_empty()).then_some(s.account_id)
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_siwc_busy(true);
+                u.set_siwc_status_text("Opening OpenAI sign-in in your browser…".into());
+            }
+            thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let res = rt.block_on(async {
+                    let (listener, pending, auth_url) =
+                        auth_t.start_sign_in(existing_id.as_deref()).await?;
+                    // Never log `auth_url` (may contain `id_token_hint`).
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        let _ = std::process::Command::new("rundll32.exe")
+                            .args(["url.dll,FileProtocolHandler", &auth_url])
+                            .creation_flags(0x0800_0000)
+                            .spawn();
+                    }
+                    let summary = auth_t
+                        .complete_sign_in(listener, &pending, Duration::from_secs(180))
+                        .await?;
+                    let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(
+                        auth_t.clone(),
+                    );
+                    let models = client.list_models().await.unwrap_or_default();
+                    Ok::<_, crate::models::siwc_auth::SiwcError>((summary, models))
+                });
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_siwc_busy(false);
+                        match res {
+                            Ok((summary, models)) => {
+                                u.set_siwc_connected(summary.connected);
+                                u.set_siwc_account_label(summary.label.into());
+                                u.set_siwc_status_text(
+                                    "Connected. ChatGPT plan ready (store: false, stream: true).".into(),
+                                );
+                                let rows: Vec<crate::ui::SiwcModelRow> = models
+                                    .into_iter()
+                                    .map(|m| crate::ui::SiwcModelRow {
+                                        slug: m.slug.into(),
+                                        display_name: m.display_name.into(),
+                                    })
+                                    .collect();
+                                if let Some(first) = rows.first()
+                                    && u.get_siwc_selected_model().is_empty()
+                                {
+                                    u.set_siwc_selected_model(first.slug.clone());
+                                    let _ = auth_t.save_selected_model(first.slug.as_str());
+                                }
+                                u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
+                            }
+                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let auth_out = siwc_auth.clone();
+        let ui_w = ui.as_weak();
+        ui.on_siwc_sign_out(move || {
+            let auth_t = auth_out.clone();
+            let w = ui_w.clone();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_siwc_busy(true);
+            }
+            thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let res = rt.block_on(auth_t.sign_out());
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_siwc_busy(false);
+                        u.set_siwc_connected(false);
+                        u.set_siwc_models(ModelRc::new(VecModel::from(Vec::<crate::ui::SiwcModelRow>::new())));
+                        match res {
+                            Ok(true) => u.set_siwc_status_text("Signed out and revoked remotely.".into()),
+                            Ok(false) => u.set_siwc_status_text(
+                                "Signed out locally (remote revocation could not be confirmed; disconnect in ChatGPT Settings if needed).".into(),
+                            ),
+                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let auth_ref = siwc_auth.clone();
+        let ui_w = ui.as_weak();
+        ui.on_siwc_refresh_models(move || {
+            let auth_t = auth_ref.clone();
+            let w = ui_w.clone();
+            if let Some(u) = ui_w.upgrade() {
+                u.set_siwc_busy(true);
+            }
+            thread::spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                    return;
+                };
+                let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(auth_t);
+                let res = rt.block_on(client.list_models());
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(u) = w.upgrade() {
+                        u.set_siwc_busy(false);
+                        match res {
+                            Ok(models) => {
+                                let rows: Vec<crate::ui::SiwcModelRow> = models
+                                    .into_iter()
+                                    .map(|m| crate::ui::SiwcModelRow {
+                                        slug: m.slug.into(),
+                                        display_name: m.display_name.into(),
+                                    })
+                                    .collect();
+                                u.set_siwc_status_text(format!("Loaded {} models from your ChatGPT plan.", rows.len()).into());
+                                u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
+                            }
+                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                        }
+                    }
+                });
+            });
+        });
+    }
+    {
+        let auth_sel = siwc_auth;
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_siwc_select_model(move |slug| {
+            let s = slug.to_string();
+            let _ = auth_sel.save_selected_model(&s);
+            {
+                let mut p = pr.lock().unwrap();
+                p.active_provider = Some("chatgpt_siwc".into());
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_siwc_selected_model(s.clone().into());
+                u.set_active_provider_id("chatgpt_siwc".into());
+                u.set_active_provider("ChatGPT Plan (SIWC)".into());
+                u.set_active_model(s.into());
+                u.set_siwc_status_text("Model selected and set as active provider.".into());
+            }
+        });
+    }
+    ui.on_siwc_open_usage(move || {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("rundll32.exe")
+                .args([
+                    "url.dll,FileProtocolHandler",
+                    crate::models::siwc_auth::USAGE_SETTINGS_URL,
+                ])
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+    });
 
     // ChatGPT / Codex CLI login plan
     {

@@ -310,6 +310,7 @@ dependencies = [
  "image",
  "reqwest",
  "resvg",
+ "ring",
  "rmp-serde",
  "serde",
  "serde_bytes",

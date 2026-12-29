@@ -11,6 +11,7 @@ pub(crate) mod ollama;
 pub(crate) mod openai_compat;
 pub(crate) mod qwen_omni_realtime;
 pub(crate) mod responses;
+pub(crate) mod siwc_responses;
 pub(super) mod tools;
 pub(super) mod trace;
 pub(super) mod transport;
@@ -263,6 +264,20 @@ pub fn build_with_vision(
         return Ok(Arc::new(responses::Responses::new(
             profile, api_key, motor, vision,
         )?));
+    }
+    if profile.adapter == "chatgpt-siwc" {
+        let model = profile
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "gpt-6.2-sol".into());
+        let base_url = profile
+            .endpoint_url()
+            .unwrap_or(siwc_responses::DEFAULT_API_BASE_URL)
+            .to_string();
+        return Ok(Arc::new(siwc_responses::SiwcBrain::production(
+            base_url, model,
+        )));
     }
     Ok(Arc::new(chat::Chat::new_with_motor(
         profile, api_key, motor, vision,
