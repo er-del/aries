@@ -1,9 +1,10 @@
 # Reference source projects (never commit)
 reference/
 
-# Rust build outputs
+# Rust build outputs & release staging
 target/
 **/target/
+dist/
 
 # Local git worktrees
 .worktrees/
@@ -38,6 +39,7 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
-# Existing local ignores (note: already-tracked files under these paths remain tracked)
+# Existing local ignores (already-tracked files under these paths remain tracked;
+# discuss with a maintainer before force-adding new UI assets or screenshots).
 docs/screenshots/
 assets/

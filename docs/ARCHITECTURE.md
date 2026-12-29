@@ -109,15 +109,29 @@ stateDiagram-v2
 
 | Path | Responsibility |
 | --- | --- |
-| `src/control/` | `Owner`, `SafetyAdmission`, `permission.rs` gate, `physical_gate.rs`, stop/intervention |
+| `src/control/` | `Owner`, `SafetyAdmission`, `permission.rs` gate, `physical_gate.rs`, `autonomy.rs` loop tracker, `turn_prep.rs`, stop/intervention |
 | `src/desktop/win32/` | Win32 capture, focus/own-window guard, open-app reuse (`plan.rs`), stamped `SendInput` |
 | `src/instant/`, `src/grammar/` | Zero-model instant commands and command parser |
-| `src/memory/` | 4-tier UI memory store and resolver |
-| `src/models/` | Provider adapters (OpenAI-compat, Gemini, Anthropic, Ollama/LM Studio), routing, consent |
-| `src/ui/`, `ui/` | Slint windows (`main_window`, `confirm_prompt`, `setup_wizard`) + Win32 layered `surface_win32.rs` & `cursor_win32.rs` |
+| `src/memory/` | 4-tier UI memory store, `session_journal.rs`, and resolver |
+| `src/models/` | Provider adapters (OpenAI-compat, Gemini HTTP/Live, Anthropic, DeepSeek, Qwen Omni Realtime, Ollama/LM Studio, ChatGPT SIWC via `siwc_auth.rs` & `brain/siwc_responses.rs`), `brain/{reasoning_policy,streaming}.rs`, routing, consent |
+| `src/privacy_shield.rs` | Local Privacy Shield sensitive-app/domain list and secret redaction |
+| `src/ui/`, `ui/` | Slint windows (`main_window`, `confirm_prompt`, `setup_wizard`, `command_bar`, `benson_components`) + Win32 layered `surface_win32.rs` (`38×38` constellation Orb, `364×42` Pill, `332 px` Panel height) & `cursor_win32.rs` + `quota_vm.rs` & `sessions.rs` |
 | `src/mcp.rs`, `src/delegation.rs` | Stdio JSON-RPC MCP server (12 tools) and typed host-agent delegation |
 | `src/doctor.rs` | Plain-English readiness diagnostics (keys, local/remote providers, UIPI/UAC) |
+| `src/diagnostics_export.rs` | Redacted diagnostics bundle builder (library module; UI export button planned) |
 | `src/connect/` | Non-destructive MCP registration for coding agent hosts |
 | `src/telemetry/{action_log,trace}.rs` | Private-ACL redacted JSONL action ledger and per-request timing trace |
-| `config/models.toml` | Provider/model catalog, limits, image support, and routing defaults |
+| `config/models.toml` | Provider/model catalog, free-tier quotas, image support, and routing defaults (embedded via `include_str!` with disk override) |
 | `skills/aries/SKILL.md` | Agent skill describing Aries setup, MCP tools, and safety rules |
+
+### Default Global Hotkeys
+
+Registered in `src/ui/app.rs` (`src/ui/mod.rs` constants) and `src/desktop/win32/input.rs`:
+
+- **`Alt+A`:** open/focus the floating Pill command bar (`DEFAULT_COMMAND_BAR_HOTKEY`)
+- **`Alt+S`** (and **`Ctrl+Alt+S`** detected in `KeyEdges`): global stop hotkey, releases held inputs (`DEFAULT_STOP_HOTKEY`)
+- **`Alt+Space`:** toggle microphone (`DEFAULT_MIC_HOTKEY`)
+- **`Esc`:** stop active task, deny confirmation, or step back (`Panel → Pill → Orb`)
+- **`F8`:** interrupt active action (even when keyboard pause is off)
+
+> **Note on `src/desktop/x11/`:** Legacy Linux/X11 files inherited from DeskDive remain in the tree; `src/desktop/mod.rs` only compiles `win32` on Windows 11.

@@ -11,7 +11,7 @@ if (-not (Test-Path $SourceExe)) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item -Path $SourceExe -Destination (Join-Path $InstallDir "aries.exe") -Force
-foreach ($doc in @("THIRD_PARTY_NOTICES.md", "README.md")) {
+foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md", "README.md", "CHANGELOG.md", "aries.example.toml")) {
     $src = Join-Path $PSScriptRoot "..\$doc"
     if (Test-Path $src) {
         Copy-Item -Path $src -Destination (Join-Path $InstallDir $doc) -Force

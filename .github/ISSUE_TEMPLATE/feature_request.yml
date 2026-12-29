@@ -1,0 +1,58 @@
+name: Feature request
+description: Suggest an improvement, new capability, or workflow enhancement for Aries.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to Aries!
+
+        Please keep suggestions aligned with Aries' core goals: native Windows 11 Rust + Slint runtime (no Electron/Node/Python/webview runtime), local-first privacy, and strict permission-controlled automation.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem being solved
+      description: What friction, limitation, or missing capability are you running into?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed improvement
+      description: Describe the behavior, UI, CLI flag, or MCP tool change you envision.
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters
+      description: Who benefits and how does it improve reliability, usability, safety, or contributor experience?
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior / acceptance criteria
+      description: How will we know this feature works well?
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Are there simpler approaches or workarounds you already tried?
+
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to help contribute this?
+      options:
+        - Yes, I would like to implement it (with maintainer guidance)
+        - Maybe, depending on scope
+        - No, just suggesting the idea
+    validations:
+      required: true

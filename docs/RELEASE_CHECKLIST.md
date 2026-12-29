@@ -26,12 +26,12 @@ Status: **Planning / Preparation** (items marked *Untested* have not been run on
 
 ## 4. Slint License & Attribution
 - Aries uses `slint` `1.19.1` under `LicenseRef-Slint-Royalty-free-2.0`.
-- Keep **Built with Slint** visible in Settings / About (`ui/main_window.slint`) and retain `THIRD_PARTY_NOTICES.md` in every release package.
+- Keep **Built with Slint** visible in Settings / About (`ui/main_window.slint`) and retain `THIRD_PARTY_NOTICES.md`, `LICENSE-MIT`, `LICENSE-APACHE`, `aries.example.toml`, and SHA-256 checksums in every release package (`scripts/package-release.ps1`).
 - Check commercial distribution terms at https://slint.dev/licensing before publishing paid builds.
 
 ## 5. Privacy & Diagnostics
 - First-run setup includes explicit **hosted-screenshot consent** (`src/ui/setup.rs`); declining runs in local/UIA text-only mode.
-- Redacted diagnostics export *(Planned UI button)*: bundle `aries doctor --json` + latest redacted `request_trace-*.jsonl` + `action_log-*.jsonl` (never API keys, passwords, typed text, or screen content).
+- Redacted diagnostics export (`src/diagnostics_export.rs` implemented; Settings UI button still planned): bundle `aries doctor --json` + latest redacted `request_trace-*.jsonl` + `action_log-*.jsonl` (never API keys, passwords, typed text, or screen content).
 
 ## 6. Required Pre-Release Clean-PC Test Matrix *(Untested)*
 - [ ] Clean Windows 11 x64 PC (no Rust toolchain installed)

@@ -10,4 +10,4 @@ Measured on Windows 11 x64 (`target\release\aries.exe`, `profile.release`: `lto 
 | Idle CPU (resident tray + `Orb` + `MainWindow`) | `~0%` | **`0.00%`–`0.78%`** (`0.00 s` / 2 s in Session 2; `0.0156 s` / 2 s in Session 3) | PASS |
 | Idle RAM (resident tray + `Orb` + `MainWindow`) | `< 80 MB` | **`29.93 MB`** (Session 3) / `31.74 MB` (Session 2) | PASS |
 
-Note: Earlier baseline `cargo test --release` timings and DeskDive GDI capture (`53.78 ms p50` at 1080p) are recorded in `PLAN.md`.
+Note: Earlier baseline `cargo test --release` timings and DeskDive GDI capture (`53.78 ms p50` at 1080p) were recorded in historical project planning notes (`PLAN.md`, no longer in the working tree). Additional phase build times and RAM figures are tracked in [PROGRESS.md](PROGRESS.md).

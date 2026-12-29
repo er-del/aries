@@ -1,5 +1,8 @@
 # Aries — Feature Inventory & Live QA Report
 
+> [!NOTE]
+> **Update Notice (2026-12-29):** The body below documents the **2026-12-26 Phase 5 baseline**. Later work — Phase 5.4 (no auto-pause by default, open-app reuse), Phase 6 / 6.1 / 6.2 (12 MCP tools, confirmation pipe, universal cursor / action timer), Phase 7 voice (in progress), Benson UI port, Freefall-inspired main menu redesign, OpenAI SIWC (`chatgpt_siwc`), Privacy Shield (`src/privacy_shield.rs`), Provider Quota usage card (`src/ui/quota_vm.rs`), and autonomous `LoopTracker` / `repair_tool_args` (`src/control/autonomy.rs`) — is tracked in [PROGRESS.md](../PROGRESS.md) and includes **several items that have not yet been live-verified on a real desktop**, plus known legacy takeover/double-Esc test failures listed under `PROGRESS.md` → *Known Failing / Hanging Tests*.
+
 Last updated: **2026-12-26** (Phase 5 complete — final release build `30.57 MiB`, `45.4 ms` cold start, `1,677 passed / 0 failed`, `clippy` clean, `MODE=ask`).
 Status legend: **Works (seen)** · **Broken** · **Untested / Not wired yet** · **Needs my test** · **Not built / hidden**
 

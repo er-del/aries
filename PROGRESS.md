@@ -579,3 +579,29 @@ WM_CLOSE reopen note (Phase 5 Live QA): raw external ShowWindow after WM_CLOSE l
 - Also noted: `C:\Users\Lenovo\AppData\Local\Aries\models\stt\whisper-small\model.bin` (`483,546,902` bytes) finished downloading cleanly on the user's PC.
 - **Next step:** User tries **Continue with ChatGPT** once in the rebuilt binary and confirms models load (or shares the non-secret stage lines from `siwc_trace.log` if OpenAI returns a new error).
 
+
+## Model Sync, Provider Quota Usage & Autonomous Pipeline — DONE (`2026-12-29`)
+
+### Done
+- **Single source of truth for active `(provider_id, model_id)` (`src/ui/app.rs`, `config/models.toml`, `src/models/brain/mod.rs`, `src/ui/surface_win32.rs`):**
+  - Fixed root causes of the `gpt-6-luna` / `gpt-6.2-sol` mismatch (including stale `active_provider: "gemini_live"` + `active_model: "gpt-6-luna"` in `ui_state.json`, `config/models.toml` & `brain/mod.rs` defaulting to `gpt-6.2-sol` while `codex_plan.rs` used `gpt-6-luna`, `sw.on_pick_provider` passing provider name to `surface.set_model`, `ui.on_select_provider` leaving stale `active_model`, `ui.on_siwc_select_model` missing `active_model` + `surface.set_model`, and `sw.on_siwc_sign_in`/`ui.on_siwc_sign_in`/`sw.on_use_codex_plan`/`ui.on_toggle_use_chatgpt_plan` missing `surface.set_model`).
+  - Added `reconcile_provider_and_model`, aligned defaults to `gpt-6-luna`, wired every provider/model selection path to update `prefs`, `MainWindow`, `SetupWizardWindow`, and `surface.set_model`, and raised the Pill model chip truncation threshold from `14` → `18` chars.
+- **Live Provider Usage & Quota card (`src/ui/quota_vm.rs`, `ui/main_window.slint`, `src/ui/app.rs`):**
+  - Aggregates today's `telemetry/usage-*.jsonl` (skipping damaged lines) against `config/models.toml` free-tier caps (`rpm_free`, `rpd_free`, `tpm_free`) with requests/tokens/cache-hit%/cost/bar, Refresh button, and `Open usage` link for ChatGPT (`chatgpt_siwc`). Displayed in both `Home` and `Models` tabs.
+- **Autonomous pipeline & loop recovery (`src/control/autonomy.rs`, `src/control/owner.rs`, `src/control/owner/admission.rs`, `src/models/brain/tools.rs`, `src/models/brain/gemini_live.rs`, `THIRD_PARTY_NOTICES.md`):**
+  - Adapted patterns from `reference/freefall` (MIT) and `reference/benson` (MIT): state-graph `LoopTracker` (same-window repeated-failure block, 2–3 step stagnant cycle detection, 2-fail recovery hint, 5-fail clean halt) wired into `Owner::admit` and `Owner::finish_step`/`finish_review`.
+  - Added `repair_tool_args` (fixes stringified `delta`/`count`/`ms`, bare `"chord": "Ctrl+L"`, and button casing while keeping coordinates strictly typed and shell/unknown ops untouched).
+  - Added `is_safe_navigation_chord` fast-path in `admission.rs` (sorted key matching: `Ctrl+L`, `Ctrl+T`, `Ctrl+A`, `Ctrl+C`, `Ctrl+F`, `Tab`, `Shift+Tab`, `Alt+Tab`, arrows, `Home`/`End`/`PageUp`/`PageDown`) while keeping `Ctrl+W`, `Alt+F4`, `Shift+Delete`, `Enter`, passwords, and risky categories gated.
+  - Upgraded `gemini_live.rs` autonomous workflow rules.
+- **Plan saved:** `docs/superpowers/plans/2026-12-29-model-sync-quota-autonomy.md`.
+
+### Verified
+- `cargo check -j 2` → **0 errors** (1 dead-field warning later fixed in `autonomy.rs`).
+- Targeted `cargo test --lib -j 2`: initial run (`ui::app::tests`, `ui::quota_vm::`, `control::autonomy::`, `control::owner::admission::nav_tests`, `models::brain::tools::`, `models::brain::gemini_live::`, `models::brain::siwc_responses::`, `ui::surface_win32::win32_impl::tests`, `ui::tests`, `tray::win32::tray_safety_tests`) → **49 passed, 2 failed** (`nav_tests` sorted key order & `tools::` rejecting stringified coordinates); fixed both and re-ran `control::owner::admission::nav_tests models::brain::tools:: control::autonomy::` → **15 passed, 0 failed** (`0.01s`).
+- `cargo clippy --lib -j 2 -- -D warnings` → **No issues found**.
+- `cargo build --release -j 2` → **exit 0** (`14m 25s`, `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
+
+### Not done / honest caveats
+- Live GUI inspection of the new `Provider Usage` card, live ChatGPT SIWC sign-in end-to-end, and live multi-step task testing against the newly built binary have not yet been run on the user's real desktop.
+- Note: `reference/` was not committed or modified.
+- **Next step:** Launch `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe ui` (stopping any older `aries.exe` from `C:\Users\Lenovo\Desktop\Aries\target\release\`) to verify synced `gpt-6-luna` display, the quota card, and smoother autonomous tasks.

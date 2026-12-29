@@ -43,8 +43,8 @@ Source: https://github.com/walidboulanouar/freefall
 Used for: ported design ideas and concepts (instant command grammar, streaming
 line-command parser, stream deduplication guard, kill switch, safety rules,
 main menu sidebar/popover/settings/history layout, Google Gemini Decisions API
-adapter, ChatGPT/Codex CLI status detection, local STT model catalog, and
-per-app notes store).
+adapter, ChatGPT/Codex CLI status detection, local STT model catalog,
+per-app notes store, autonomous prompt guidance, and stuck-task recovery concepts).
 
 ```text
 MIT License
@@ -76,8 +76,15 @@ Used for: Windows UI design and feature adaptations ported natively to Rust + Sl
 (concentric-ring mark & motions, live caption fitting, ink halo/stroke-draw model,
 tick/cross feedback badge, schedule manager card, searchable model picker,
 update card & auto-update question, launch-at-login helper, adaptive typewriter
-reply card, command bar history & undo chip, dynamic tray status dots, and
-setup/settings UX patterns).
+reply card, command bar history & undo chip, dynamic tray status dots, local
+privacy shield & secret redactor (`PrivacyAppList.cs`, `PrivacyRedactor.cs`),
+state-graph loop breaker, stuck policy, tool-call repair concepts,
+HTTP/TLS pooling and throttled HEAD pre-warming (`LlmNetworking.cs`),
+adaptive screenshot sizing and JPEG quality policy (`ScreenshotPolicy.cs`),
+incremental JSON action/speech stream scanners (`StreamingActionScanner.cs`,
+`StreamingSayScanner.cs`), dynamic turn reasoning/effort policy and word-count
+helpers (`TurnReasoningPolicy.cs`, `OnScreenLabelSearch.cs`), parallel turn-prep
+pattern (`JarvisOrchestrator.cs`), and setup/settings UX patterns).
 
 ```text
 MIT License
@@ -107,7 +114,7 @@ SOFTWARE.
 
 - **opendyv** — Copyright 2026 Paul Otto (https://github.com/OttoOps/opendyv) — Streaming control protocol. Apache-2.0.
 - **open-skydive** — Copyright (c) 2026 The Open Skydive contributors (https://github.com/Rikinshah787/open-skydive) — Live audio, video and local control. MIT OR Apache-2.0.
-- **OPENDIVE** — (https://github.com/the-ternellius/OPENDIVE) — Planning and motor separation. Apache-2.0 portions only (GPL-licensed sr/ helper excluded).
+- **OPENDIVE** — (https://github.com/the-ternellius/OPENDIVE) — Planning and motor separation. Apache-2.0 portions only (GPL-licensed `asr/` helper excluded).
 - **Steelman-Labs/dexter** — (https://github.com/Steelman-Labs/dexter) — Visual motor observations and timed pointer actions. Apache-2.0.
 
 ### open-skydive (MIT)
@@ -138,13 +145,15 @@ SOFTWARE.
 ## Original Aries Assets
 
 - **Brand logo & icon** (`assets/aries.svg`, `assets/aries.ico`) — Original geometric vector artwork created for Aries. License: MIT OR Apache-2.0.
-- **UI icons & cursor** (`assets/ui/icons/*.svg`, `assets/ui/cursor/*.svg`) — 37 original 24×24 single-color geometric vector icons and Aries overlay cursor SVGs preserving the `assets/aries.svg` silhouette (MIT OR Apache-2.0), plus 30 standalone 24×24 icons derived from Lucide via `rust-ui/ui` (see below), cataloged in `assets/ui/ASSETS.md`.
+- **UI icons & cursor** (`assets/ui/icons/*.svg`, `assets/ui/cursor/*.svg`) — 37 original 24×24 single-color geometric vector icons and 3 Aries overlay cursor SVGs preserving the `assets/aries.svg` silhouette (MIT OR Apache-2.0):
+  - Core/status/voice (37): `activity`, `alert-circle`, `check-circle`, `chevron-right`, `clock`, `cloud`, `cpu`, `database`, `dismiss`, `download`, `edit`, `home`, `info`, `key`, `laptop`, `lock`, `maximize`, `mic`, `mic-error`, `mic-listening`, `mic-muted`, `mic-transcribing`, `minimize`, `moon`, `pause`, `play`, `refresh`, `search`, `send`, `settings`, `shield-alert`, `shield-check`, `sliders`, `sparkle`, `stop`, `sun`, `trash`.
+  - Overlay cursor (3): `cursor/aries_cursor.svg`, `cursor/aries_cursor_glow.svg`, `cursor/aries_cursor_click.svg`.
 
 ## Third-Party UI Icons
 
 ### `rust-ui/ui` `crates/icons` (MIT) & Lucide (ISC)
 Sources: https://github.com/rust-ui/ui (`crates/icons`), https://lucide.dev/
-Used for: 30 standalone 24×24 stroke SVGs in `assets/ui/icons/`, restyled into the Aries stacked-depth luminous style (listed in `assets/ui/ASSETS.md`).
+Used for: 30 standalone 24×24 stroke SVGs in `assets/ui/icons/`, restyled into the Aries stacked-depth luminous style: `arrow-down`, `arrow-up`, `bell`, `bot`, `check`, `chevron-down`, `chevron-left`, `chevron-up`, `code`, `command`, `copy`, `external-link`, `eye`, `eye-off`, `file-text`, `folder`, `history`, `image`, `loader-circle`, `menu`, `minus`, `panel-left`, `paperclip`, `pin`, `plus`, `shield`, `square`, `terminal`, `upload`, `zap`.
 
 ```text
 MIT License
@@ -254,6 +263,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+## Licensing Notes for Maintainers & Contributors
+
+- **Project license (`MIT OR Apache-2.0`):** Original Aries code and original Aries vector assets are dual-licensed under `LICENSE-MIT` and `LICENSE-APACHE` at the repository root.
+- **Upstream permissive notices:** Code and ideas adapted from MIT-licensed projects (`Freefall`, `Benson`, `rust-ui/ui`), ISC-licensed icons (`Lucide`), BSD-3-Clause crates (`tiny-skia`), and Apache-2.0-only upstream credits (`opendyv`, `OPENDIVE` excluding GPL `asr/`, `Steelman-Labs/dexter`) retain their original copyright and license notices above. Downstream redistributors selecting either MIT or Apache-2.0 for Aries must continue to preserve these third-party notices.
+- **Slint runtime (`LicenseRef-Slint-Royalty-free-2.0`):** Compiled Aries binaries link `slint` `1.19.1` under its Royalty-free license (alternative options: `GPL-3.0-only` or `LicenseRef-Slint-Software-3.0`). Before distributing commercial or closed-source builds, review https://slint.dev/licensing and confirm the attribution requirements are satisfied.
+- **Open items for legal/maintainer review:** Verify per-file copyright headers in files directly adapted from DeskDive/Freefall/Benson (e.g., `src/privacy_shield.rs`) and confirm whether Slint's About/attribution text in `ui/main_window.slint` should be updated to display an explicit "Built with Slint" notice or `AboutSlint` dialog.
+- **Note on `assets/ui/ASSETS.md`:** Detailed icon provenance was previously duplicated in `assets/ui/ASSETS.md` (currently absent from the working tree); the complete icon attribution list is retained directly above.
 
 ## Apache License, Version 2.0
 Applies to DeskDive (when chosen under Apache-2.0), opendyv, open-skydive,
