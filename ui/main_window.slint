@@ -502,6 +502,7 @@ export component MainWindow inherits Window {
     // Continue with ChatGPT (OpenAI SIWC OAuth PKCE — zero tokens ever passed to UI!)
     in-out property <bool> siwc-connected: false;
     in-out property <bool> siwc-busy: false;
+    in-out property <bool> siwc-is-error: false;
     in-out property <string> siwc-account-label: "";
     in-out property <string> siwc-status-text: "Not signed in. Uses your own ChatGPT plan without an API key.";
     in-out property <string> siwc-selected-model: "";
@@ -1728,7 +1729,9 @@ export component MainWindow inherits Window {
                                 text: root.siwc-connected
                                     ? ("Account: " + root.siwc-account-label + " · " + root.siwc-status-text)
                                     : root.siwc-status-text;
-                                color: Theme.text-muted;
+                                color: root.siwc-is-error
+                                    ? Theme.danger-fg
+                                    : (root.siwc-connected ? Theme.ok-fg : Theme.text-secondary);
                                 font-size: 11px;
                                 wrap: word-wrap;
                             }
@@ -1755,6 +1758,12 @@ export component MainWindow inherits Window {
                                     danger: true;
                                     clicked => { root.siwc-sign-out(); }
                                 }
+                            }
+                            if (root.siwc-connected && root.siwc-models.length == 0 && !root.siwc-busy): Text {
+                                text: "No listable models returned yet. Click Refresh models to load models from your ChatGPT plan.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
                             }
                             if (root.siwc-connected && root.siwc-models.length > 0): VerticalLayout {
                                 spacing: 4px;

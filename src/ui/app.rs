@@ -630,6 +630,17 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     };
     tlog("launch_desktop_ui start");
+    #[cfg(windows)]
+    let mut ui_instance_guard = match acquire_ui_instance_guard(
+        "Local\\Aries.DesktopUi.SingleInstance",
+        "Local\\Aries.DesktopUi.ShowEvent",
+    ) {
+        Some(g) => g,
+        None => {
+            tlog("existing Aries UI instance signaled; exiting duplicate");
+            return Ok(());
+        }
+    };
     let prefs_path = UiPreferences::default_path();
     let prefs = Arc::new(Mutex::new(UiPreferences::load_from(&prefs_path)));
     let data_dir = prefs_path
@@ -3282,6 +3293,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         ui.set_siwc_account_label(summary.label.into());
         ui.set_siwc_selected_model(summary.selected_model_slug.into());
         if summary.connected {
+            ui.set_siwc_is_error(false);
             ui.set_siwc_status_text("Signed in via OpenAI (store: false, stream: true).".into());
             // Populate live account model list off the UI thread (zero blocking).
             let auth_m = siwc_auth.clone();
@@ -3296,6 +3308,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     if let Some(u) = ui_w.upgrade() {
                         match res {
                             Ok(models) => {
+                                crate::models::siwc_auth::trace_siwc(&format!(
+                                    "startup_models_loaded={}",
+                                    models.len()
+                                ));
+                                u.set_siwc_is_error(false);
                                 let rows: Vec<crate::ui::SiwcModelRow> = models
                                     .into_iter()
                                     .map(|m| crate::ui::SiwcModelRow {
@@ -3303,9 +3320,20 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         display_name: m.display_name.into(),
                                     })
                                     .collect();
+                                if rows.is_empty() {
+                                    u.set_siwc_status_text(
+                                        "Connected, but OpenAI returned 0 listable models. Click Refresh models.".into(),
+                                    );
+                                }
                                 u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
                             }
-                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                            Err(e) => {
+                                crate::models::siwc_auth::trace_siwc("startup_models_err");
+                                u.set_siwc_is_error(true);
+                                u.set_siwc_status_text(
+                                    format!("Signed in, but could not load models: {e}").into(),
+                                );
+                            }
                         }
                     }
                 });
@@ -3314,9 +3342,17 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     }
     {
         let auth_in = siwc_auth.clone();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ap = active_provider_id.clone();
+        let toml_siwc = toml_text.clone();
         let ui_w = ui.as_weak();
         ui.on_siwc_sign_in(move || {
             let auth_t = auth_in.clone();
+            let pr_t = pr.clone();
+            let pp_t = pp.clone();
+            let ap_t = ap.clone();
+            let toml_t = toml_siwc.clone();
             let w = ui_w.clone();
             let existing_id = {
                 let s = auth_in.account_summary();
@@ -3324,9 +3360,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             };
             if let Some(u) = ui_w.upgrade() {
                 u.set_siwc_busy(true);
+                u.set_siwc_is_error(false);
                 u.set_siwc_status_text("Opening OpenAI sign-in in your browser…".into());
             }
             thread::spawn(move || {
+                crate::models::siwc_auth::trace_siwc("start_sign_in");
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                     return;
                 };
@@ -3335,6 +3373,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         auth_t.start_sign_in(existing_id.as_deref()).await?;
                     // Never log `auth_url` (may contain `id_token_hint`).
                     open_url_in_default_browser(&auth_url).map_err(|e| {
+                        crate::models::siwc_auth::trace_siwc("browser_launch_err");
                         let copied = copy_utf8_to_clipboard(&auth_url);
                         let hint = if copied {
                             " Sign-in link copied to your clipboard — paste it into your browser to continue."
@@ -3345,9 +3384,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             "Could not open your browser ({e}).{hint}"
                         ))
                     })?;
+                    crate::models::siwc_auth::trace_siwc("browser_opened");
                     let w_opened = w.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(u) = w_opened.upgrade() {
+                            u.set_siwc_is_error(false);
                             u.set_siwc_status_text(
                                 "Browser opened — complete sign-in on OpenAI's page, then return here."
                                     .into(),
@@ -3355,40 +3396,99 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         }
                     });
                     let summary = auth_t
-                        .complete_sign_in(listener, &pending, Duration::from_secs(180))
+                        .complete_sign_in(listener, &pending, Duration::from_secs(300))
                         .await?;
                     let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(
                         auth_t.clone(),
                     );
-                    let models = client.list_models().await.unwrap_or_default();
-                    Ok::<_, crate::models::siwc_auth::SiwcError>((summary, models))
+                    let models_res = client.list_models().await.map_err(|e| e.to_string());
+                    match &models_res {
+                        Ok(list) => crate::models::siwc_auth::trace_siwc(&format!(
+                            "models_loaded={}",
+                            list.len()
+                        )),
+                        Err(_) => crate::models::siwc_auth::trace_siwc("models_load_err"),
+                    }
+                    Ok::<_, crate::models::siwc_auth::SiwcError>((summary, models_res))
                 });
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = w.upgrade() {
                         u.set_siwc_busy(false);
                         match res {
-                            Ok((summary, models)) => {
+                            Ok((summary, models_res)) => {
                                 u.set_siwc_connected(summary.connected);
                                 u.set_siwc_account_label(summary.label.into());
-                                u.set_siwc_status_text(
-                                    "Connected. ChatGPT plan ready (store: false, stream: true).".into(),
-                                );
-                                let rows: Vec<crate::ui::SiwcModelRow> = models
-                                    .into_iter()
-                                    .map(|m| crate::ui::SiwcModelRow {
-                                        slug: m.slug.into(),
-                                        display_name: m.display_name.into(),
-                                    })
-                                    .collect();
-                                if let Some(first) = rows.first()
-                                    && u.get_siwc_selected_model().is_empty()
-                                {
-                                    u.set_siwc_selected_model(first.slug.clone());
-                                    let _ = auth_t.save_selected_model(first.slug.as_str());
+                                match models_res {
+                                    Ok(models) => {
+                                        let rows: Vec<crate::ui::SiwcModelRow> = models
+                                            .into_iter()
+                                            .map(|m| crate::ui::SiwcModelRow {
+                                                slug: m.slug.into(),
+                                                display_name: m.display_name.into(),
+                                            })
+                                            .collect();
+                                        let current = u.get_siwc_selected_model().to_string();
+                                        let picked = rows
+                                            .iter()
+                                            .find(|r| r.slug.as_str() == current)
+                                            .or_else(|| rows.first())
+                                            .map(|r| r.slug.to_string());
+                                        if let Some(slug) = picked {
+                                            u.set_siwc_selected_model(slug.clone().into());
+                                            let _ = auth_t.save_selected_model(&slug);
+                                            *ap_t.lock().unwrap() = "chatgpt_siwc".into();
+                                            {
+                                                let mut p = pr_t.lock().unwrap();
+                                                p.active_provider = Some("chatgpt_siwc".into());
+                                                let _ = p.save_to(&pp_t);
+                                            }
+                                            u.set_active_provider_id("chatgpt_siwc".into());
+                                            u.set_active_provider("ChatGPT Plan (SIWC)".into());
+                                            u.set_active_model(slug.clone().into());
+                                            u.set_active_is_local(false);
+                                            u.set_providers(ModelRc::new(VecModel::from(
+                                                build_provider_rows(&toml_t, "chatgpt_siwc"),
+                                            )));
+                                            u.set_siwc_is_error(false);
+                                            u.set_siwc_status_text(
+                                                format!(
+                                                    "Connected — {} model(s) loaded; active: {slug}.",
+                                                    rows.len()
+                                                )
+                                                .into(),
+                                            );
+                                        } else {
+                                            u.set_siwc_is_error(true);
+                                            u.set_siwc_status_text(
+                                                "Connected, but OpenAI returned 0 listable models. Click Refresh models."
+                                                    .into(),
+                                            );
+                                        }
+                                        u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
+                                    }
+                                    Err(err) => {
+                                        u.set_siwc_is_error(true);
+                                        u.set_siwc_status_text(
+                                            format!(
+                                                "Signed in, but could not load models: {err}. Click Refresh models to retry."
+                                            )
+                                            .into(),
+                                        );
+                                    }
                                 }
-                                u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
                             }
-                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                            Err(e) => {
+                                crate::models::siwc_auth::trace_siwc(&format!(
+                                    "sign_in_err={}",
+                                    e
+                                        .to_string()
+                                        .chars()
+                                        .take(120)
+                                        .collect::<String>()
+                                ));
+                                u.set_siwc_is_error(true);
+                                u.set_siwc_status_text(e.to_string().into());
+                            }
                         }
                     }
                 });
@@ -3453,10 +3553,21 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                         display_name: m.display_name.into(),
                                     })
                                     .collect();
-                                u.set_siwc_status_text(format!("Loaded {} models from your ChatGPT plan.", rows.len()).into());
+                                u.set_siwc_is_error(rows.is_empty());
+                                u.set_siwc_status_text(
+                                    if rows.is_empty() {
+                                        "OpenAI returned 0 listable models for this account.".into()
+                                    } else {
+                                        format!("Loaded {} models from your ChatGPT plan.", rows.len())
+                                    }
+                                    .into(),
+                                );
                                 u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
                             }
-                            Err(e) => u.set_siwc_status_text(e.to_string().into()),
+                            Err(e) => {
+                                u.set_siwc_is_error(true);
+                                u.set_siwc_status_text(e.to_string().into());
+                            }
                         }
                     }
                 });
@@ -4053,6 +4164,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     }
 
     let cursor_overlay = crate::ui::cursor_win32::spawn_cursor_overlay();
+    #[cfg(windows)]
+    ui_instance_guard.start_show_listener(ui.as_weak());
     tlog("entering event loop (run_event_loop_until_quit)");
     let _keep_setup_alive = setup_slot;
     ui.show()?;
@@ -4063,6 +4176,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     if let Some(ref s) = surface {
         s.quit();
     }
+    #[cfg(windows)]
+    drop(ui_instance_guard);
     Ok(())
 }
 
@@ -4644,10 +4759,128 @@ fn play_openai_tts_test(rate_pct: i32) -> String {
     }
 }
 
+#[cfg(windows)]
+struct UiInstanceGuard {
+    mutex_raw: isize,
+    show_event_raw: isize,
+    stop: Arc<AtomicBool>,
+    waiter: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl UiInstanceGuard {
+    fn start_show_listener(&mut self, ui_w: slint::Weak<MainWindow>) {
+        if self.show_event_raw == 0 || self.waiter.is_some() {
+            return;
+        }
+        let ev_raw = self.show_event_raw;
+        let stop = self.stop.clone();
+        self.waiter = thread::Builder::new()
+            .name("aries-single-instance".into())
+            .spawn(move || {
+                use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+                use windows_sys::Win32::System::Threading::WaitForSingleObject;
+                let ev = ev_raw as HANDLE;
+                while !stop.load(Ordering::Acquire) {
+                    let rc = unsafe { WaitForSingleObject(ev, 250) };
+                    if rc == WAIT_OBJECT_0 && !stop.load(Ordering::Acquire) {
+                        let w = ui_w.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = w.upgrade() {
+                                u.window().set_minimized(false);
+                                let _ = u.show();
+                            }
+                        });
+                    }
+                }
+            })
+            .ok();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UiInstanceGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::SetEvent;
+        self.stop.store(true, Ordering::Release);
+        if self.show_event_raw != 0 {
+            unsafe {
+                SetEvent(self.show_event_raw as HANDLE);
+            }
+        }
+        if let Some(h) = self.waiter.take() {
+            let _ = h.join();
+        }
+        unsafe {
+            if self.show_event_raw != 0 {
+                CloseHandle(self.show_event_raw as HANDLE);
+            }
+            if self.mutex_raw != 0 {
+                CloseHandle(self.mutex_raw as HANDLE);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn acquire_ui_instance_guard(mutex_name: &str, show_event_name: &str) -> Option<UiInstanceGuard> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
+    };
+
+    let m_w: Vec<u16> = OsStr::new(mutex_name).encode_wide().chain([0]).collect();
+    let e_w: Vec<u16> = OsStr::new(show_event_name)
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mutex = unsafe { CreateMutexW(null(), 0, m_w.as_ptr()) };
+    if mutex.is_null() {
+        return None;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, e_w.as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+            CloseHandle(mutex);
+        }
+        return None;
+    }
+    let show_event = unsafe { CreateEventW(null(), 0, 0, e_w.as_ptr()) };
+    Some(UiInstanceGuard {
+        mutex_raw: mutex as isize,
+        show_event_raw: show_event as isize,
+        stop: Arc::new(AtomicBool::new(false)),
+        waiter: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::control::permission::ModeSwitchError;
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_guard_blocks_second_copy_and_releases_on_drop() {
+        let uid = uuid::Uuid::new_v4();
+        let mname = format!("Local\\Aries.TestUiMutex.{uid}");
+        let ename = format!("Local\\Aries.TestUiEvent.{uid}");
+        let first = acquire_ui_instance_guard(&mname, &ename);
+        assert!(first.is_some());
+        let second = acquire_ui_instance_guard(&mname, &ename);
+        assert!(second.is_none());
+        drop(first);
+        let third = acquire_ui_instance_guard(&mname, &ename);
+        assert!(third.is_some());
+    }
 
     #[test]
     fn browser_url_validator_allows_only_http_schemes() {

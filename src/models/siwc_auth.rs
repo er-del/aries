@@ -231,7 +231,154 @@ pub trait SiwcSecretStore: Send + Sync {
     fn delete_tokens(&self, account_id: &str) -> Result<(), SiwcError>;
 }
 
-/// Windows Credential Manager-backed token store (zeroized via `SecretValue`, never logged).
+/// Safe non-secret diagnostic trace written to `%LOCALAPPDATA%\Aries\telemetry\siwc_trace.log`.
+/// NEVER pass tokens, auth codes, state, nonce, emails, or `auth_url` here.
+pub fn trace_siwc(stage: &str) {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let Some(base) = base else { return };
+    let dir = base.join("Aries").join("telemetry");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("siwc_trace.log");
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{} {stage}", now_unix());
+    }
+}
+
+/// Chunk size for Windows Credential Manager entries (strictly below the 2,560-byte hard limit).
+const CREDMAN_CHUNK_ASCII_LEN: usize = 1800;
+const MAX_CREDMAN_CHUNKS: usize = 64;
+
+#[derive(Serialize, Deserialize)]
+struct ChunkManifest {
+    v: u8,
+    chunks: usize,
+}
+
+trait KeychainKv: Send + Sync {
+    fn read_entry(&self, name: &str) -> Result<Option<SecretValue>, SiwcError>;
+    fn write_entry(&self, name: &str, value: &SecretValue) -> Result<(), SiwcError>;
+    fn remove_entry(&self, name: &str) -> Result<(), SiwcError>;
+}
+
+impl KeychainKv for CredManStore {
+    fn read_entry(&self, name: &str) -> Result<Option<SecretValue>, SiwcError> {
+        self.lookup(name)
+            .map_err(|e| SiwcError::Storage(e.to_string()))
+    }
+
+    fn write_entry(&self, name: &str, value: &SecretValue) -> Result<(), SiwcError> {
+        use crate::config::CredentialsStore;
+        self.store(name, value)
+            .map_err(|e| SiwcError::Storage(e.to_string()))
+    }
+
+    fn remove_entry(&self, name: &str) -> Result<(), SiwcError> {
+        use crate::config::CredentialsStore;
+        let _ = self.remove(name);
+        Ok(())
+    }
+}
+
+fn save_tokens_chunked(
+    kv: &dyn KeychainKv,
+    base_name: &str,
+    tokens: &SiwcTokenSet,
+) -> Result<(), SiwcError> {
+    let old_count = kv
+        .read_entry(base_name)?
+        .and_then(|s| serde_json::from_str::<ChunkManifest>(s.expose()).ok())
+        .filter(|m| m.v == 2)
+        .map(|m| m.chunks)
+        .unwrap_or(0);
+
+    let json = zeroize::Zeroizing::new(
+        serde_json::to_string(tokens).map_err(|e| SiwcError::Storage(e.to_string()))?,
+    );
+    let encoded = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(json.as_bytes()));
+    let chunks: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(CREDMAN_CHUNK_ASCII_LEN)
+        .map(|b| std::str::from_utf8(b).unwrap_or(""))
+        .collect();
+    if chunks.is_empty() || chunks.len() > MAX_CREDMAN_CHUNKS {
+        return Err(SiwcError::Storage(format!(
+            "SIWC token payload out of bounds ({} chunks)",
+            chunks.len()
+        )));
+    }
+    // Write all data chunks BEFORE committing the manifest so partial writes never look valid.
+    for (idx, part) in chunks.iter().enumerate() {
+        let cname = format!("{base_name}_c{idx}");
+        kv.write_entry(&cname, &SecretValue::new(*part))?;
+    }
+    let manifest = serde_json::to_string(&ChunkManifest {
+        v: 2,
+        chunks: chunks.len(),
+    })
+    .map_err(|e| SiwcError::Storage(e.to_string()))?;
+    kv.write_entry(base_name, &SecretValue::new(manifest))?;
+    // Clean up any stale trailing chunks from a previous larger token set.
+    for idx in chunks.len()..old_count {
+        let _ = kv.remove_entry(&format!("{base_name}_c{idx}"));
+    }
+    Ok(())
+}
+
+fn load_tokens_chunked(
+    kv: &dyn KeychainKv,
+    base_name: &str,
+) -> Result<Option<SiwcTokenSet>, SiwcError> {
+    let Some(secret) = kv.read_entry(base_name)? else {
+        return Ok(None);
+    };
+    if let Ok(manifest) = serde_json::from_str::<ChunkManifest>(secret.expose())
+        && manifest.v == 2
+        && manifest.chunks > 0
+        && manifest.chunks <= MAX_CREDMAN_CHUNKS
+    {
+        let mut combined = zeroize::Zeroizing::new(String::new());
+        for idx in 0..manifest.chunks {
+            let cname = format!("{base_name}_c{idx}");
+            let part = kv.read_entry(&cname)?.ok_or_else(|| {
+                SiwcError::Storage(format!("Missing SIWC token chunk {idx}/{}", manifest.chunks))
+            })?;
+            combined.push_str(part.expose());
+        }
+        let raw_bytes = zeroize::Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(combined.as_bytes())
+                .map_err(|e| SiwcError::Storage(format!("Corrupt SIWC token encoding: {e}")))?,
+        );
+        let tokens = serde_json::from_slice::<SiwcTokenSet>(&raw_bytes)
+            .map_err(|e| SiwcError::Storage(format!("Corrupt SIWC token record: {e}")))?;
+        return Ok(Some(tokens));
+    }
+    // Backward compatibility with legacy single-entry JSON records.
+    let tokens = serde_json::from_str::<SiwcTokenSet>(secret.expose())
+        .map_err(|e| SiwcError::Storage(format!("Corrupt SIWC token record: {e}")))?;
+    Ok(Some(tokens))
+}
+
+fn delete_tokens_chunked(kv: &dyn KeychainKv, base_name: &str) -> Result<(), SiwcError> {
+    let count = kv
+        .read_entry(base_name)?
+        .and_then(|s| serde_json::from_str::<ChunkManifest>(s.expose()).ok())
+        .filter(|m| m.v == 2)
+        .map(|m| m.chunks)
+        .unwrap_or(16);
+    let _ = kv.remove_entry(base_name);
+    for idx in 0..count {
+        let _ = kv.remove_entry(&format!("{base_name}_c{idx}"));
+    }
+    Ok(())
+}
+
+/// Windows Credential Manager-backed token store using chunked ASCII entries (`<= 1800` B each)
+/// so real OpenAI JWT sets (`access_token` + `refresh_token` + `id_token`, often 3–5 KB)
+/// never hit Windows' 2,560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` limit.
 #[derive(Default)]
 pub struct CredManSiwcStore {
     store: CredManStore,
@@ -250,32 +397,17 @@ impl CredManSiwcStore {
 impl SiwcSecretStore for CredManSiwcStore {
     fn load_tokens(&self, account_id: &str) -> Result<Option<SiwcTokenSet>, SiwcError> {
         let name = Self::key_name(account_id);
-        let Some(secret) = self
-            .store
-            .lookup(&name)
-            .map_err(|e| SiwcError::Storage(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let tokens = serde_json::from_str::<SiwcTokenSet>(secret.expose())
-            .map_err(|e| SiwcError::Storage(format!("Corrupt SIWC token record: {e}")))?;
-        Ok(Some(tokens))
+        load_tokens_chunked(&self.store, &name)
     }
 
     fn save_tokens(&self, account_id: &str, tokens: &SiwcTokenSet) -> Result<(), SiwcError> {
-        use crate::config::CredentialsStore;
         let name = Self::key_name(account_id);
-        let json = serde_json::to_string(tokens).map_err(|e| SiwcError::Storage(e.to_string()))?;
-        self.store
-            .store(&name, &SecretValue::new(json))
-            .map_err(|e| SiwcError::Storage(e.to_string()))
+        save_tokens_chunked(&self.store, &name, tokens)
     }
 
     fn delete_tokens(&self, account_id: &str) -> Result<(), SiwcError> {
-        use crate::config::CredentialsStore;
         let name = Self::key_name(account_id);
-        let _ = self.store.remove(&name);
-        Ok(())
+        delete_tokens_chunked(&self.store, &name)
     }
 }
 
@@ -490,12 +622,12 @@ pub fn verify_id_token(
         return Err(SiwcError::InvalidIdToken("Malformed JWT structure".into()));
     };
     let header_bytes = URL_SAFE_NO_PAD
-        .decode(header_b64)
+        .decode(header_b64.trim_end_matches('='))
         .map_err(|_| SiwcError::InvalidIdToken("Invalid header encoding".into()))?;
     let header: JwtHeader = serde_json::from_slice(&header_bytes)
         .map_err(|_| SiwcError::InvalidIdToken("Invalid header JSON".into()))?;
     let sig = URL_SAFE_NO_PAD
-        .decode(sig_b64)
+        .decode(sig_b64.trim_end_matches('='))
         .map_err(|_| SiwcError::InvalidIdToken("Invalid signature encoding".into()))?;
     let signed_input = format!("{header_b64}.{payload_b64}");
 
@@ -516,10 +648,20 @@ pub fn verify_id_token(
                 return Err(SiwcError::InvalidIdToken("JWKS key type mismatch".into()));
             }
             let n = URL_SAFE_NO_PAD
-                .decode(jwk.n.as_deref().ok_or_else(|| SiwcError::InvalidIdToken("Missing RSA n".into()))?)
+                .decode(
+                    jwk.n
+                        .as_deref()
+                        .ok_or_else(|| SiwcError::InvalidIdToken("Missing RSA n".into()))?
+                        .trim_end_matches('='),
+                )
                 .map_err(|_| SiwcError::InvalidIdToken("Invalid RSA n".into()))?;
             let e = URL_SAFE_NO_PAD
-                .decode(jwk.e.as_deref().ok_or_else(|| SiwcError::InvalidIdToken("Missing RSA e".into()))?)
+                .decode(
+                    jwk.e
+                        .as_deref()
+                        .ok_or_else(|| SiwcError::InvalidIdToken("Missing RSA e".into()))?
+                        .trim_end_matches('='),
+                )
                 .map_err(|_| SiwcError::InvalidIdToken("Invalid RSA e".into()))?;
             let der = rsa_jwk_to_der(&n, &e);
             UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, der)
@@ -555,7 +697,7 @@ pub fn verify_id_token(
     }
 
     let payload_bytes = URL_SAFE_NO_PAD
-        .decode(payload_b64)
+        .decode(payload_b64.trim_end_matches('='))
         .map_err(|_| SiwcError::InvalidIdToken("Invalid payload encoding".into()))?;
     let claims: JwtClaims = serde_json::from_slice(&payload_bytes)
         .map_err(|_| SiwcError::InvalidIdToken("Invalid payload JSON".into()))?;
@@ -812,17 +954,51 @@ impl SiwcAuthManager {
                 .accept()
                 .await
                 .map_err(|e| SiwcError::Callback(e.to_string()))?;
-            let mut buf = vec![0u8; 8192];
-            let n = sock
-                .read(&mut buf)
-                .await
-                .map_err(|e| SiwcError::Callback(e.to_string()))?;
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first_line = req.lines().next().unwrap_or("");
-            if first_line.contains("favicon.ico") {
-                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+            let mut buf = Vec::with_capacity(4096);
+            let mut chunk = [0u8; 2048];
+            let read_res = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let n = sock.read(&mut chunk).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 16_384 {
+                        break;
+                    }
+                }
+                Ok::<(), std::io::Error>(())
+            })
+            .await;
+            if read_res.is_err() || buf.is_empty() {
+                // Ignore browser speculative TCP preconnects / empty probes.
+                trace_siwc("callback_ignored_empty");
                 continue;
             }
+            let req = String::from_utf8_lossy(&buf);
+            let first_line = req.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let path_only = target.split('?').next().unwrap_or("");
+            if path_only != CALLBACK_PATH {
+                trace_siwc("callback_ignored_other_path");
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            if method != "GET" {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            trace_siwc("callback_received");
             let parsed = parse_callback_query(first_line);
             let html = match &parsed {
                 Ok(p) if p.error.is_none() => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Signed in to Aries</h2><p>You can close this browser tab and return to Aries.</p></body></html>",
@@ -899,6 +1075,7 @@ impl SiwcAuthManager {
 
         let tok_resp: TokenEndpointResponse = serde_json::from_str(&body)
             .map_err(|_| SiwcError::Transient("Malformed token endpoint JSON".into()))?;
+        trace_siwc("token_exchange_ok");
         let scopes = split_scopes(tok_resp.scope.as_deref());
         let id_token = tok_resp
             .id_token
@@ -915,10 +1092,13 @@ impl SiwcAuthManager {
             &pending.nonce,
             now_unix(),
         )?;
+        trace_siwc("id_token_verified");
 
         if !scopes.iter().any(|s| s == REQUIRED_DIRECT_SCOPE) {
+            trace_siwc("scope_missing_direct");
             return Err(SiwcError::MissingDirectScope);
         }
+        trace_siwc("scope_ok");
 
         let mut reg = SiwcRegistry::load_or_create(&self.registry_path)?;
         if let Some(existing_id) = &pending.existing_account_id
@@ -951,6 +1131,7 @@ impl SiwcAuthManager {
             saved_at: now,
         };
         self.secrets.save_tokens(&account_id, &token_set)?;
+        trace_siwc("storage_ok");
 
         if let Some(existing) = reg.accounts.iter_mut().find(|a| a.account_id == account_id) {
             existing.client_id = issued_client_id;
@@ -969,6 +1150,7 @@ impl SiwcAuthManager {
         }
         reg.active_account_id = Some(account_id.clone());
         reg.save(&self.registry_path)?;
+        trace_siwc("registry_saved");
 
         Ok(SiwcAccountSummary {
             connected: true,
@@ -1419,5 +1601,115 @@ mod tests {
         assert!(!mgr.account_summary().connected);
         let reg = SiwcRegistry::load_or_create(&mgr.registry_path).unwrap();
         assert_eq!(reg.accounts.len(), 1);
+    }
+
+    #[test]
+    fn chunked_keychain_handles_large_real_sized_jwt_sets() {
+        #[derive(Default)]
+        struct MemKv(StdMutex<std::collections::HashMap<String, String>>);
+        impl KeychainKv for MemKv {
+            fn read_entry(&self, name: &str) -> Result<Option<SecretValue>, SiwcError> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(name)
+                    .cloned()
+                    .map(SecretValue::new))
+            }
+            fn write_entry(&self, name: &str, value: &SecretValue) -> Result<(), SiwcError> {
+                let len = value.expose().len();
+                assert!(len <= 2048, "chunk exceeded CredMan limit: {len}");
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(name.into(), value.expose().into());
+                Ok(())
+            }
+            fn remove_entry(&self, name: &str) -> Result<(), SiwcError> {
+                self.0.lock().unwrap().remove(name);
+                Ok(())
+            }
+        }
+
+        let kv = MemKv::default();
+        let big = SiwcTokenSet {
+            access_token: "a".repeat(2200),
+            refresh_token: "r".repeat(900),
+            id_token: "i".repeat(2200),
+            token_type: "Bearer".into(),
+            expires_at: 9999,
+            earliest_refresh_at: None,
+            scopes: vec!["openid".into(), REQUIRED_DIRECT_SCOPE.into()],
+            saved_at: 100,
+        };
+        save_tokens_chunked(&kv, "siwc_tok_acct1", &big).unwrap();
+        assert!(kv.0.lock().unwrap().len() >= 4);
+        let loaded = load_tokens_chunked(&kv, "siwc_tok_acct1")
+            .unwrap()
+            .expect("round-tripped");
+        assert_eq!(loaded.access_token.len(), 2200);
+        assert_eq!(loaded.refresh_token.len(), 900);
+        assert_eq!(loaded.id_token.len(), 2200);
+
+        // Shrinking overwrite removes stale trailing chunks.
+        let small = SiwcTokenSet {
+            access_token: "small_acc".into(),
+            refresh_token: "small_ref".into(),
+            id_token: "small_id".into(),
+            token_type: big.token_type.clone(),
+            expires_at: big.expires_at,
+            earliest_refresh_at: big.earliest_refresh_at,
+            scopes: big.scopes.clone(),
+            saved_at: big.saved_at,
+        };
+        save_tokens_chunked(&kv, "siwc_tok_acct1", &small).unwrap();
+        assert_eq!(kv.0.lock().unwrap().len(), 2); // manifest + _c0
+
+        // Delete removes manifest + chunks cleanly.
+        delete_tokens_chunked(&kv, "siwc_tok_acct1").unwrap();
+        assert!(kv.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accept_callback_ignores_preconnect_and_stray_paths() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(SiwcAuthManager::accept_callback(listener));
+
+        // 1. Empty speculative preconnect socket
+        let s1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        drop(s1);
+
+        // 2. Stray non-callback path
+        let mut s2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s2.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut r2 = vec![0u8; 256];
+        let _ = s2.read(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.1 404"));
+
+        // 3. Real OAuth callback succeeds
+        let mut s3 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s3.write_all(
+            b"GET /auth/callback?code=abc&state=xyz&client_id=oaiapp_1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let cb = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(cb.code.as_deref(), Some("abc"));
+        assert_eq!(cb.state.as_deref(), Some("xyz"));
+        assert_eq!(cb.client_id.as_deref(), Some("oaiapp_1"));
     }
 }

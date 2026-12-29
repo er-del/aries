@@ -556,3 +556,26 @@ WM_CLOSE reopen note (Phase 5 Live QA): raw external ShowWindow after WM_CLOSE l
 - Live browser launch against `auth.openai.com`, live OpenAI TTS playback (requires real `OPENAI_API_KEY`), live speaker output from `System.Speech`, and live resume download over HTTP against Hugging Face were not triggered automatically during unattended verification.
 - Pre-existing unrelated files (`docs/screenshots/...` generated PNGs) were left unstaged.
 - **Next step:** User spot-check of live "Continue with ChatGPT" browser launch, `Scan again` + `Resume` on Whisper Small (`269 MB`), `Test` on both Voice engines, and the live animated Constellation Orb on desktop.
+
+## SIWC Post-Sign-In Fixes & Single-Instance UI Guard — DONE
+
+### Done
+- **Root causes found for "Continue with ChatGPT" showing no update / no models after browser sign-in:**
+  - `C:\Users\Lenovo\AppData\Local\Aries\siwc_registry.json` remained `"accounts": []` with no `Aries/siwc_tok_*` entry in `cmdkey /list`.
+  - **Windows Credential Manager 2,560-byte hard limit ([src/models/siwc_auth.rs](src/models/siwc_auth.rs)):** Real OpenAI `SiwcTokenSet` JSON (`access_token` + `refresh_token` + `id_token`) exceeds `CRED_MAX_CREDENTIAL_BLOB_SIZE` (`2560` bytes), causing `CredWriteW` to fail before persisting the registry. Replaced with chunked base64url ASCII storage (`CREDMAN_CHUNK_ASCII_LEN = 1800` per slot, `_c0.._cN`, manifest `{"v":2,"chunks":N}` committed last, stale trailing chunks removed on shrink, legacy single-entry read preserved, all chunks deleted on sign-out).
+  - **Loopback callback listener robustness ([src/models/siwc_auth.rs](src/models/siwc_auth.rs)):** `accept_callback` now reads full HTTP headers with a 5 s per-socket timeout, ignores empty browser speculative preconnects (`n == 0`), `favicon.ico`, and non-`/auth/callback` paths (`404` + keep listening), and trims optional `=` padding in `verify_id_token`.
+  - **No swallowed errors & immediate active-model update ([src/ui/app.rs](src/ui/app.rs), [ui/main_window.slint](ui/main_window.slint)):** Stopped swallowing `list_models()` errors via `.unwrap_or_default()`, raised callback timeout to 300 s, added non-secret stage tracing (`%LOCALAPPDATA%\Aries\telemetry\siwc_trace.log`, never logging tokens/codes/URLs/emails), auto-selected the first listed model (switching `active_provider_id = "chatgpt_siwc"`, `active_model`, `providers`), added `siwc-is-error` color styling, and surfaced explicit messages when `0` listable models return.
+  - Note: OpenAI's live `/.well-known/openid-configuration` was queried and matched our endpoints (`issuer`, `authorize`, `token`, `revoke`, `jwks_uri`, `RS256`, `S256`).
+- **Single-instance UI guard ([src/ui/app.rs](src/ui/app.rs)):** Added `UiInstanceGuard` using Win32 named mutex `Local\Aries.DesktopUi.SingleInstance` + auto-reset event `Local\Aries.DesktopUi.ShowEvent`. Launching a second copy of `aries.exe ui` signals the existing window to restore/show via the Slint event loop (safe after `WM_CLOSE`, zero blank surface) and exits cleanly with code `0`. CLI commands (`aries doctor`, `aries mcp`, etc.) remain unaffected.
+
+### How verified
+- `cargo test --lib -j 2 -- models::siwc_auth:: models::brain::siwc_responses:: ui::app::tests` → **15 passed, 697 filtered out** (`0.08s`), including `chunked_keychain_handles_large_real_sized_jwt_sets`, `accept_callback_ignores_preconnect_and_stray_paths`, and `single_instance_guard_blocks_second_copy_and_releases_on_drop`.
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found**.
+- `cargo build --release -j 2` → **exit `0`** (`9m 34s`, `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
+- **Live single-instance test:** `P1 PID=13536 RUNNING=True RESPONDING=True TITLE=Aries`, `P2 PID=4320 EXITED=True EXITCODE=0`, `UI_PROCESS_COUNT=1`.
+
+### Not verified / honest caveats
+- Real end-to-end browser sign-in against `auth.openai.com` with the user's ChatGPT account must be re-tried by the user now (if anything fails after callback, check `%LOCALAPPDATA%\Aries\telemetry\siwc_trace.log` for the exact non-secret stage).
+- Also noted: `C:\Users\Lenovo\AppData\Local\Aries\models\stt\whisper-small\model.bin` (`483,546,902` bytes) finished downloading cleanly on the user's PC.
+- **Next step:** User tries **Continue with ChatGPT** once in the rebuilt binary and confirms models load (or shares the non-secret stage lines from `siwc_trace.log` if OpenAI returns a new error).
+
