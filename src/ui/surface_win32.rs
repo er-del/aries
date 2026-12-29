@@ -66,13 +66,13 @@ mod win32_impl {
     const CF_UNICODETEXT_VAL: u32 = 13;
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
 
-    // Logical sizes (cobalt glass Orb -> Pill -> Panel morphing canvas)
-    const ORB_SIZE: f32 = 48.0;
-    const PILL_W: f32 = 420.0;
-    const PILL_H: f32 = 56.0;
+    // Sleek compact capsule sizes matching user's reference screenshots
+    const ORB_SIZE: f32 = 46.0;
+    const PILL_W: f32 = 364.0;
+    const PILL_H: f32 = 42.0;
     const PANEL_H: f32 = 332.0;
     const PAD: f32 = 22.0;
-    const CANVAS_W: f32 = PILL_W + PAD * 2.0; // 464 px logical (fixed!)
+    const CANVAS_W: f32 = PILL_W + PAD * 2.0; // 408 px logical (fixed!)
     const CANVAS_H: f32 = PANEL_H + 68.0 + PAD * 2.0; // 444 px logical (fixed, fits status + Panel)
     const MORPH_MS: f32 = 200.0;
     const DRAG_THRESHOLD_PX: i32 = 4;
@@ -1055,25 +1055,26 @@ mod win32_impl {
 
     fn palette(dark: bool) -> Palette {
         if dark {
+            // Sleek matte obsidian capsule palette inspired by live Benson audit
             Palette {
-                fg_primary: Color::rgb(0xf1, 0xf5, 0xf9),
-                fg_secondary: Color::rgb(0xcb, 0xd5, 0xe1),
-                fg_muted: Color::rgb(0x94, 0xa3, 0xb8),
-                accent: rgba(0x5b, 0xa4, 0xf5, 0xff),
-                accent_rgb: (0x3b, 0x82, 0xf6),
-                card_bg: rgba(0x16, 0x22, 0x35, 0xb8),
-                card_border: rgba(0xb9, 0xdb, 0xff, 0x24),
-                divider: rgba(0xb9, 0xdb, 0xff, 0x1e),
-                btn_bg: rgba(0xff, 0xff, 0xff, 0x14),
-                btn_border: rgba(0xff, 0xff, 0xff, 0x22),
-                icon: rgba(0xdb, 0xea, 0xfe, 0xff),
-                ok_fg: Color::rgb(0x6e, 0xe7, 0xb7),
-                ok_bg: rgba(0x10, 0xb9, 0x81, 0x24),
-                ok_border: rgba(0x10, 0xb9, 0x81, 0x55),
-                danger_fg: Color::rgb(0xfc, 0xa5, 0xa5),
-                danger_bg: rgba(0xef, 0x44, 0x44, 0x2e),
-                danger_border: rgba(0xef, 0x44, 0x44, 0x6b),
-                warn_rgb: (0xf5, 0x9e, 0x0b),
+                fg_primary: Color::rgb(0xf5, 0xf5, 0xf7),
+                fg_secondary: Color::rgb(0xc6, 0xca, 0xd4),
+                fg_muted: Color::rgb(0x8a, 0x8f, 0x9c),
+                accent: rgba(0x3a, 0x9b, 0xff, 0xff),
+                accent_rgb: (0x0f, 0x74, 0xf5),
+                card_bg: rgba(0x14, 0x16, 0x1b, 0xeb),
+                card_border: rgba(0xff, 0xff, 0xff, 0x1c),
+                divider: rgba(0xff, 0xff, 0xff, 0x14),
+                btn_bg: rgba(0xff, 0xff, 0xff, 0x12),
+                btn_border: rgba(0xff, 0xff, 0xff, 0x1a),
+                icon: rgba(0xe8, 0xea, 0xef, 0xff),
+                ok_fg: Color::rgb(0x30, 0xd1, 0x58),
+                ok_bg: rgba(0x30, 0xd1, 0x58, 0x22),
+                ok_border: rgba(0x30, 0xd1, 0x58, 0x52),
+                danger_fg: Color::rgb(0xff, 0x7b, 0x7f),
+                danger_bg: rgba(0xff, 0x5a, 0x5f, 0x28),
+                danger_border: rgba(0xff, 0x5a, 0x5f, 0x60),
+                warn_rgb: (0xff, 0xb3, 0x40),
             }
         } else {
             Palette {
@@ -1339,111 +1340,60 @@ mod win32_impl {
         glow: (u8, u8, u8, u8),
         full_mode: bool,
     ) {
-        // Soft multi-pass ambient bloom
-        let hover_boost = if hovered { 1.22 } else { 1.0 };
-        for (pad, alpha_mul) in [
-            (14.0 * s, 0.14f32),
-            (8.5 * s, 0.26),
-            (4.0 * s, 0.44),
-            (1.6 * s, 0.65),
+        // Subtle grounded drop shadow — zero neon blue halo (clean obsidian capsule like reference)
+        let shadow_boost = if hovered { 1.12 } else { 1.0 };
+        for (pad, dy, alpha_val) in [
+            (7.0 * s, 4.0 * s, if dark { 32.0f32 } else { 10.0 }),
+            (3.5 * s, 2.5 * s, if dark { 58.0 } else { 16.0 }),
+            (1.0 * s, 1.8 * s, if dark { 95.0 } else { 24.0 }),
         ] {
-            if let Some(gp) = rounded_path(
-                x - pad,
-                y - pad + 2.0 * s,
-                w + pad * 2.0,
-                h + pad * 2.0,
-                radius + pad,
-            ) {
+            if let Some(sp) = rounded_path(x - pad, y - pad + dy, w + pad * 2.0, h + pad * 2.0, radius + pad) {
                 let mut p = Paint::default();
-                let a = ((glow.3 as f32) * alpha_mul * hover_boost).min(175.0) as u8;
-                p.set_color(rgba(glow.0, glow.1, glow.2, a));
+                p.set_color(rgba(0x00, 0x00, 0x00, (alpha_val * shadow_boost).min(170.0) as u8));
                 p.anti_alias = true;
-                pix.fill_path(&gp, &p, FillRule::Winding, Transform::identity(), None);
+                pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
             }
         }
-        // Grounded crisp contact shadow
-        if let Some(sp) = rounded_path(x + 0.5 * s, y + 4.5 * s, w - 1.0 * s, h, radius + 0.5 * s) {
+        // Only show a faint semantic rim glow in Full mode / alert states
+        if full_mode
+            && let Some(gp) = rounded_path(x - 3.0 * s, y - 3.0 * s, w + 6.0 * s, h + 6.0 * s, radius + 3.0 * s)
+        {
             let mut p = Paint::default();
-            p.set_color(rgba(0x04, 0x0b, 0x18, if dark { 112 } else { 36 }));
+            p.set_color(rgba(glow.0, glow.1, glow.2, 58));
             p.anti_alias = true;
-            pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
+            pix.fill_path(&gp, &p, FillRule::Winding, Transform::identity(), None);
         }
-        // Frosted cobalt-obsidian (dark) or ice-white (light) glass body
+        // Sleek pure-black obsidian (dark) or crisp white (light) capsule body (matches reference screenshots)
         if let Some(body) = rounded_path(x, y, w, h, radius) {
-            let (top_c, bot_c) = if dark {
-                (rgba(0x13, 0x20, 0x33, 0xf2), rgba(0x0b, 0x12, 0x20, 0xf4))
+            let fill_c = if dark {
+                rgba(0x00, 0x00, 0x00, 0xf7)
             } else {
-                (rgba(0xf9, 0xfc, 0xff, 0xf5), rgba(0xec, 0xf3, 0xfc, 0xf3))
+                rgba(0xff, 0xff, 0xff, 0xf8)
             };
-            if let Some(shader) = LinearGradient::new(
-                Point::from_xy(x, y),
-                Point::from_xy(x + w * 0.15, y + h),
-                vec![GradientStop::new(0.0, top_c), GradientStop::new(1.0, bot_c)],
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let p = Paint {
-                    shader,
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                pix.fill_path(&body, &p, FillRule::Winding, Transform::identity(), None);
-            }
-            // Delicate top specular glass reflection (filled on body path so corners never bleed)
-            let sheen_h = (h * 0.36).min(24.0 * s);
-            if let Some(shader) = LinearGradient::new(
-                Point::from_xy(x, y),
-                Point::from_xy(x, y + sheen_h),
-                vec![
-                    GradientStop::new(0.0, rgba(255, 255, 255, if dark { 26 } else { 175 })),
-                    GradientStop::new(1.0, rgba(255, 255, 255, 0)),
-                ],
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let p = Paint {
-                    shader,
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                pix.fill_path(&body, &p, FillRule::Winding, Transform::identity(), None);
-            }
-            // Crisp outer glass rim
+            let mut fp = Paint::default();
+            fp.set_color(fill_c);
+            fp.anti_alias = true;
+            pix.fill_path(&body, &fp, FillRule::Winding, Transform::identity(), None);
+            // Razor-thin hairline outer border (no thick glowing bevel!)
             let mut p = Paint::default();
-            p.set_color(edge);
+            p.set_color(if full_mode {
+                edge
+            } else if dark {
+                rgba(0xff, 0xff, 0xff, if hovered { 0x38 } else { 0x22 })
+            } else {
+                rgba(0x0f, 0x17, 0x2a, if hovered { 0x28 } else { 0x18 })
+            });
             p.anti_alias = true;
             pix.stroke_path(
                 &body,
                 &p,
                 &Stroke {
-                    width: if full_mode { 1.9 * s } else { 1.15 * s },
+                    width: if full_mode { 1.6 * s } else { 1.0 * s },
                     ..Default::default()
                 },
                 Transform::identity(),
                 None,
             );
-            // Ultra-thin inner light bevel
-            if let Some(inner) = rounded_path(
-                x + 1.25 * s,
-                y + 1.25 * s,
-                w - 2.5 * s,
-                h - 2.5 * s,
-                (radius - 1.25 * s).max(0.0),
-            ) {
-                let mut ip = Paint::default();
-                ip.set_color(rgba(0xb9, 0xdb, 0xff, if dark { 28 } else { 130 }));
-                ip.anti_alias = true;
-                pix.stroke_path(
-                    &inner,
-                    &ip,
-                    &Stroke {
-                        width: 0.75 * s,
-                        ..Default::default()
-                    },
-                    Transform::identity(),
-                    None,
-                );
-            }
         }
     }
 
@@ -1655,23 +1605,16 @@ mod win32_impl {
         hits.hit_shell = Some(BoxF { x: bx, y: by, w: bw, h: bh });
         let top_h = PILL_H * s;
 
-        // Luminous mini cobalt Orb badge inside Pill (ties Orb -> Pill morph visually)
-        let badge_sz = 32.0 * s;
-        let badge_x = bx + 12.0 * s;
+        // Clean circular official Aries logo badge inside the slim obsidian Pill (30×30)
+        let badge_sz = 30.0 * s;
+        let badge_x = bx + 6.0 * s;
         let badge_y = by + (top_h - badge_sz) * 0.5;
-        draw_orb_sphere(
-            pix,
-            badge_x,
-            badge_y,
-            badge_sz,
-            badge_sz,
-            s * 0.72,
-            inp.dark,
-            false,
-            accent,
-            matches!(inp.state, SurfaceState::Planning | SurfaceState::Acting) || inp.full_mode,
-            inp.full_mode,
-        );
+        let badge_fill = if inp.full_mode {
+            rgba(0x99, 0x1b, 0x1b, 0xff)
+        } else {
+            rgba(0x0f, 0x6c, 0xbd, 0xff)
+        };
+        draw_dot(pix, badge_x + badge_sz * 0.5, badge_y + badge_sz * 0.5, badge_sz * 0.5, badge_fill);
         let logo_sz = 20.0 * s;
         draw_aries_logo_transparent(
             pix,
@@ -1684,6 +1627,154 @@ mod win32_impl {
         // Only populate interactive controls once mostly expanded so text never clips mid-morph
         if inp.morph <= 0.72 {
             return hits;
+        }
+
+        // Ultra-clean resting capsule (Image 1) & active/listening capsule (Image 3) when not typing
+        if inp.form == SurfaceForm::Pill && !inp.focused && inp.text.is_empty() && !inp.full_mode {
+            let is_listening_or_active = inp.mic_state != MicState::Off
+                || matches!(
+                    inp.state,
+                    SurfaceState::Planning
+                        | SurfaceState::Acting
+                        | SurfaceState::WaitingConfirmation
+                        | SurfaceState::WaitingForUser
+                        | SurfaceState::Paused
+                );
+            if !is_listening_or_active && inp.state == SurfaceState::Idle {
+                // Resting Pill: [Aries logo]   Ask Aries…          [Ctrl+Alt+Space]
+                hits.hit_pill_mic = Some(BoxF {
+                    x: badge_x,
+                    y: badge_y,
+                    w: badge_sz,
+                    h: badge_sz,
+                });
+                let hk = "Ctrl+Alt+Space";
+                let hk_sz = 9.5 * s;
+                let hk_w = measure_text(fonts, hk, hk_sz, Weight::MEDIUM);
+                let chip_w = hk_w + 14.0 * s;
+                let chip_h = 22.0 * s;
+                let chip_x = bx + bw - 9.0 * s - chip_w;
+                let chip_y = by + (top_h - chip_h) * 0.5;
+                fill_round_rect(
+                    pix,
+                    chip_x,
+                    chip_y,
+                    chip_w,
+                    chip_h,
+                    chip_h * 0.5,
+                    if inp.dark {
+                        rgba(0xff, 0xff, 0xff, 0x16)
+                    } else {
+                        rgba(0x0f, 0x17, 0x2a, 0x0e)
+                    },
+                    None,
+                );
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    hk,
+                    chip_x + 7.0 * s,
+                    chip_y + (chip_h - hk_sz * 1.32) * 0.5,
+                    hk_w + 4.0 * s,
+                    hk_sz,
+                    Weight::MEDIUM,
+                    pal.fg_muted,
+                );
+                let label_x = badge_x + badge_sz + 10.0 * s;
+                let label_sz = 12.5 * s;
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    "Ask Aries…",
+                    label_x,
+                    by + (top_h - label_sz * 1.32) * 0.5,
+                    (chip_x - label_x - 8.0 * s).max(40.0 * s),
+                    label_sz,
+                    Weight::MEDIUM,
+                    if inp.hovered { pal.fg_primary } else { pal.fg_secondary },
+                );
+                hits.hit_input = Some(BoxF {
+                    x: label_x,
+                    y: by,
+                    w: (chip_x - label_x).max(40.0 * s),
+                    h: top_h,
+                });
+                return hits;
+            }
+            if is_listening_or_active && inp.status_detail.is_empty() && inp.state != SurfaceState::Paused {
+                // Active / Listening Pill: [Aries logo]   Listening          [⚪■]
+                hits.hit_pill_mic = Some(BoxF {
+                    x: badge_x,
+                    y: badge_y,
+                    w: badge_sz,
+                    h: badge_sz,
+                });
+                let stop_d = 24.0 * s;
+                let stop_x = bx + bw - 9.0 * s - stop_d;
+                let stop_y = by + (top_h - stop_d) * 0.5;
+                let stop_cx = stop_x + stop_d * 0.5;
+                let stop_cy = stop_y + stop_d * 0.5;
+                draw_dot(
+                    pix,
+                    stop_cx,
+                    stop_cy,
+                    stop_d * 0.5,
+                    if inp.dark {
+                        rgba(0xf5, 0xf5, 0xf7, 0xf8)
+                    } else {
+                        rgba(0x11, 0x13, 0x18, 0xf2)
+                    },
+                );
+                let sq = 7.5 * s;
+                fill_round_rect(
+                    pix,
+                    stop_cx - sq * 0.5,
+                    stop_cy - sq * 0.5,
+                    sq,
+                    sq,
+                    1.6 * s,
+                    if inp.dark {
+                        rgba(0x00, 0x00, 0x00, 0xff)
+                    } else {
+                        rgba(0xff, 0xff, 0xff, 0xff)
+                    },
+                    None,
+                );
+                hits.hit_stop = Some(BoxF {
+                    x: stop_x,
+                    y: stop_y,
+                    w: stop_d,
+                    h: stop_d,
+                });
+                let status_word = if inp.state == SurfaceState::Idle && inp.mic_state != MicState::Off {
+                    inp.mic_state.label()
+                } else {
+                    inp.status_title
+                };
+                let label_x = badge_x + badge_sz + 10.0 * s;
+                let label_sz = 13.0 * s;
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    status_word,
+                    label_x,
+                    by + (top_h - label_sz * 1.32) * 0.5,
+                    (stop_x - label_x - 10.0 * s).max(40.0 * s),
+                    label_sz,
+                    Weight::MEDIUM,
+                    pal.fg_primary,
+                );
+                hits.hit_input = Some(BoxF {
+                    x: label_x,
+                    y: by,
+                    w: (stop_x - label_x).max(40.0 * s),
+                    h: top_h,
+                });
+                return hits;
+            }
         }
 
         // Collapse button (shrinks straight back to Orb)
@@ -1806,8 +1897,8 @@ mod win32_impl {
             right_edge = sb_x - 8.0 * s;
         }
 
-        // Sleek model capsule chip (only when Pill is idle/typing so input stays roomy)
-        if !show_stop && !inp.model_label.is_empty() {
+        // Sleek model capsule chip (only when Pill is idle/empty typing so input stays roomy)
+        if !show_stop && inp.text.is_empty() && !inp.model_label.is_empty() {
             let label = if inp.model_label.chars().count() > 14 {
                 inp.model_label.chars().take(13).collect::<String>() + "…"
             } else {
@@ -1943,10 +2034,10 @@ mod win32_impl {
             stroke_line(
                 pix,
                 cx,
-                by + 16.5 * s,
+                by + 11.5 * s,
                 cx,
-                by + top_h - 16.5 * s,
-                1.8 * s,
+                by + top_h - 11.5 * s,
+                1.6 * s,
                 pal.accent,
             );
         }
@@ -3234,17 +3325,19 @@ mod win32_impl {
             ];
 
             let cases = [
-                ("orb_idle_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Ready", ""),
-                ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", ""),
-                ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", ""),
-                ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", ""),
-                ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?"),
-                ("panel_dark", SurfaceForm::Panel, 2.0, SurfaceState::Idle, true, false, false, false, "", "Ready", ""),
-                ("panel_light", SurfaceForm::Panel, 2.0, SurfaceState::Idle, false, false, false, false, "", "Ready", ""),
-                ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume"),
+                ("orb_idle_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off),
+                ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", "", MicState::Off),
+                ("pill_resting_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off),
+                ("pill_listening_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening),
+                ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", "", MicState::Off),
+                ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", "", MicState::Off),
+                ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?", MicState::Off),
+                ("panel_dark", SurfaceForm::Panel, 2.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off),
+                ("panel_light", SurfaceForm::Panel, 2.0, SurfaceState::Idle, false, false, false, false, "", "Ready", "", MicState::Off),
+                ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume", MicState::Off),
             ];
 
-            for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail) in cases {
+            for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail, mic_state) in cases {
                 let inp = RenderInput {
                     s,
                     orb_lx: PAD * s,
@@ -3256,7 +3349,7 @@ mod win32_impl {
                     state,
                     dark,
                     full_mode,
-                    mic_state: MicState::Listening,
+                    mic_state,
                     hovered,
                     focused,
                     caret_visible: focused,
@@ -3273,6 +3366,14 @@ mod win32_impl {
                     SurfaceForm::Orb => {
                         assert!(hits.hit_orb.is_some());
                         assert!(hits.hit_orb_mic.is_some());
+                    }
+                    SurfaceForm::Pill if name == "pill_resting_dark" => {
+                        assert!(hits.hit_pill_mic.is_some());
+                        assert!(hits.hit_input.is_some());
+                    }
+                    SurfaceForm::Pill if name == "pill_listening_dark" => {
+                        assert!(hits.hit_pill_mic.is_some());
+                        assert!(hits.hit_stop.is_some());
                     }
                     SurfaceForm::Pill => {
                         assert!(hits.hit_collapse.is_some());

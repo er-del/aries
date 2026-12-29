@@ -57,14 +57,14 @@ component NavItem inherits Rectangle {
     accessible-role: tab;
     accessible-label: label;
     height: 36px;
-    border-radius: Theme.radius-sm;
-    background: selected ? Theme.surface-bg : (ta.has-hover ? Theme.surface-elevated : transparent);
+    border-radius: Theme.radius-md;
+    background: selected ? Theme.surface-elevated : (ta.has-hover ? Theme.surface-bg : transparent);
     border-width: selected ? 1px : (fs.has-focus ? 2px : 0px);
     border-color: fs.has-focus ? Theme.focus-ring : Theme.border;
     animate background { duration: Theme.anim-fast; }
 
     if (selected): Rectangle {
-        x: 3px; y: 8px; width: 3px; height: 20px;
+        x: 4px; y: 9px; width: 3px; height: 18px;
         border-radius: 2px; background: Theme.accent;
     }
 
@@ -130,13 +130,13 @@ component Btn inherits Rectangle {
     accessible-label: label;
     height: 30px;
     width: t.preferred-width + 24px;
-    border-radius: Theme.radius-sm;
+    border-radius: Theme.radius-md;
     opacity: enabled-btn ? 1.0 : 0.45;
-    background: primary ? (ta.has-hover && enabled-btn ? Theme.accent.darker(0.08) : Theme.accent)
-        : danger ? (ta.has-hover && enabled-btn ? Theme.danger-bg.darker(0.05) : Theme.danger-bg)
-        : (ta.has-hover && enabled-btn ? Theme.surface-elevated : Theme.surface-bg);
+    background: primary ? (ta.has-hover && enabled-btn ? Theme.accent.brighter(0.12) : Theme.accent)
+        : danger ? (ta.has-hover && enabled-btn ? Theme.danger-bg.darker(0.08) : Theme.danger-bg)
+        : (ta.has-hover && enabled-btn ? Theme.surface-elevated : Theme.surface-subtle);
     border-width: primary ? 0px : (fs.has-focus ? 2px : 1px);
-    border-color: fs.has-focus ? Theme.focus-ring : (danger ? Theme.danger-fg : Theme.border-strong);
+    border-color: fs.has-focus ? Theme.focus-ring : (danger ? Theme.danger-fg : Theme.border);
     animate background { duration: Theme.anim-fast; }
 
     t := Text {

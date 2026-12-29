@@ -6,80 +6,80 @@ export global Theme {
     in-out property <bool> dark: false;
     in-out property <bool> high-contrast: false;
     in-out property <bool> reduce-motion: false;
-    // Single restrained accent color (slate-neutral UI; accent reserved for focal actions & focus rings)
-    in-out property <color> accent: dark ? #a3c9ff : #0f6cbd;
+    // Single restrained accent color (crisp azure on matte obsidian; white text on accent)
+    in-out property <color> accent: dark ? #0f74f5 : #0f6cbd;
 
-    // Calm translucent slate-glass surface palette (from user-tweaked Stitch workspace)
+    // Sleek matte obsidian dark palette & crisp neutral light palette (inspired by Benson live audit)
     out property <color> canvas-bg: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #11151c : #f2f4f8);
+        : (dark ? #0e1014 : #f4f5f7);
     out property <color> surface-bg: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #232831 : #ffffff);
+        : (dark ? #14161b : #ffffff);
     out property <color> surface-elevated: high-contrast
         ? (dark ? #0a0a0a : #f5f5f5)
-        : (dark ? #2f3642 : #f8f9fc);
+        : (dark ? #1c1f26 : #f7f8fa);
     out property <color> surface-subtle: high-contrast
         ? (dark ? #111111 : #f0f0f0)
-        : (dark ? #2a303b : #f3f5f9);
+        : (dark ? #101216 : #f1f3f6);
     out property <color> border: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #e2e8f028 : #94a3b838);
+        : (dark ? #ffffff1e : #0f172a1c);
     out property <color> border-subtle: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #e2e8f01f : #94a3b82b);
+        : (dark ? #ffffff14 : #0f172a12);
     out property <color> border-strong: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #e2e8f042 : #94a3b859);
+        : (dark ? #ffffff30 : #0f172a2e);
     out property <color> hairline-highlight: high-contrast
         ? transparent
-        : (dark ? #ffffff24 : #fffffff0);
+        : (dark ? #ffffff1c : #fffffff0);
 
     // Simulated soft multi-layer shadow colors (works in Slint software renderer)
-    out property <color> shadow-1: high-contrast ? transparent : (dark ? #00000055 : #0f172a14);
-    out property <color> shadow-2: high-contrast ? transparent : (dark ? #00000033 : #0f172a0d);
-    out property <color> shadow-3: high-contrast ? transparent : (dark ? #0000001c : #0f172a07);
+    out property <color> shadow-1: high-contrast ? transparent : (dark ? #00000070 : #0f172a14);
+    out property <color> shadow-2: high-contrast ? transparent : (dark ? #00000044 : #0f172a0d);
+    out property <color> shadow-3: high-contrast ? transparent : (dark ? #00000024 : #0f172a07);
 
     // Typography colors (>= 4.5:1 contrast on surface-bg in both light & dark)
     out property <color> text-primary: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #f4f4f5 : #18181b);
+        : (dark ? #f5f5f7 : #111318);
     out property <color> text-secondary: high-contrast
         ? (dark ? #e6e6e6 : #1a1a1a)
-        : (dark ? #b8bcc4 : #4b5563);
+        : (dark ? #a6aab4 : #4b5563);
     out property <color> text-muted: high-contrast
         ? (dark ? #d6d6d6 : #2b2b2b)
-        : (dark ? #9ca3af : #5f6672);
-    out property <color> text-on-accent: dark ? #061420 : #ffffff;
+        : (dark ? #7a7f8c : #646b77);
+    out property <color> text-on-accent: #ffffff;
 
     // Semantic status colors (always paired with vector icon + text)
     out property <color> ok-bg: high-contrast
         ? (dark ? #003300 : #e6ffe6)
-        : (dark ? #163320 : #e8f5ec);
+        : (dark ? #30d15824 : #e8f5ec);
     out property <color> ok-fg: high-contrast
         ? (dark ? #7dff7d : #004d00)
-        : (dark ? #6fd98a : #137333);
+        : (dark ? #30d158 : #137333);
 
     out property <color> warn-bg: high-contrast
         ? (dark ? #332200 : #fff8e1)
-        : (dark ? #382910 : #fef5e2);
+        : (dark ? #ffb34022 : #fef5e2);
     out property <color> warn-fg: high-contrast
         ? (dark ? #ffd966 : #5c3d00)
-        : (dark ? #f6c453 : #8a5300);
+        : (dark ? #ffb340 : #8a5300);
 
     out property <color> danger-bg: high-contrast
         ? (dark ? #3b0000 : #ffebee)
-        : (dark ? #3e1b1e : #fdecea);
+        : (dark ? #ff5a5f28 : #fdecea);
     out property <color> danger-fg: high-contrast
         ? (dark ? #ff8080 : #7a0000)
-        : (dark ? #f79292 : #b3261e);
+        : (dark ? #ff6b6f : #b3261e);
 
     out property <color> info-bg: high-contrast
         ? (dark ? #002244 : #e8f1ff)
-        : (dark ? #152b42 : #eaf2fc);
+        : (dark ? #3a9bff24 : #eaf2fc);
     out property <color> info-fg: high-contrast
         ? (dark ? #80c4ff : #003a75)
-        : (dark ? #7bc4ff : #0b5394);
+        : (dark ? #5bb0ff : #0b5394);
 
     out property <color> focus-ring: accent;
     out property <color> badge-local-bg: info-bg;
@@ -116,22 +116,22 @@ export global Theme {
     out property <duration> anim-normal: reduce-motion ? 0ms : 180ms;
     out property <duration> anim-slow: reduce-motion ? 0ms : 260ms;
 
-    // Calm frosted slate-glass simulation tokens (works in Slint software renderer)
+    // Calm matte obsidian glass tokens (works in Slint software renderer)
     out property <color> glass-top: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #343b47e6 : #ffffffea);
+        : (dark ? #14161bf0 : #ffffffea);
     out property <color> glass-bottom: high-contrast
         ? (dark ? #000000 : #ffffff)
-        : (dark ? #232831e4 : #f4f6fae6);
+        : (dark ? #0a0b0ef2 : #f4f6fae6);
     out property <color> glass-sheen: high-contrast
         ? transparent
-        : (dark ? #ffffff1c : #ffffffd4);
+        : (dark ? #ffffff10 : #ffffffd4);
     out property <color> glass-rim: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #e2e8f042 : #ffffffeb);
+        : (dark ? #ffffff24 : #ffffffeb);
     out property <color> glass-edge: high-contrast
         ? (dark ? #ffffff : #000000)
-        : (dark ? #e2e8f033 : #94a3b84a);
+        : (dark ? #ffffff1f : #0f172a1c);
     out property <color> glow-idle: high-contrast ? transparent : (dark ? #e2e8f01a : #64748b18);
     out property <color> glow-active: high-contrast ? transparent : (dark ? #a3c9ff44 : #0f6cbd28);
     out property <color> glow-warn: high-contrast ? transparent : (dark ? #fbbf2440 : #d9770626);

@@ -13,17 +13,19 @@ pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
     let status = format!("Status: {} · {mode_text}", panel.status_label());
     let mut items = vec![
         (status, None),
-        ("Open Aries".into(), Some(PanelAction::OpenConsole)),
+        ("Command Bar (Ctrl+Alt+Space)".into(), Some(PanelAction::TogglePanel)),
+        ("Stop".into(), Some(PanelAction::Stop)),
     ];
     if panel.session_state == Some(crate::control::SessionState::Paused) {
         items.push(("Resume".into(), Some(PanelAction::Resume)));
     } else {
         items.push(("Pause".into(), Some(PanelAction::Pause)));
     }
-    items.push(("Stop".into(), Some(PanelAction::Stop)));
     if full {
         items.push(("Switch to Ask".into(), Some(PanelAction::SwitchToAsk)));
     }
+    items.push(("---".into(), None));
+    items.push(("Open Aries".into(), Some(PanelAction::OpenConsole)));
     items.push(("Quit".into(), Some(PanelAction::Quit)));
     items
 }
@@ -368,7 +370,32 @@ mod os {
         })
     }
 
+    fn enable_dark_menus() {
+        // Windows 10 1903+ / Windows 11 native dark context menu (uxtheme ordinal 135/136).
+        unsafe {
+            let dll: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+            let h = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(dll.as_ptr());
+            if !h.is_null() {
+                if let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    h,
+                    135usize as *const u8,
+                ) {
+                    let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+                    let _ = set_mode(2); // ForceDark
+                }
+                if let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    h,
+                    136usize as *const u8,
+                ) {
+                    let flush: extern "system" fn() = std::mem::transmute(f);
+                    flush();
+                }
+            }
+        }
+    }
+
     fn popup(hwnd: HWND, items: &[MenuItem]) -> i32 {
+        enable_dark_menus();
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt) == 0 {
@@ -379,6 +406,13 @@ mod os {
                 return 0;
             }
             for (index, (label, action)) in items.iter().enumerate() {
+                if label == "---" {
+                    if AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0 {
+                        DestroyMenu(menu);
+                        return 0;
+                    }
+                    continue;
+                }
                 let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
                 let flags = if action.is_none() {
                     MF_STRING | MF_GRAYED

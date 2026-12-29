@@ -672,6 +672,25 @@ Phase 5: Context and Smarts (start in a new conversation).
 - Real physical click on **Turn mic on → Allow and turn mic on** on the main `runtime.lock` (requires stopping Antigravity's old `aries.exe mcp` holding `runtime.lock` first, and real spoken audio test for noise/echo/Hinglish/barge-in).
 - Visual check of floating Orb/Pill over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides them from screenshots).
 
+## Obsidian Capsule Pill, Dark Theme & Native Dark Tray Menu — DONE
+
+### Done (matching user's 3 reference screenshots, using only Aries's official logo)
+- **Theme ([ui/theme.slint](ui/theme.slint), [ui/main_window.slint](ui/main_window.slint)):** Switched dark mode to deep matte obsidian (`#0E1014` canvas, `#14161B` surface, `#1C1F26` elevated, `#101216` subtle, `#FFFFFF14`/`#FFFFFF1E` hairline borders), crisp azure `#0F74F5` accent with `#FFFFFF` button text, and `#30D158`/`#FFB340`/`#FF5A5F` semantic colors. Refined `NavItem` and `Btn` radii/surfaces while keeping all 6 tabs and official `assets/aries.svg` intact.
+- **Floating Pill ([src/ui/surface_win32.rs](src/ui/surface_win32.rs)):** Slimmed to **`364×42`** pure `#000000` obsidian capsule with razor-thin `#FFFFFF22` border and tight drop shadow (removed heavy neon double-blue glow aura):
+  - **Resting Pill:** official `assets/aries.ico.svg` (`30×30` blue circle) + `"Ask Aries…"` + right-aligned `Ctrl+Alt+Space` pill chip.
+  - **Listening / Active Pill:** official `assets/aries.ico.svg` + single status word (`"Listening"`, etc.) + solid white `24×24` circular Stop button with black rounded inner square.
+  - **Typing Pill:** hides the model chip once text is entered so prompts fit cleanly without clipping; keeps blinking caret, Up/Down `CommandHistory`, mic/expand/collapse buttons, and full `Panel` / confirmation views.
+- **System Tray Menu ([src/tray/win32.rs](src/tray/win32.rs)):** Enabled native Windows dark context menu (`uxtheme.dll` ordinal `135`/`136`), reordered items with separator (`Status`, `Command Bar (Ctrl+Alt+Space)`, `Stop`, `Pause`/`Resume`, `Switch to Ask` when Full, `---`, `Open Aries`, `Quit`). `Switch to Full` remains strictly absent.
+
+### Verification
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+- `cargo test --lib -j 2 -- ui::surface_win32:: tray::win32::tray_safety_tests` → **4 passed, 691 filtered out** (`6.44s`).
+- `cargo build --release -j 2` → **exit `0`** (`13m 53s`, `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
+- Visually verified `target/surface_previews/{pill_resting_dark,pill_listening_dark,pill_idle_dark,pill_idle_light}.png` and `docs/screenshots/main_window/settings_full_dark.png`.
+
+### Not verified live yet
+- Live eyeball of the new slim `#000000` Pill over wallpaper & right-click native dark tray menu on your desktop (`WDA_EXCLUDEFROMCAPTURE` hides the overlay from screenshots).
+
 ## Fix Plan Phase 5: Context and Smarts — DONE
 
 ### Done
