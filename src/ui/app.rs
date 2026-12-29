@@ -1007,15 +1007,22 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let ui_w = ui.as_weak();
         let refresh = refresh_activity.clone();
         let mic_stop = mic_on.clone();
+        let shared_mic_stop = shared_mic.clone();
+        let gen_stop = mic_generation.clone();
         Arc::new(move || {
+            gen_stop.fetch_add(1, Ordering::AcqRel);
             mic_stop.store(false, Ordering::Release);
+            shared_mic_stop.set(super::state::MicState::Off);
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
             mp.store(false, Ordering::Release);
             super::executor::set_manual_paused(false);
             crate::control::physical_gate::clear_physical_key();
             crate::control::physical_gate::set_waiting_for_user(false);
-            stop_model_child_gracefully(&mc, &mtx);
+            // Stop the child runner asynchronously so Stop/Esc never stalls the Slint UI thread.
+            let mc_bg = mc.clone();
+            let mtx_bg = mtx.clone();
+            thread::spawn(move || stop_model_child_gracefully(&mc_bg, &mtx_bg));
             let _ = tray_stop.update(QuickPanel {
                 active_route: Some(init_route.clone()),
                 session_state: Some(crate::control::SessionState::Ready),
@@ -1075,9 +1082,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 if let Some(ui) = w.upgrade() {
                     ui.set_status_label("Stopped".into());
                     ui.set_mic_on(false);
+                    ui.set_mic_state("Off".into());
                 }
                 ref_fn();
             });
+            #[cfg(windows)]
+            if let Some(ref s) = surf_h {
+                s.set_mic_state(super::state::MicState::Off);
+            }
         })
     };
     *escape_stop_slot.lock().unwrap() = Some(trigger_stop.clone());
@@ -1194,12 +1206,20 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 ui.set_mic_on(voice);
                 ui.set_mic_state(if voice { "Starting…" } else { "" }.into());
             }
-            // Cancel any in-flight model task so follow-ups immediately steer direction!
-            stop_model_child_gracefully(&mc, &mtx);
+            // Signal any in-flight model task to stop immediately WITHOUT blocking the UI thread.
+            // The worker thread waits for clean teardown before spawning the replacement runner.
+            if let Some(tx) = mtx.lock().unwrap().take() {
+                let _ = tx.send(crate::overlay::bridge::BridgeCommand::Stop);
+                let _ = tx.send(crate::overlay::bridge::BridgeCommand::Quit);
+            }
             tsf.store(false, Ordering::Release);
             at.store(true, Ordering::Release);
             if let Some(ref s) = surf_h {
-                s.set_status(SurfaceState::Acting, "Working…", &text);
+                s.set_status(
+                    SurfaceState::Acting,
+                    if voice { "Starting mic…" } else { "Working…" },
+                    &text,
+                );
             }
             let ui_bg = ui_d.clone();
             let mic_bg = mic_d.clone();
@@ -1220,6 +1240,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let pr_bg = pr_d.clone();
             let ref_bg = refresh.clone();
             thread::spawn(move || {
+                // Ensure any previous child exits before launching the replacement runner
+                // (runs on the worker thread so the UI thread never blocks).
+                stop_model_child_gracefully(&mc_bg, &mtx_bg);
+                if gen_bg.load(Ordering::Acquire) != my_generation {
+                    return;
+                }
                 let outcome = if voice {
                     CommandOutcome::DelegateModel {
                         prompt: String::new(),
@@ -1249,13 +1275,20 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     } else {
                         ap_bg.lock().unwrap().clone()
                     };
+                    // Extract prefs in a short block and drop the MutexGuard BEFORE calling
+                    // run_model_task_from_pill (previously caused a guaranteed same-thread
+                    // self-deadlock on pr_bg, freezing the entire UI on mic activation!).
+                    let (custom_instructions, silence_duration_ms) = {
+                        let p = pr_bg.lock().unwrap();
+                        (p.custom_instructions.clone(), p.silence_duration_ms)
+                    };
                     let res = run_model_task_from_pill(
                         &prompt,
                         voice,
                         &provider,
                         &toml_bg,
-                        &pr_bg.lock().unwrap().custom_instructions.clone(),
-                        pr_bg.lock().unwrap().silence_duration_ms,
+                        &custom_instructions,
+                        silence_duration_ms,
                         &dd_bg,
                         &tsf_bg,
                         &mc_bg,
@@ -1418,6 +1451,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             }
                             if let Some(ui) = ui_bg.upgrade() {
                                 ui.set_mic_on(false);
+                                ui.set_mic_state("Off".into());
                                 if let Err(reason) = &res {
                                     ui.set_key_feedback(reason.as_str().into());
                                 }
@@ -1803,6 +1837,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let disp_mic = dispatch_cmd.clone();
         let mic = mic_on.clone();
+        let gen_mic = mic_generation.clone();
+        let tsf_mic = task_stop_flag.clone();
         let shared_mic_cb = shared_mic.clone();
         let surf_mic = surface.clone();
         let mtx_mic = active_model_tx.clone();
@@ -1853,6 +1889,22 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     }
                 }
                 VoiceToggleAction::StartRunner => {
+                    // User toggled mic off while the runner was still booting up: cancel startup cleanly.
+                    if currently_on {
+                        gen_mic.fetch_add(1, Ordering::AcqRel);
+                        tsf_mic.store(true, Ordering::Release);
+                        mic.store(false, Ordering::Release);
+                        shared_mic_cb.set(super::state::MicState::Off);
+                        if let Some(ref s) = surf_mic {
+                            s.set_mic_state(super::state::MicState::Off);
+                            s.set_status(SurfaceState::Idle, "Ready", "");
+                        }
+                        if let Some(ui) = ui_w.upgrade() {
+                            ui.set_mic_on(false);
+                            ui.set_mic_state("Off".into());
+                        }
+                        return;
+                    }
                     if consent.load(Ordering::Acquire) {
                         disp_mic(String::new(), None, String::new(), false, true);
                     } else if let Some(ui) = ui_w.upgrade() {
@@ -2765,7 +2817,13 @@ fn stop_model_child_gracefully(
                 }
                 _ => {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    while std::time::Instant::now() < kill_deadline {
+                        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
                     return;
                 }
             }
@@ -2849,7 +2907,13 @@ fn run_model_task_from_pill(
         )
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     // Inject API key from Windows Credential Manager strictly in memory if saved.
     let store = CredManStore::default();
@@ -2863,6 +2927,25 @@ fn run_model_task_from_pill(
 
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let stderr_tail: Arc<Mutex<std::collections::VecDeque<String>>> =
+        Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(8)));
+    if let Some(stderr) = child_stderr {
+        let tail = stderr_tail.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let mut g = tail.lock().unwrap_or_else(|e| e.into_inner());
+                if g.len() >= 8 {
+                    g.pop_front();
+                }
+                g.push_back(trimmed.to_owned());
+            }
+        });
+    }
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<BridgeCommand>();
     *tx_slot.lock().unwrap() = Some(cmd_tx.clone());
     *child_slot.lock().unwrap() = Some(child);
@@ -2942,7 +3025,15 @@ fn run_model_task_from_pill(
             return if ok {
                 Ok(format!("Completed with {model}."))
             } else {
-                Err("Model task exited before finishing. Check Activity log.".into())
+                let detail = stderr_tail
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .back()
+                    .cloned();
+                Err(match detail {
+                    Some(line) => format!("Voice/model runner failed: {line}"),
+                    None => "Model task exited before finishing. Check Activity log.".into(),
+                })
             };
         }
         thread::sleep(Duration::from_millis(40));

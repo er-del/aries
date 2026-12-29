@@ -29,6 +29,7 @@ pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
 }
 
 /// Benson-inspired status dot color (BGRA) for the tray icon corner badge.
+#[allow(dead_code)]
 pub(crate) fn status_dot_bgra(panel: &QuickPanel, full: bool) -> ([u8; 4], bool) {
     if full {
         return ([0x26, 0x26, 0xdc, 0xff], false); // Red badge in Full mode
@@ -148,16 +149,6 @@ pub(crate) fn helmet(size: usize) -> (Vec<[u8; 4]>, Vec<u8>) {
                 [0x26, 0x26, 0xdc, 0xff]
             } else {
                 [0xff, 0xff, 0xff, 0xff]
-            };
-        }
-        // Benson-style bottom-right status indicator dot with dark cutout ring
-        let (dot_bgra, _dim) = status_dot_bgra(&QuickPanel::default(), full);
-        let d_br = (nx - 50.0).hypot(ny - 50.0);
-        if d_br <= 12.0 {
-            color = if d_br <= 8.2 {
-                dot_bgra
-            } else {
-                [0x18, 0x12, 0x10, 0xfa]
             };
         }
         *pixel = color;

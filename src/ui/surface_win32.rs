@@ -43,8 +43,8 @@ mod win32_impl {
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
                 GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-                VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-                VK_RIGHT,
+                VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+                VK_RETURN, VK_RIGHT, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -377,6 +377,7 @@ mod win32_impl {
         drag_start_orb: (i32, i32),
         tracking_leave: bool,
         high_surrogate: Option<u16>,
+        history: crate::ui::status_bar::CommandHistory,
 
         // Hit rects in physical px inside the fixed canvas
         hit_orb: Option<BoxF>,
@@ -507,8 +508,24 @@ mod win32_impl {
         pb.finish()
     }
 
-    /// Transparent stacked-depth Aries logo (no blue background tile — matches user's Stitch tweak).
+    /// Render the official unchanged `assets/aries.ico.svg` (transparent stacked-depth Aries logo)
+    /// via `resvg`, falling back to the vector path only if SVG parsing fails.
     fn draw_aries_logo_transparent(pix: &mut Pixmap, x: f32, y: f32, size: f32, dark_fg: bool) {
+        static OFFICIAL_LOGO: std::sync::OnceLock<Option<resvg::usvg::Tree>> =
+            std::sync::OnceLock::new();
+        if !dark_fg
+            && let Some(tree) = OFFICIAL_LOGO.get_or_init(|| {
+                let opt = resvg::usvg::Options::default();
+                resvg::usvg::Tree::from_data(include_bytes!("../../assets/aries.ico.svg"), &opt)
+                    .ok()
+            })
+        {
+            let tw = tree.size().width().max(1.0);
+            let th = tree.size().height().max(1.0);
+            let xf = Transform::from_scale(size / tw, size / th).post_translate(x, y);
+            resvg::render(tree, xf, &mut pix.as_mut());
+            return;
+        }
         let s = size / 64.0;
         let xf = Transform::from_scale(s, s).post_translate(x, y);
 
@@ -1553,45 +1570,6 @@ mod win32_impl {
                 ls,
                 false,
             );
-            // Overlay Benson-inspired concentric-ring AriesMark inside the Orb.
-            let mark_sz = (bw.min(bh) - 4.0 * s).max(16.0).round() as u32;
-            let (palette, motion) = crate::ui::mark::mark_look_for_state(
-                inp.state,
-                inp.mic_state == MicState::Listening,
-                inp.mic_state == MicState::Off,
-            );
-            let frame = crate::ui::mark::mark_frame_at(motion, 0.0, 0.0, true);
-            let mark_rgba = crate::ui::mark::render_mark_rgba(mark_sz, palette, frame, true);
-            if let Some(mark_pix) =
-                Pixmap::from_vec(mark_rgba, tiny_skia::IntSize::from_wh(mark_sz, mark_sz).unwrap())
-            {
-                let mx = (bx + (bw - mark_sz as f32) * 0.5).round();
-                let my = (by + (bh - mark_sz as f32) * 0.5).round();
-                pix.draw_pixmap(
-                    mx as i32,
-                    my as i32,
-                    mark_pix.as_ref(),
-                    &tiny_skia::PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
-            }
-            if active_or_alert {
-                let dx = bx + bw - 7.5 * s;
-                let dy = by + bh - 7.5 * s;
-                draw_dot(
-                    pix,
-                    dx,
-                    dy,
-                    6.4 * s,
-                    if inp.dark {
-                        rgba(0x0b, 0x12, 0x20, 0xff)
-                    } else {
-                        rgba(0xf7, 0xfa, 0xff, 0xff)
-                    },
-                );
-                draw_dot(pix, dx, dy, 4.4 * s, rgba(accent.0, accent.1, accent.2, 0xff));
-            }
             // Clickable mic state badge on Orb (grey Off, blue Listening, violet Thinking, amber Asking, green Done).
             let msz = 18.0 * s;
             let mx = bx + bw - msz * 0.72;
@@ -2574,6 +2552,7 @@ mod win32_impl {
             if trimmed.is_empty() {
                 return;
             }
+            self.history.push(&trimmed);
             let _ = self.events.send(SurfaceEvent::Submit {
                 text: trimmed,
                 target_hwnd: self.target_hwnd,
@@ -2974,6 +2953,22 @@ mod win32_impl {
                             st.caret_visible = true;
                             st.render_and_present();
                         }
+                        VK_UP => {
+                            if let Some(prev) = st.history.step_up(&st.text) {
+                                st.text = prev;
+                                st.caret = st.text.chars().count();
+                                st.caret_visible = true;
+                                st.render_and_present();
+                            }
+                        }
+                        VK_DOWN => {
+                            if let Some(next) = st.history.step_down() {
+                                st.text = next;
+                                st.caret = st.text.chars().count();
+                                st.caret_visible = true;
+                                st.render_and_present();
+                            }
+                        }
                         b if ctrl && b == b'V' as u16 => {
                             if let Some(paste) = read_clipboard_text(hwnd) {
                                 let bi = char_to_byte(&st.text, st.caret);
@@ -3151,6 +3146,7 @@ mod win32_impl {
                     drag_start_orb: orb_pos,
                     tracking_leave: false,
                     high_surrogate: None,
+                    history: crate::ui::status_bar::CommandHistory::new(),
                     hit_orb: None,
                     hit_orb_mic: None,
                     hit_shell: None,

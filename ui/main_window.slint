@@ -1,6 +1,6 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AriesMark, MarkPalette, ModernToggle } from "benson_components.slint";
+import { ModernToggle } from "benson_components.slint";
 
 export enum MainTab {
     home,
@@ -279,16 +279,12 @@ export component MainWindow inherits Window {
                 padding: Theme.space-4;
                 spacing: Theme.space-2;
 
-                // Brand header (Benson concentric-ring AriesMark)
+                // Brand header (official Aries logo)
                 HorizontalLayout {
                     height: 36px; spacing: 10px;
                     VerticalLayout {
                         alignment: center;
-                        AriesMark {
-                            width: 28px; height: 28px;
-                            palette: root.full-mode-active ? MarkPalette.red :
-                                root.mic-on ? MarkPalette.blue : MarkPalette.soft-blue;
-                        }
+                        Image { source: @image-url("../assets/aries.svg"); width: 28px; height: 28px; }
                     }
                     VerticalLayout {
                         alignment: center;

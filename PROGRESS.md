@@ -626,6 +626,35 @@ Phase 5: Context and Smarts (start in a new conversation).
 - `cargo test --lib -j 2 -- ui:: tray::win32::tray_safety_tests` → **63 passed, 632 filtered out** (`8.11s`).
 - `cargo build --release -j 2` → **exit `0`** (`13m 26s`, fresh `aries.exe` in `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
 
+## Logo Restoration, Pill Polish & Microphone Crash Fix — DONE (live click test pending user check)
+
+### Root causes found
+1. **Incorrect logo & unwanted UI changes:**
+   - [ui/main_window.slint](ui/main_window.slint) (`419e011`): sidebar brand header replaced official `assets/aries.svg` with Benson's blue-circle-pointer `AriesMark`.
+   - [src/ui/surface_win32.rs](src/ui/surface_win32.rs) (`419e011`): `render_mark_rgba` drew Benson's `AriesMark` directly over `draw_aries_logo_transparent` inside the Orb, plus an `active_or_alert` dot collided behind the Orb's bottom-right mic badge.
+   - [ui/command_bar.slint](ui/command_bar.slint) (`469a523`): added Benson's `AriesMark` in the status row next to the official logo.
+   - [src/tray/win32.rs](src/tray/win32.rs) (`419e011`): stamped a static `QuickPanel::default()` Indigo dot onto the tray icon corner.
+2. **Microphone crash / UI freeze (`AppHangB1` / `AppHangTransient`):**
+   - **Primary root cause ([src/ui/app.rs](src/ui/app.rs#L1257-L1258), introduced in `bd885a4`):** `&pr_bg.lock().unwrap().custom_instructions.clone()` held a temporary `MutexGuard<UiPreferences>` across the entire `run_model_task_from_pill(...)` argument list, while the very next argument (`pr_bg.lock().unwrap().silence_duration_ms`) locked `pr_bg` a second time on the **same thread** — guaranteed instant self-deadlock on the first click of `"Turn mic on"` (or any Pill model task), permanently locking `prefs` and freezing the Slint UI thread on the next interaction.
+   - **UI-thread stall (`ui_stall_ms=2026/2035` in `ui_heartbeat.log`):** `dispatch_cmd` and `trigger_stop` called `stop_model_child_gracefully` synchronously on the UI thread (up to `2 s` loop + unbounded `child.wait()`).
+   - **Hidden runner errors:** `run_model_task_from_pill` discarded child `stderr` via `Stdio::null()` (hiding `code 5: runtime.lock` busy from `aries.exe mcp`, audio errors, or missing keys) and omitted `CREATE_NO_WINDOW`.
+
+### Fixes applied
+- **Official logo & Pill UI:** Restored `@image-url("../assets/aries.svg")` in [ui/main_window.slint](ui/main_window.slint); removed `AriesMark` from [ui/command_bar.slint](ui/command_bar.slint) status row (clean `Theme.*` status dot); removed `AriesMark` overlay & colliding dot from the Orb in [src/ui/surface_win32.rs](src/ui/surface_win32.rs); rendered the unchanged official `assets/aries.ico.svg` via `resvg` in `draw_aries_logo_transparent` (Orb & Pill); wired 30-item Up/Down `CommandHistory` into the Pill; removed the static bottom-right dot from `helmet()` in [src/tray/win32.rs](src/tray/win32.rs). Zero files in `assets/` modified.
+- **Microphone freeze/crash ([src/ui/app.rs](src/ui/app.rs)):** Extracted `(custom_instructions, silence_duration_ms)` before calling `run_model_task_from_pill`; moved `stop_model_child_gracefully` off the UI thread with a bounded `1 s` kill wait; added `CREATE_NO_WINDOW` and bounded `stderr` tail reporting; cleared `ui.set_mic_state("Off")` on Stop/exit; added generation guard & startup-cancel handling on rapid mic toggles.
+
+### Verification
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
+- `cargo test --lib -j 2 -- ui:: tray::win32::tray_safety_tests audio::` → **78 passed, 617 filtered out** (`10.98s`).
+- `cargo test --lib -j 2 -- ui::surface_win32::` → **1 passed** (`10.58s`).
+- `cargo build --release -j 2` → **exit `0`** (`14m 40s`, built `29-12-2026 10:19:36 AM` at `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
+- Visually inspected fresh `docs/screenshots/main_window/home_light.png`, `docs/screenshots/command_bar/full_mode_acting_dark_100.png`, and `docs/screenshots/command_bar/idle_dark_150.png` — official Aries stacked-arch logo restored cleanly, zero Benson mark.
+- Live launched `aries.exe ui`: `PID 13168`, `RESPONDING=True`, `36.76 MB` RAM, `HEARTBEAT_NEW_LINES=0`, `mode status` = `ask`.
+
+### Not yet tested live (needs user click / real mic)
+- Clicking `"Turn mic on"` → `"Allow and turn mic on"` and toggling repeatedly on the live desktop (also note: stop `aries.exe mcp` PID `8252` if `runtime.lock` reports busy, since only one acting Aries process may hold `runtime.lock` at a time).
+- Live visual eyeball of the floating Orb & Pill over your desktop (`WDA_EXCLUDEFROMCAPTURE` hides them from BitBlt).
+
 ## Fix Plan Phase 5: Context and Smarts — DONE
 
 ### Done

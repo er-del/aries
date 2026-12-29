@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { AriesMark, HeardLine, MarkPalette, UndoChip } from "benson_components.slint";
+import { HeardLine, UndoChip } from "benson_components.slint";
 export { MainTab, ProviderRow, MemoryRow, ActivityRow, ScheduleRow, MainWindow } from "main_window.slint";
 export { ConfirmPromptWindow } from "confirm_prompt.slint";
 export { SetupWizardWindow } from "setup_wizard.slint";
@@ -308,14 +308,18 @@ export component CommandBarWindow inherits Window {
                         }
                     }
 
-                    AriesMark {
-                        width: 22px;
-                        height: 22px;
-                        voice-level: root.voice-level;
-                        palette: root.phase == BarPhase.failed ? MarkPalette.red :
-                            (root.phase == BarPhase.paused || root.phase == BarPhase.waiting-confirmation) ? MarkPalette.amber :
-                            root.mic-state == MicState.off && root.phase == BarPhase.idle ? MarkPalette.soft-blue :
-                            MarkPalette.blue;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.phase == BarPhase.failed || root.phase == BarPhase.stopped ? Theme.danger-fg :
+                                (root.phase == BarPhase.paused || root.phase == BarPhase.waiting-confirmation) ? Theme.warn-fg :
+                                root.phase == BarPhase.done ? Theme.ok-fg :
+                                (root.phase == BarPhase.planning || root.phase == BarPhase.acting) ? Theme.info-fg :
+                                Theme.text-muted;
+                        }
                     }
 
                     if (root.heard-sure != "" || root.heard-unsure != ""): HeardLine {
