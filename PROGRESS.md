@@ -617,13 +617,14 @@ Phase 5: Context and Smarts (start in a new conversation).
 - Wrote full mapping and feature report in [docs/BENSON_UI_PORT.md](docs/BENSON_UI_PORT.md).
 
 ### Not done / honest caveats
-- Live runtime wiring for `LocalScheduler` background firing, `Schedule` tab UI rows inside `main_window.slint`, and displaying `TypewriterReplyCard` / `UpdateCard` inside live `app.rs` windows is not yet connected.
-- Full release build (`cargo build --release`) and full workspace suite were not re-run in this pass; earlier Phase 5 `decision_wire_suite` hang remains noted.
+- Live runtime wiring completed for `AriesMark` (sidebar + floating Orb), `Schedule` tab (add/pause/delete persisted to `schedules.json`), Benson Settings toggles (`Start at Windows login`, `Automatic updates`, `Sound chimes`, `Hide overlays from screenshots`, `Remember conversation`, `Call me`), and tray status dot (`helmet`).
+- Still not yet wired to background timers/live overlays: `LocalScheduler` due-time firing tick, `TypewriterReplyCard` / `UpdateCard` / `InkPage` live windows, and live mic `voice-level` / `HeardLine` transcripts.
+- Earlier Phase 5 `decision_wire_suite` hang remains noted.
 
 ### How each item was verified
-- `cargo test --lib -j 2 -- ui::mark ui::heard_line ui::ink ui::status_bar ui::schedule ui::update_ui ui::model_picker ui::reply_card ui::launch_at_login ui::state tray::win32::tray_safety_tests` → **24 passed, 671 filtered out** (`0.03s`).
 - `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (exit `0`).
-- `cargo test --lib -j 2 -- tray::win32::tray_safety_tests` → **3 passed, 692 filtered out** (`0.00s`).
+- `cargo test --lib -j 2 -- ui:: tray::win32::tray_safety_tests` → **63 passed, 632 filtered out** (`8.11s`).
+- `cargo build --release -j 2` → **exit `0`** (`13m 26s`, fresh `aries.exe` in `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
 
 ## Fix Plan Phase 5: Context and Smarts — DONE
 

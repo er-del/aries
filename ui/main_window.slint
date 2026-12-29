@@ -1,12 +1,21 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
+import { AriesMark, MarkPalette, ModernToggle } from "benson_components.slint";
 
 export enum MainTab {
     home,
     models,
     memory,
+    schedule,
     activity,
     settings,
+}
+
+export struct ScheduleRow {
+    id: string,
+    label: string,
+    detail: string,
+    paused: bool,
 }
 
 export struct ProviderRow {
@@ -199,6 +208,28 @@ export component MainWindow inherits Window {
     in-out property <[ProviderRow]> providers: [];
     in-out property <[MemoryRow]> memory-rows: [];
     in-out property <[ActivityRow]> activity-rows: [];
+    in-out property <[ScheduleRow]> schedule-rows: [];
+
+    // Benson Schedule & Preferences live bindings
+    in-out property <string> schedule-text-draft: "";
+    in-out property <string> schedule-time-draft: "09:00";
+    in-out property <bool> schedule-is-reminder: true;
+    in-out property <string> schedule-feedback: "";
+    in-out property <bool> launch-at-login: false;
+    in-out property <bool> updates-automatically: false;
+    in-out property <bool> chimes-enabled: false;
+    in-out property <bool> stealth-exclude-capture: true;
+    in-out property <bool> remembers-conversation: true;
+    in-out property <string> call-me-name: "";
+    callback add-schedule(string, string, bool);
+    callback toggle-schedule-paused(string);
+    callback delete-schedule(string);
+    callback toggle-launch-at-login();
+    callback toggle-updates-automatically();
+    callback toggle-chimes-enabled();
+    callback toggle-stealth-exclude-capture();
+    callback toggle-remembers-conversation();
+    callback save-call-me-name(string);
 
     in-out property <bool> mic-on: false;
     in-out property <string> mic-state: "";
@@ -248,12 +279,16 @@ export component MainWindow inherits Window {
                 padding: Theme.space-4;
                 spacing: Theme.space-2;
 
-                // Brand header
+                // Brand header (Benson concentric-ring AriesMark)
                 HorizontalLayout {
                     height: 36px; spacing: 10px;
                     VerticalLayout {
                         alignment: center;
-                        Image { source: @image-url("../assets/aries.svg"); width: 28px; height: 28px; }
+                        AriesMark {
+                            width: 28px; height: 28px;
+                            palette: root.full-mode-active ? MarkPalette.red :
+                                root.mic-on ? MarkPalette.blue : MarkPalette.soft-blue;
+                        }
                     }
                     VerticalLayout {
                         alignment: center;
@@ -267,6 +302,7 @@ export component MainWindow inherits Window {
                 NavItem { label: "Home"; icon: @image-url("../assets/ui/icons/home.svg"); selected: root.active-tab == MainTab.home; clicked => { root.active-tab = MainTab.home; } }
                 NavItem { label: "Models"; icon: @image-url("../assets/ui/icons/cpu.svg"); selected: root.active-tab == MainTab.models; clicked => { root.active-tab = MainTab.models; } }
                 NavItem { label: "Memory"; icon: @image-url("../assets/ui/icons/database.svg"); selected: root.active-tab == MainTab.memory; clicked => { root.active-tab = MainTab.memory; } }
+                NavItem { label: "Schedule"; icon: @image-url("../assets/ui/icons/clock.svg"); selected: root.active-tab == MainTab.schedule; clicked => { root.active-tab = MainTab.schedule; } }
                 NavItem { label: "Activity"; icon: @image-url("../assets/ui/icons/activity.svg"); selected: root.active-tab == MainTab.activity; clicked => { root.active-tab = MainTab.activity; } }
                 NavItem { label: "Settings"; icon: @image-url("../assets/ui/icons/settings.svg"); selected: root.active-tab == MainTab.settings; clicked => { root.active-tab = MainTab.settings; } }
 
@@ -298,6 +334,108 @@ export component MainWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1;
             background: Theme.surface-bg;
+
+            // ---- SCHEDULE TAB (ported from Benson ScheduleCard) ----
+            if (root.active-tab == MainTab.schedule): ScrollView {
+                width: parent.width;
+                height: parent.height;
+                content-width: self.visible-width;
+
+                VerticalLayout {
+                    padding: Theme.space-6; spacing: Theme.space-4; alignment: start;
+                    Text { text: "Schedule"; color: Theme.text-primary; font-family: Theme.font-display; font-size: Theme.font-lg; font-weight: 600; }
+                    Text { text: "Daily reminders and timed commands saved locally in schedules.json. Timed actions still pass through your permission gate."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-sm; wrap: word-wrap; }
+
+                    Rectangle {
+                        border-radius: Theme.radius-md; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
+                        VerticalLayout {
+                            padding: Theme.space-3; spacing: Theme.space-2;
+                            HorizontalLayout {
+                                spacing: Theme.space-2;
+                                Rectangle {
+                                    horizontal-stretch: 1; height: 34px;
+                                    border-radius: Theme.radius-sm; background: Theme.surface-bg;
+                                    border-width: 1px; border-color: sched-text.has-focus ? Theme.focus-ring : Theme.border;
+                                    sched-text := TextInput {
+                                        x: 10px; width: parent.width - 20px; height: parent.height;
+                                        text <=> root.schedule-text-draft;
+                                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm;
+                                        vertical-alignment: center; single-line: true;
+                                    }
+                                    if (root.schedule-text-draft == ""): Text {
+                                        x: 10px; height: parent.height; text: "What should Aries remind you of or do?";
+                                        color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
+                                        vertical-alignment: center; accessible-role: none;
+                                    }
+                                }
+                                Rectangle {
+                                    width: 82px; height: 34px;
+                                    border-radius: Theme.radius-sm; background: Theme.surface-bg;
+                                    border-width: 1px; border-color: sched-time.has-focus ? Theme.focus-ring : Theme.border;
+                                    sched-time := TextInput {
+                                        x: 10px; width: parent.width - 20px; height: parent.height;
+                                        text <=> root.schedule-time-draft;
+                                        color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm;
+                                        horizontal-alignment: center; vertical-alignment: center; single-line: true;
+                                    }
+                                }
+                                Btn {
+                                    label: root.schedule-is-reminder ? "Reminder" : "Action";
+                                    clicked => { root.schedule-is-reminder = !root.schedule-is-reminder; }
+                                }
+                                Btn {
+                                    label: "Add"; primary: true;
+                                    clicked => { root.add-schedule(root.schedule-text-draft, root.schedule-time-draft, root.schedule-is-reminder); }
+                                }
+                            }
+                            if (root.schedule-feedback != ""): Text {
+                                text: root.schedule-feedback;
+                                color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if (root.schedule-rows.length == 0): Rectangle {
+                        height: 84px; border-radius: Theme.radius-md;
+                        background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border;
+                        VerticalLayout {
+                            padding: Theme.space-3; alignment: center;
+                            Text {
+                                text: "No schedules yet. Add a daily reminder or timed command above.";
+                                color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-sm;
+                                horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    for srow in root.schedule-rows: Rectangle {
+                        border-radius: Theme.radius-sm; background: Theme.surface-subtle; border-width: 1px; border-color: Theme.border-subtle;
+                        HorizontalLayout {
+                            padding: Theme.space-3; spacing: Theme.space-3; alignment: space-between;
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 2px;
+                                Text { text: srow.label; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; wrap: word-wrap; }
+                                Text { text: srow.detail; color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px; alignment: end;
+                                VerticalLayout {
+                                    alignment: center;
+                                    ModernToggle {
+                                        checked: !srow.paused;
+                                        accessible-name: "Schedule active";
+                                        toggled(_on) => { root.toggle-schedule-paused(srow.id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Btn { label: "Delete"; danger: true; clicked => { root.delete-schedule(srow.id); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // ---- HOME TAB ----
             if (root.active-tab == MainTab.home): ScrollView {
@@ -931,7 +1069,80 @@ export component MainWindow inherits Window {
                                 Text { text: "Data location"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
                                 Text { text: root.data-dir + " (private ACL)"; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
                             }
-                            VerticalLayout { alignment: center; SmallPill { label: "Start with Windows: Off (fixed)"; } }
+                            VerticalLayout { alignment: center; SmallPill { label: "Benson UI integrated"; } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        // --- Benson Preferences ---
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Start at Windows login"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Launch Aries automatically via HKCU\\...\\Run when you sign in."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; ModernToggle { checked: root.launch-at-login; accessible-name: "Start at Windows login"; toggled(_on) => { root.toggle-launch-at-login(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Automatic updates"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Check for signed release updates automatically (defaults to Off)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; ModernToggle { checked: root.updates-automatically; accessible-name: "Automatic updates"; toggled(_on) => { root.toggle-updates-automatically(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Sound chimes"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Play subtle audio cues on wake, confirmation, and completion."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; ModernToggle { checked: root.chimes-enabled; accessible-name: "Sound chimes"; toggled(_on) => { root.toggle-chimes-enabled(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Hide overlays from screenshots"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Exclude Aries overlays from screen captures and sharing (WDA_EXCLUDEFROMCAPTURE)."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; ModernToggle { checked: root.stealth-exclude-capture; accessible-name: "Hide overlays from screenshots"; toggled(_on) => { root.toggle-stealth-exclude-capture(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Text { text: "Remember conversation"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; }
+                                Text { text: "Keep short working memory across follow-up turns in a session."; color: Theme.text-secondary; font-family: Theme.font-family; font-size: Theme.font-xs; wrap: word-wrap; }
+                            }
+                            VerticalLayout { alignment: center; ModernToggle { checked: root.remembers-conversation; accessible-name: "Remember conversation"; toggled(_on) => { root.toggle-remembers-conversation(); } } }
+                        }
+                        Rectangle { height: 1px; background: Theme.border; }
+                        HorizontalLayout {
+                            alignment: space-between; spacing: Theme.space-2;
+                            Text { text: "Call me"; color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; width: 72px; }
+                            Rectangle {
+                                horizontal-stretch: 1; height: 30px;
+                                border-radius: Theme.radius-sm; background: Theme.surface-bg;
+                                border-width: 1px; border-color: call-me-input.has-focus ? Theme.focus-ring : Theme.border;
+                                call-me-input := TextInput {
+                                    x: 8px; width: parent.width - 16px; height: parent.height;
+                                    text <=> root.call-me-name;
+                                    color: Theme.text-primary; font-family: Theme.font-family; font-size: Theme.font-xs;
+                                    vertical-alignment: center; single-line: true;
+                                }
+                                if (root.call-me-name == ""): Text {
+                                    x: 8px; height: parent.height; text: "Preferred name (optional)";
+                                    color: Theme.text-muted; font-family: Theme.font-family; font-size: Theme.font-xs;
+                                    vertical-alignment: center; accessible-role: none;
+                                }
+                            }
+                            Btn { label: "Save"; clicked => { root.save-call-me-name(root.call-me-name); } }
                         }
                     }
                 }

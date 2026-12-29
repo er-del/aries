@@ -46,7 +46,15 @@ This document summarizes all 16 original C# WPF files in `reference/benson/windo
 - **Safety preserved:** Zero WPF/C# runtime code, zero new Cargo dependencies, `reference/` untouched, `Switch to Full` remains absent from tray/command bar, and MIT license notice added to [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 - **Note on `/design-critique`:** Stitch canvas critique requires an active Stitch project/screen URL; no screens were uploaded or sent externally. This review was performed locally against `ui-ux-pro-max` rules.
 
-## What Is Ready vs Not Yet Wired Into Live Windows
+## What Is Wired Live vs Not Yet Connected
 
-- **Ready & unit-tested:** All 9 new Rust modules (`mark`, `heard_line`, `ink`, `status_bar`, `schedule`, `update_ui`, `model_picker`, `reply_card`, `launch_at_login`), `benson_components.slint`, `command_bar.slint` bindings, `UiPreferences` extensions, and `tray::win32::status_dot_bgra`.
-- **Not yet wired to live UI callbacks / background timers:** Placing `Schedule` tab UI rows into `main_window.slint`, driving `LocalScheduler` due-time firing on a background Tokio tick, rendering `TypewriterReplyCard` / `UpdateCard` inside `app.rs` live windows, and live visual verification on Windows.
+- **Wired live & built in `--release`:**
+  - `AriesMark` in the `MainWindow` sidebar header ([ui/main_window.slint](../ui/main_window.slint)) and inside the floating **Orb** ([src/ui/surface_win32.rs](../src/ui/surface_win32.rs)).
+  - **Schedule tab** in `MainWindow` (add daily reminders/actions, pause/resume toggle, delete, persisted atomically to `%LOCALAPPDATA%\Aries\schedules.json`).
+  - **Benson Settings toggles** in `MainWindow` (`Start at Windows login` via `HKCU\...\Run\Aries`, `Automatic updates`, `Sound chimes`, `Hide overlays from screenshots`, `Remember conversation`, and `Call me` preferred name).
+  - **Tray icon status dot** (`status_dot_bgra` rendered with dark cutout ring inside [src/tray/win32.rs](../src/tray/win32.rs)).
+  - `AriesMark`, `HeardLine`, and `UndoChip` integrated in [ui/command_bar.slint](../ui/command_bar.slint).
+- **Ready as unit-tested modules, not yet wired to background timers/live overlays:**
+  - `LocalScheduler` background due-time trigger tick on Tokio.
+  - Displaying `TypewriterReplyCard`, `UpdateCard`, and `InkPage` on live overlay windows.
+  - Live microphone / audio-level driving `AriesMark`'s `voice-level` property and live `HeardLine` interim transcripts.

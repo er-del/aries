@@ -1553,6 +1553,29 @@ mod win32_impl {
                 ls,
                 false,
             );
+            // Overlay Benson-inspired concentric-ring AriesMark inside the Orb.
+            let mark_sz = (bw.min(bh) - 4.0 * s).max(16.0).round() as u32;
+            let (palette, motion) = crate::ui::mark::mark_look_for_state(
+                inp.state,
+                inp.mic_state == MicState::Listening,
+                inp.mic_state == MicState::Off,
+            );
+            let frame = crate::ui::mark::mark_frame_at(motion, 0.0, 0.0, true);
+            let mark_rgba = crate::ui::mark::render_mark_rgba(mark_sz, palette, frame, true);
+            if let Some(mark_pix) =
+                Pixmap::from_vec(mark_rgba, tiny_skia::IntSize::from_wh(mark_sz, mark_sz).unwrap())
+            {
+                let mx = (bx + (bw - mark_sz as f32) * 0.5).round();
+                let my = (by + (bh - mark_sz as f32) * 0.5).round();
+                pix.draw_pixmap(
+                    mx as i32,
+                    my as i32,
+                    mark_pix.as_ref(),
+                    &tiny_skia::PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
             if active_or_alert {
                 let dx = bx + bw - 7.5 * s;
                 let dy = by + bh - 7.5 * s;

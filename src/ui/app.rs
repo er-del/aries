@@ -27,6 +27,7 @@ use std::{
 use futures::StreamExt;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
+use crate::ui::ScheduleRow;
 use crate::{
     config::credman::CredManStore,
     control::{
@@ -697,6 +698,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     mem_loaded.load_markdown_notes(&data_dir.join("memory"));
     let memory_vm = Rc::new(RefCell::new(mem_loaded));
     let session_journal = Arc::new(std::sync::Mutex::new(crate::memory::SessionJournal::new()));
+    let schedule_path = crate::ui::schedule::LocalScheduler::default_path();
+    let scheduler = Rc::new(RefCell::new(crate::ui::schedule::LocalScheduler::load_from(
+        &schedule_path,
+    )));
 
     let hotkey_label = prefs
         .lock()
@@ -743,6 +748,32 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     ui.set_bar_hotkey(hotkey_label.as_str().into());
     ui.set_stop_hotkey(DEFAULT_STOP_HOTKEY.into());
     ui.set_data_dir(data_dir.display().to_string().into());
+    // Initialize Benson Schedule & Preferences live state
+    {
+        let real_launch = crate::ui::launch_at_login::is_enabled();
+        let mut p = prefs.lock().unwrap();
+        p.launch_at_login = real_launch;
+        ui.set_launch_at_login(real_launch);
+        ui.set_updates_automatically(p.updates_automatically.unwrap_or(false));
+        ui.set_chimes_enabled(p.chimes_enabled);
+        ui.set_stealth_exclude_capture(p.stealth_exclude_capture);
+        ui.set_remembers_conversation(p.remembers_conversation);
+        ui.set_call_me_name(p.call_me_name.as_str().into());
+    }
+    let build_schedule_rows = |s: &crate::ui::schedule::LocalScheduler| -> Vec<ScheduleRow> {
+        s.items()
+            .iter()
+            .map(|item| ScheduleRow {
+                id: item.id.as_str().into(),
+                label: item.label.as_str().into(),
+                detail: item.detail().into(),
+                paused: item.is_paused,
+            })
+            .collect()
+    };
+    ui.set_schedule_rows(ModelRc::new(VecModel::from(build_schedule_rows(
+        &scheduler.borrow(),
+    ))));
     ui.set_skipped_log_lines(skipped as i32);
     ui.set_needs_setup(!has_provider_ready.load(Ordering::Relaxed));
     ui.set_providers(ModelRc::new(VecModel::from(providers)));
@@ -2398,6 +2429,213 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             if let Some(u) = ui_w.upgrade() {
                 u.set_memory_rows(ModelRc::new(VecModel::from(rows)));
                 u.set_key_feedback("Saved UI memory cleared.".into());
+            }
+        });
+    }
+
+    // --- Benson Schedule & Preferences live callbacks ---
+    {
+        let ui_w = ui.as_weak();
+        let sched = scheduler.clone();
+        let sp = schedule_path.clone();
+        ui.on_add_schedule(move |text, time, is_reminder| {
+            let draft = crate::ui::schedule::ScheduleDraft {
+                text: text.to_string(),
+                time: time.to_string(),
+                is_reminder,
+                often: crate::ui::schedule::ScheduleOften::Daily,
+                ..Default::default()
+            };
+            let res = sched.borrow_mut().save_draft(&draft);
+            match res {
+                Ok(_) => {
+                    let _ = sched.borrow().save_to(&sp);
+                    let rows = sched
+                        .borrow()
+                        .items()
+                        .iter()
+                        .map(|item| ScheduleRow {
+                            id: item.id.as_str().into(),
+                            label: item.label.as_str().into(),
+                            detail: item.detail().into(),
+                            paused: item.is_paused,
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_schedule_rows(ModelRc::new(VecModel::from(rows)));
+                        u.set_schedule_text_draft("".into());
+                        u.set_schedule_feedback("Schedule saved.".into());
+                    }
+                }
+                Err(prob) => {
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_schedule_feedback(prob.message().into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let sched = scheduler.clone();
+        let sp = schedule_path.clone();
+        ui.on_toggle_schedule_paused(move |id| {
+            let id_s = id.to_string();
+            let cur = sched
+                .borrow()
+                .items()
+                .iter()
+                .find(|i| i.id == id_s)
+                .map(|i| i.is_paused);
+            if let Some(paused) = cur {
+                sched.borrow_mut().set_paused(&id_s, !paused);
+                let _ = sched.borrow().save_to(&sp);
+                let rows = sched
+                    .borrow()
+                    .items()
+                    .iter()
+                    .map(|item| ScheduleRow {
+                        id: item.id.as_str().into(),
+                        label: item.label.as_str().into(),
+                        detail: item.detail().into(),
+                        paused: item.is_paused,
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_schedule_rows(ModelRc::new(VecModel::from(rows)));
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let sched = scheduler.clone();
+        let sp = schedule_path;
+        ui.on_delete_schedule(move |id| {
+            let id_s = id.to_string();
+            if sched.borrow_mut().delete(&id_s) {
+                let _ = sched.borrow().save_to(&sp);
+                let rows = sched
+                    .borrow()
+                    .items()
+                    .iter()
+                    .map(|item| ScheduleRow {
+                        id: item.id.as_str().into(),
+                        label: item.label.as_str().into(),
+                        detail: item.detail().into(),
+                        paused: item.is_paused,
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_schedule_rows(ModelRc::new(VecModel::from(rows)));
+                    u.set_schedule_feedback("Schedule deleted.".into());
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_launch_at_login(move || {
+            let target = !pr.lock().unwrap().launch_at_login;
+            match crate::ui::launch_at_login::set_enabled(target) {
+                Ok(()) => {
+                    let mut p = pr.lock().unwrap();
+                    p.launch_at_login = target;
+                    let _ = p.save_to(&pp);
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_launch_at_login(target);
+                    }
+                }
+                Err(msg) => {
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_launch_at_login(!target);
+                        u.set_key_feedback(msg.into());
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_updates_automatically(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                let v = !p.updates_automatically.unwrap_or(false);
+                p.updates_automatically = Some(v);
+                let _ = p.save_to(&pp);
+                v
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_updates_automatically(next);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_chimes_enabled(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                p.chimes_enabled = !p.chimes_enabled;
+                let _ = p.save_to(&pp);
+                p.chimes_enabled
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_chimes_enabled(next);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_stealth_exclude_capture(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                p.stealth_exclude_capture = !p.stealth_exclude_capture;
+                let _ = p.save_to(&pp);
+                p.stealth_exclude_capture
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_stealth_exclude_capture(next);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_toggle_remembers_conversation(move || {
+            let next = {
+                let mut p = pr.lock().unwrap();
+                p.remembers_conversation = !p.remembers_conversation;
+                let _ = p.save_to(&pp);
+                p.remembers_conversation
+            };
+            if let Some(u) = ui_w.upgrade() {
+                u.set_remembers_conversation(next);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        ui.on_save_call_me_name(move |name| {
+            let cleaned = name.trim().to_owned();
+            {
+                let mut p = pr.lock().unwrap();
+                p.call_me_name = cleaned.clone();
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_call_me_name(cleaned.into());
+                u.set_key_feedback("Saved preferred name.".into());
             }
         });
     }
