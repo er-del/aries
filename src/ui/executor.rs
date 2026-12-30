@@ -175,7 +175,8 @@ pub fn find_latest_telemetry_action_log(data_dir: &Path) -> Option<std::path::Pa
     None
 }
 
-/// Execute a user command coming from the floating Pill/Panel.
+/// Execute a user command coming from the floating Pill/Panel honoring the 4 execution styles:
+/// `"dry-run"` (preview only), `"guide"` (explain only), `"background"` (Ask mode), `"drive"` (Full mode if authorized).
 /// Runs off the UI thread. Restores focus to `target_hwnd` before sending any input.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_surface_command(
@@ -188,6 +189,33 @@ pub fn execute_surface_command(
     stop_flag: &Arc<AtomicBool>,
     approved_once: bool,
     has_provider_ready: bool,
+) -> CommandOutcome {
+    execute_surface_command_with_style(
+        raw_text,
+        target_hwnd,
+        target_title,
+        bar_hotkey,
+        stop_hotkey,
+        data_dir,
+        stop_flag,
+        approved_once,
+        has_provider_ready,
+        "background",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_surface_command_with_style(
+    raw_text: &str,
+    target_hwnd: Option<isize>,
+    target_title: &str,
+    bar_hotkey: &str,
+    stop_hotkey: &str,
+    data_dir: &Path,
+    stop_flag: &Arc<AtomicBool>,
+    approved_once: bool,
+    has_provider_ready: bool,
+    execution_style: &str,
 ) -> CommandOutcome {
     let text = raw_text.trim();
     if text.is_empty() {
@@ -204,7 +232,12 @@ pub fn execute_surface_command(
         };
     }
 
-    let mode = load_authorized_mode();
+    // Honor the 4-way mode selector consistently for instant commands too.
+    let mode = if execution_style == "drive" && load_authorized_mode() == PermissionMode::Full {
+        PermissionMode::Full
+    } else {
+        PermissionMode::Ask
+    };
 
     // Also allow plain `"open notepad"` / `"open calc"` / `"launch ..."` reliably even if
     // capitalization differs.
@@ -291,6 +324,42 @@ pub fn execute_surface_command(
         return CommandOutcome::Failed {
             title: "Blocked by safety policy".into(),
             detail: reason.message().into(),
+        };
+    }
+
+    // In Preview (dry-run) or Guide mode, NEVER dispatch real clicks, keys, or window ops.
+    if execution_style == "dry-run" {
+        log_action(
+            data_dir,
+            ActionSource::Instant,
+            mode,
+            "preview",
+            text,
+            None,
+            ActionOutcome::Allowed,
+            Some("Preview only — no input sent".into()),
+        );
+        return CommandOutcome::Done {
+            title: "Preview only".into(),
+            detail: format!("Would run: {text} (no clicks or typing sent)."),
+            model_calls: 0,
+        };
+    }
+    if execution_style == "guide" {
+        log_action(
+            data_dir,
+            ActionSource::Instant,
+            mode,
+            "guide",
+            text,
+            None,
+            ActionOutcome::Allowed,
+            Some("Guide mode — desktop input disabled".into()),
+        );
+        return CommandOutcome::Done {
+            title: "Guide mode".into(),
+            detail: format!("Next step for you: {text} (desktop input disabled)."),
+            model_calls: 0,
         };
     }
 
@@ -531,7 +600,7 @@ fn dispatch_instant_win32(
     use windows_sys::Win32::{
         Foundation::RECT,
         UI::{
-            Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB},
+            Input::KeyboardAndMouse::VK_CONTROL,
             WindowsAndMessaging::{GetWindowRect, SetCursorPos},
         },
     };
@@ -650,24 +719,7 @@ fn dispatch_instant_win32(
             let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, true, false);
             let mut vks = Vec::new();
             for k in keys {
-                let vk = match k.to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" => VK_CONTROL,
-                    "alt" => VK_MENU,
-                    "shift" => VK_SHIFT,
-                    "tab" => VK_TAB,
-                    "enter" | "return" => VK_RETURN,
-                    "esc" | "escape" => 0x1B,
-                    "space" => 0x20,
-                    "left" => 0x25,
-                    "up" => 0x26,
-                    "right" => 0x27,
-                    "down" => 0x28,
-                    "=" | "+" | "plus" => 0xBB,
-                    "-" | "minus" => 0xBD,
-                    s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as u16,
-                    _ => return Err(format!("Unsupported key: {k}")),
-                };
-                vks.push(vk);
+                vks.push(resolve_key_vk(k)?);
             }
             crate::desktop::win32::send_vk_chord(&vks)
                 .map_err(|e| format!("Key chord failed: {e}"))?;
@@ -735,6 +787,37 @@ fn dispatch_instant_win32(
     Err("Windows only".into())
 }
 
+#[cfg(windows)]
+fn resolve_key_vk(k: &str) -> Result<u16, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    };
+    match k.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Ok(VK_CONTROL),
+        "alt" => Ok(VK_MENU),
+        "shift" => Ok(VK_SHIFT),
+        "tab" => Ok(VK_TAB),
+        "enter" | "return" => Ok(VK_RETURN),
+        "esc" | "escape" => Ok(0x1B),
+        "space" => Ok(0x20),
+        "left" => Ok(0x25),
+        "up" => Ok(0x26),
+        "right" => Ok(0x27),
+        "down" => Ok(0x28),
+        "=" | "+" | "plus" => Ok(0xBB),
+        "-" | "minus" => Ok(0xBD),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                Ok(b.to_ascii_uppercase() as u16)
+            } else {
+                Err(format!("Unsupported key: {k}"))
+            }
+        }
+        _ => Err(format!("Unsupported key: {k}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,17 +843,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let res = execute_surface_command(
-            "press ctrl+alt+s",
+            "press alt+s",
             None,
             "Notepad",
-            "Ctrl+Alt+Space",
-            "Ctrl+Alt+S",
+            "Alt+A",
+            "Alt+S",
             dir.path(),
             &stop,
             false,
             false,
         );
         assert!(matches!(res, CommandOutcome::Failed { title, .. } if title.contains("Blocked")));
+    }
+
+    #[test]
+    fn preview_and_guide_modes_never_execute_instant_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview = execute_surface_command_with_style(
+            "open Notepad",
+            None,
+            "",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            false,
+            "dry-run",
+        );
+        assert!(matches!(preview, CommandOutcome::Done { title, .. } if title == "Preview only"));
+
+        let guide = execute_surface_command_with_style(
+            "scroll down",
+            None,
+            "Chrome",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            false,
+            "guide",
+        );
+        assert!(matches!(guide, CommandOutcome::Done { title, .. } if title == "Guide mode"));
     }
 
     #[test]
@@ -781,5 +897,16 @@ mod tests {
         let p = tel.join("action_log-2026-12-25.jsonl");
         std::fs::write(&p, "{}\n").unwrap();
         assert_eq!(find_latest_telemetry_action_log(dir.path()), Some(p));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_key_vk_rejects_punctuation_ascii_cast_traps() {
+        assert_eq!(resolve_key_vk("a").unwrap(), b'A' as u16);
+        assert_eq!(resolve_key_vk("9").unwrap(), b'9' as u16);
+        assert!(resolve_key_vk(".").is_err());
+        assert!(resolve_key_vk(",").is_err());
+        assert!(resolve_key_vk("/").is_err());
+        assert!(resolve_key_vk("%").is_err());
     }
 }

@@ -83,6 +83,38 @@ pub fn has_provider_key(store: &CredManStore, credential_name: &str) -> bool {
     store.lookup(credential_name).ok().flatten().is_some()
 }
 
+/// Shared pooled HTTP client reused across API key and TTS tests.
+pub fn shared_http_client() -> std::sync::Arc<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<std::sync::Arc<reqwest::Client>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            std::sync::Arc::new(
+                reqwest::Client::builder()
+                    .pool_max_idle_per_host(4)
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new()),
+            )
+        })
+        .clone()
+}
+
+/// Shared lightweight Tokio runtime for UI background HTTP checks (avoids recreating per call).
+fn shared_http_runtime() -> Result<&'static tokio::runtime::Runtime, String> {
+    static RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .thread_name("aries-ui-http")
+            .build()
+            .map_err(|e| format!("Could not start test runtime: {e}"))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 /// Validate a provider's API key against its live API endpoint (off the UI thread).
 /// Never logs, displays, or embeds the API key in URLs or error strings.
 pub fn test_provider_key_live(
@@ -90,8 +122,8 @@ pub fn test_provider_key_live(
     toml_text: &str,
     store: &CredManStore,
 ) -> Result<String, String> {
-    let val = toml::from_str::<toml::Value>(toml_text)
-        .map_err(|_| "Could not parse config/models.toml.".to_string())?;
+    let val = crate::ui::main_vm::cached_models_toml(toml_text)
+        .ok_or_else(|| "Could not parse config/models.toml.".to_string())?;
     let entry = val
         .get("providers")
         .and_then(|p| p.get(provider_id))
@@ -127,16 +159,9 @@ pub fn test_provider_key_live(
         }
     };
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("Could not start test runtime: {e}"))?;
+    let rt = shared_http_runtime()?;
     rt.block_on(async move {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(6))
-            .build()
-            .map_err(|e| format!("Could not create HTTP client: {e}"))?;
-
+        let client = shared_http_client();
         let req = match adapter {
             "gemini-http" | "gemini-live" => {
                 let http_base = base_url
@@ -171,7 +196,8 @@ pub fn test_provider_key_live(
                 }
                 r
             }
-        };
+        }
+        .timeout(std::time::Duration::from_secs(6));
 
         match req.send().await {
             Ok(resp) => {
@@ -220,5 +246,12 @@ mod tests {
     fn credman_disabled_in_tests_returns_none() {
         let store = CredManStore::default();
         assert!(!has_provider_key(&store, "GEMINI_API_KEY"));
+    }
+
+    #[test]
+    fn shared_http_client_reuses_instance() {
+        let a = shared_http_client();
+        let b = shared_http_client();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
     }
 }

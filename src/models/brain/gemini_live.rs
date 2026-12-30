@@ -89,11 +89,12 @@ struct GeminiLive {
     handle: Option<String>,
 }
 
-/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
+/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`.
+/// Default to `MEDIA_RESOLUTION_HIGH` so small desktop controls, icons, and text stay sharp.
 fn media_resolution(detail: &str) -> Option<&'static str> {
     match detail {
         "low" => Some("MEDIA_RESOLUTION_LOW"),
-        "high" => Some("MEDIA_RESOLUTION_HIGH"),
+        "high" | "auto" | "original" | "" => Some("MEDIA_RESOLUTION_HIGH"),
         _ => None,
     }
 }
@@ -122,6 +123,7 @@ impl GeminiLive {
         // Only a session that can act has a task to interrupt.
         if tools.as_ref().is_some_and(|list| !list.is_empty()) {
             parts.push(json!({"text":INTERRUPTION_RULES}));
+            parts.push(json!({"text":"Aim clicks carefully at the exact visual center of the target control using normalized [0,1] coordinates (x from left edge 0.0 to right edge 1.0, y from top edge 0.0 to bottom edge 1.0). Autonomous workflow: (1) start with the single most useful action immediately; (2) prefer OS keyboard shortcuts (Ctrl+L address bar, Ctrl+T new tab, Alt+Tab switch app, Ctrl+C/V, Tab, Enter) over hunting tiny icons; (3) after opening an app, loading a page, or opening a dialog, end the turn so you get a fresh screenshot before acting again; (4) verify from the fresh screenshot that the intended element reacted — if a click missed slightly or a step failed, shift coordinates or try a different route instead of repeating the same step; (5) dismiss harmless cookie/consent pop-ups cleanly; (6) finish with a brief plain summary only once the goal is visibly complete, or clearly state what is blocking you."}));
         }
         if !parts.is_empty() {
             setup["systemInstruction"] = json!({"parts":parts});
@@ -614,7 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn vision_detail_sets_media_resolution_only_when_low_or_high() {
+    fn vision_detail_defaults_to_high_and_honors_low() {
         let wire = |detail: &str| GeminiLive {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
@@ -634,7 +636,7 @@ mod tests {
         for detail in ["auto", "original"] {
             assert_eq!(
                 wire(detail).generation_config(),
-                json!({"responseModalities":["AUDIO"]}),
+                json!({"responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH"}),
                 "{detail}"
             );
         }

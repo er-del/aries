@@ -430,7 +430,7 @@ async fn launch(
         &app,
         ledger,
         Some(&hud),
-        (!headless).then(aries::tray::platform_tray),
+        (!headless && !aries::tray::desktop_ui_running()).then(aries::tray::platform_tray),
         claim,
         resident.then(|| desktop.clone()),
     )?;

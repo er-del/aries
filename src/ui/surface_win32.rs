@@ -87,6 +87,15 @@ mod win32_impl {
         pub zero_calls: bool,
     }
 
+    /// Compact title-bar-less confirmation card rendered beneath the Orb or Pill.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct SurfaceConfirm {
+        pub title: String,
+        pub reason: String,
+        pub password_refused: bool,
+        pub remaining_seconds: u32,
+    }
+
     #[derive(Clone, Debug)]
     pub enum SurfaceEvent {
         Submit {
@@ -99,6 +108,10 @@ mod win32_impl {
         Resume,
         SwitchToAsk,
         ToggleDark(bool),
+        ConfirmAllow,
+        ConfirmDeny,
+        NewSession,
+        DismissReply,
         OrbMoved {
             x: i32,
             y: i32,
@@ -125,6 +138,9 @@ mod win32_impl {
         SetFull(bool),
         SetMicState(MicState),
         SetRecents(Vec<SurfaceRecent>),
+        SetSessionLabel(String),
+        SetConfirm(Option<SurfaceConfirm>),
+        SetReply(Option<String>),
         Quit,
     }
 
@@ -192,6 +208,24 @@ mod win32_impl {
                 PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
             }
         }
+        pub fn set_session_label(&self, label: impl Into<String>) {
+            let _ = self.tx.send(SurfaceCmd::SetSessionLabel(label.into()));
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
+            }
+        }
+        pub fn set_confirm(&self, confirm: Option<SurfaceConfirm>) {
+            let _ = self.tx.send(SurfaceCmd::SetConfirm(confirm));
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
+            }
+        }
+        pub fn set_reply(&self, reply: Option<String>) {
+            let _ = self.tx.send(SurfaceCmd::SetReply(reply));
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
+            }
+        }
         #[allow(dead_code)]
         pub fn collapse_to_orb(&self) {
             let _ = self.tx.send(SurfaceCmd::CollapseToOrb);
@@ -212,6 +246,7 @@ mod win32_impl {
         pub full_mode: bool,
         pub model_label: String,
         pub model_is_local: bool,
+        pub session_label: String,
         pub orb_x: Option<i32>,
         pub orb_y: Option<i32>,
         pub recents: Vec<SurfaceRecent>,
@@ -361,6 +396,9 @@ mod win32_impl {
         target_hwnd: Option<isize>,
         target_title: String,
         recents: Vec<SurfaceRecent>,
+        session_label: String,
+        confirm: Option<SurfaceConfirm>,
+        reply_text: Option<String>,
 
         // Single morph progress (0.0 = Orb, 1.0 = Pill, 2.0 = Panel)
         morph: f32,
@@ -395,6 +433,10 @@ mod win32_impl {
         hit_ask: Option<BoxF>,
         hit_input: Option<BoxF>,
         hit_recents: Vec<(BoxF, String)>,
+        hit_confirm_allow: Option<BoxF>,
+        hit_confirm_deny: Option<BoxF>,
+        hit_new_session: Option<BoxF>,
+        hit_reply: Option<BoxF>,
     }
 
     thread_local! {
@@ -710,6 +752,39 @@ mod win32_impl {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_text_wrapped(
+        pix: &mut Pixmap,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        max_h: f32,
+        font_px: f32,
+        weight: Weight,
+        color: Color,
+    ) -> f32 {
+        draw_text_clipped(
+            pix,
+            fonts,
+            swash,
+            text,
+            x,
+            y,
+            max_w,
+            x,
+            y,
+            x + max_w,
+            y + max_h.max(font_px * 1.45),
+            font_px,
+            weight,
+            color,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_clipped(
         pix: &mut Pixmap,
         fonts: &mut FontSystem,
@@ -733,7 +808,12 @@ mod win32_impl {
         let line_h = font_px * 1.32;
         let mut buf = Buffer::new_empty(Metrics::new(font_px, line_h));
         let layout_w = if wrap { max_w } else { 10000.0 };
-        buf.set_size(Some(layout_w), Some(line_h * 1.5));
+        let layout_h = if wrap {
+            (clip_y1 - y).max(line_h * 1.5)
+        } else {
+            line_h * 1.5
+        };
+        buf.set_size(Some(layout_w), Some(layout_h));
         buf.set_text(
             text,
             &Attrs::new()
@@ -1657,6 +1737,372 @@ mod win32_impl {
         hit_ask: Option<BoxF>,
         hit_input: Option<BoxF>,
         hit_recents: Vec<(BoxF, String)>,
+        hit_confirm_allow: Option<BoxF>,
+        hit_confirm_deny: Option<BoxF>,
+        hit_new_session: Option<BoxF>,
+        hit_reply: Option<BoxF>,
+    }
+
+    /// Render the frameless title-bar-less confirmation card (matching Screenshot 2)
+    /// directly beneath (or above when near the bottom edge) the Orb or Pill.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_confirm_card(
+        pix: &mut Pixmap,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        confirm: &SurfaceConfirm,
+        anchor_x: f32,
+        anchor_y: f32,
+        anchor_w: f32,
+        anchor_h: f32,
+        expand_up: bool,
+        canvas_w: f32,
+        canvas_h: f32,
+        s: f32,
+        dark: bool,
+        hits: &mut SurfaceHitRects,
+    ) {
+        let card_w = (256.0 * s).min(canvas_w - 16.0 * s);
+        let pad_x = 16.0 * s;
+        let pad_y = 14.0 * s;
+        let inner_w = card_w - pad_x * 2.0;
+
+        // Estimate wrapped reason height cleanly.
+        let reason_lines = if confirm.reason.is_empty() {
+            0
+        } else {
+            let approx_w = measure_text(fonts, &confirm.reason, 11.2 * s, Weight::NORMAL);
+            ((approx_w / inner_w).ceil() as usize).clamp(1, 3)
+        };
+        let title_h = 20.0 * s;
+        let reason_h = if reason_lines > 0 {
+            reason_lines as f32 * 15.5 * s + 6.0 * s
+        } else {
+            0.0
+        };
+        let btn_h = 34.0 * s;
+        let foot_h = 18.0 * s;
+        let card_h = pad_y + title_h + 4.0 * s + reason_h + 10.0 * s + btn_h + 8.0 * s + foot_h + 8.0 * s;
+
+        let cx = (anchor_x + (anchor_w - card_w) * 0.5)
+            .clamp(8.0 * s, (canvas_w - card_w - 8.0 * s).max(8.0 * s));
+        let gap = 8.0 * s;
+        let cy = if expand_up {
+            (anchor_y - gap - card_h).max(4.0 * s)
+        } else {
+            (anchor_y + anchor_h + gap).min((canvas_h - card_h - 4.0 * s).max(4.0 * s))
+        };
+        let radius = 20.0 * s;
+
+        // Subtle soft shadow
+        if let Some(sp) = rounded_path(cx, cy + 3.0 * s, card_w, card_h, radius) {
+            let mut p = Paint::default();
+            p.set_color(rgba(0, 0, 0, if dark { 115 } else { 42 }));
+            p.anti_alias = true;
+            pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
+        }
+        // Pure matte black (dark) or crisp white (light) card body
+        if let Some(body) = rounded_path(cx, cy, card_w, card_h, radius) {
+            let mut fp = Paint::default();
+            fp.set_color(if dark {
+                rgba(0x00, 0x00, 0x00, 0xf8)
+            } else {
+                rgba(0xff, 0xff, 0xff, 0xfa)
+            });
+            fp.anti_alias = true;
+            pix.fill_path(&body, &fp, FillRule::Winding, Transform::identity(), None);
+            let mut ep = Paint::default();
+            ep.set_color(if dark {
+                rgba(0xff, 0xff, 0xff, 0x24)
+            } else {
+                rgba(0x0f, 0x17, 0x2a, 0x1c)
+            });
+            ep.anti_alias = true;
+            pix.stroke_path(
+                &body,
+                &ep,
+                &Stroke {
+                    width: 1.0 * s,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let title_col = if dark {
+            Color::rgb(0xff, 0xff, 0xff)
+        } else {
+            Color::rgb(0x0f, 0x17, 0x2a)
+        };
+        let muted_col = if dark {
+            Color::rgb(0xa1, 0xa1, 0xaa)
+        } else {
+            Color::rgb(0x47, 0x55, 0x69)
+        };
+        let foot_col = if dark {
+            Color::rgb(0x71, 0x71, 0x7a)
+        } else {
+            Color::rgb(0x64, 0x74, 0x8b)
+        };
+
+        let mut ty = cy + pad_y;
+        draw_text(
+            pix,
+            fonts,
+            swash,
+            &confirm.title,
+            cx + pad_x,
+            ty,
+            inner_w,
+            13.5 * s,
+            Weight::BOLD,
+            title_col,
+        );
+        ty += title_h + 4.0 * s;
+
+        if !confirm.reason.is_empty() {
+            draw_text_wrapped(
+                pix,
+                fonts,
+                swash,
+                &confirm.reason,
+                cx + pad_x,
+                ty,
+                inner_w,
+                reason_h.max(18.0 * s),
+                11.2 * s,
+                Weight::NORMAL,
+                muted_col,
+            );
+            ty += reason_h;
+        }
+        ty += 8.0 * s;
+
+        // Buttons: Deny (dark gray) + Allow (bright blue #0A84FF) side by side.
+        if confirm.password_refused {
+            let bw = inner_w;
+            fill_round_rect(
+                pix,
+                cx + pad_x,
+                ty,
+                bw,
+                btn_h,
+                btn_h * 0.5,
+                if dark {
+                    rgba(0x27, 0x27, 0x2a, 0xff)
+                } else {
+                    rgba(0xe2, 0xe8, 0xf0, 0xff)
+                },
+                None,
+            );
+            let lw = measure_text(fonts, "Close", 12.0 * s, Weight::SEMIBOLD);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "Close",
+                cx + pad_x + (bw - lw) * 0.5,
+                ty + (btn_h - 12.0 * s * 1.32) * 0.5,
+                bw,
+                12.0 * s,
+                Weight::SEMIBOLD,
+                title_col,
+            );
+            hits.hit_confirm_deny = Some(BoxF {
+                x: cx + pad_x,
+                y: ty,
+                w: bw,
+                h: btn_h,
+            });
+        } else {
+            let gap_b = 10.0 * s;
+            let bw = (inner_w - gap_b) * 0.5;
+            let deny_x = cx + pad_x;
+            let allow_x = deny_x + bw + gap_b;
+
+            fill_round_rect(
+                pix,
+                deny_x,
+                ty,
+                bw,
+                btn_h,
+                btn_h * 0.5,
+                if dark {
+                    rgba(0x26, 0x26, 0x29, 0xff)
+                } else {
+                    rgba(0xe5, 0xe7, 0xeb, 0xff)
+                },
+                None,
+            );
+            let dw = measure_text(fonts, "Deny", 12.0 * s, Weight::SEMIBOLD);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "Deny",
+                deny_x + (bw - dw) * 0.5,
+                ty + (btn_h - 12.0 * s * 1.32) * 0.5,
+                bw,
+                12.0 * s,
+                Weight::SEMIBOLD,
+                title_col,
+            );
+            hits.hit_confirm_deny = Some(BoxF {
+                x: deny_x,
+                y: ty,
+                w: bw,
+                h: btn_h,
+            });
+
+            fill_round_rect(
+                pix,
+                allow_x,
+                ty,
+                bw,
+                btn_h,
+                btn_h * 0.5,
+                rgba(0x0a, 0x84, 0xff, 0xff),
+                None,
+            );
+            let aw = measure_text(fonts, "Allow", 12.0 * s, Weight::SEMIBOLD);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "Allow",
+                allow_x + (bw - aw) * 0.5,
+                ty + (btn_h - 12.0 * s * 1.32) * 0.5,
+                bw,
+                12.0 * s,
+                Weight::SEMIBOLD,
+                Color::rgb(0xff, 0xff, 0xff),
+            );
+            hits.hit_confirm_allow = Some(BoxF {
+                x: allow_x,
+                y: ty,
+                w: bw,
+                h: btn_h,
+            });
+        }
+
+        ty += btn_h + 9.0 * s;
+        let footer = if confirm.password_refused {
+            "Type passwords yourself for safety."
+        } else {
+            &format!("Esc denies · Closes in {}s", confirm.remaining_seconds)
+        };
+        let fw = measure_text(fonts, footer, 9.6 * s, Weight::NORMAL);
+        draw_text(
+            pix,
+            fonts,
+            swash,
+            footer,
+            cx + (card_w - fw) * 0.5,
+            ty,
+            card_w - 16.0 * s,
+            9.6 * s,
+            Weight::NORMAL,
+            foot_col,
+        );
+    }
+
+    /// Render the sleek rounded reply bubble beneath the Pill (matching Screenshot 3)
+    /// when voice reply is turned off (or for text-only replies).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_reply_bubble(
+        pix: &mut Pixmap,
+        fonts: &mut FontSystem,
+        swash: &mut SwashCache,
+        text: &str,
+        anchor_x: f32,
+        anchor_y: f32,
+        anchor_w: f32,
+        anchor_h: f32,
+        expand_up: bool,
+        canvas_w: f32,
+        canvas_h: f32,
+        s: f32,
+        dark: bool,
+        hits: &mut SurfaceHitRects,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let card_w = anchor_w.max(260.0 * s).min(canvas_w - 16.0 * s);
+        let pad_x = 16.0 * s;
+        let pad_y = 12.0 * s;
+        let inner_w = card_w - pad_x * 2.0;
+        let text_w = measure_text(fonts, trimmed, 12.5 * s, Weight::SEMIBOLD);
+        let lines = ((text_w / inner_w).ceil() as usize).clamp(1, 5);
+        let card_h = (pad_y * 2.0 + lines as f32 * 18.0 * s).clamp(44.0 * s, 118.0 * s);
+        let rx = anchor_x.clamp(8.0 * s, (canvas_w - card_w - 8.0 * s).max(8.0 * s));
+        let gap = 8.0 * s;
+        let ry = if expand_up {
+            (anchor_y - gap - card_h).max(4.0 * s)
+        } else {
+            (anchor_y + anchor_h + gap).min((canvas_h - card_h - 4.0 * s).max(4.0 * s))
+        };
+        let radius = 16.0 * s;
+
+        if let Some(sp) = rounded_path(rx, ry + 3.0 * s, card_w, card_h, radius) {
+            let mut p = Paint::default();
+            p.set_color(rgba(0, 0, 0, if dark { 110 } else { 36 }));
+            p.anti_alias = true;
+            pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(body) = rounded_path(rx, ry, card_w, card_h, radius) {
+            let mut fp = Paint::default();
+            fp.set_color(if dark {
+                rgba(0x00, 0x00, 0x00, 0xf8)
+            } else {
+                rgba(0xff, 0xff, 0xff, 0xfa)
+            });
+            fp.anti_alias = true;
+            pix.fill_path(&body, &fp, FillRule::Winding, Transform::identity(), None);
+            let mut ep = Paint::default();
+            ep.set_color(if dark {
+                rgba(0xff, 0xff, 0xff, 0x2a)
+            } else {
+                rgba(0x0f, 0x17, 0x2a, 0x1c)
+            });
+            ep.anti_alias = true;
+            pix.stroke_path(
+                &body,
+                &ep,
+                &Stroke {
+                    width: 1.0 * s,
+                    ..Default::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+        let fg = if dark {
+            Color::rgb(0xff, 0xff, 0xff)
+        } else {
+            Color::rgb(0x0f, 0x17, 0x2a)
+        };
+        draw_text_wrapped(
+            pix,
+            fonts,
+            swash,
+            trimmed,
+            rx + pad_x,
+            ry + pad_y,
+            inner_w,
+            (card_h - pad_y * 2.0).max(18.0 * s),
+            12.5 * s,
+            Weight::SEMIBOLD,
+            fg,
+        );
+        hits.hit_reply = Some(BoxF {
+            x: rx,
+            y: ry,
+            w: card_w,
+            h: card_h,
+        });
     }
 
     struct RenderInput<'a> {
@@ -1681,6 +2127,9 @@ mod win32_impl {
         status_title: &'a str,
         status_detail: &'a str,
         recents: &'a [SurfaceRecent],
+        session_label: &'a str,
+        confirm: Option<&'a SurfaceConfirm>,
+        reply_text: Option<&'a str>,
         orb_time: f32,
     }
 
@@ -1694,11 +2143,12 @@ mod win32_impl {
         let mut hits = SurfaceHitRects::default();
         pix.fill(tiny_skia::Color::TRANSPARENT);
 
-        let has_status = !matches!(inp.state, SurfaceState::Idle | SurfaceState::Typing);
+        let has_status = !matches!(inp.state, SurfaceState::Idle | SurfaceState::Typing)
+            && !(inp.state == SurfaceState::WaitingConfirmation && inp.confirm.is_some());
         let large_status = matches!(
             inp.state,
             SurfaceState::Failed | SurfaceState::WaitingConfirmation
-        );
+        ) && has_status;
         let status_h = if large_status {
             64.0
         } else if has_status {
@@ -1796,6 +2246,24 @@ mod win32_impl {
                 rgba(0xff, 0xff, 0xff, 0xff),
             );
             hits.hit_orb_mic = Some(BoxF { x: mx, y: my, w: msz, h: msz });
+            if let Some(conf) = inp.confirm {
+                draw_confirm_card(
+                    pix,
+                    fonts,
+                    swash,
+                    conf,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    inp.expand_up,
+                    CANVAS_W * s,
+                    CANVAS_H * s,
+                    s,
+                    inp.dark,
+                    &mut hits,
+                );
+            }
             return hits;
         }
 
@@ -1899,7 +2367,7 @@ mod win32_impl {
                     w: badge_sz,
                     h: badge_sz,
                 });
-                let hk = "Ctrl+Alt+Space";
+                let hk = "Alt+A";
                 let hk_sz = 9.5 * s;
                 let hk_w = measure_text(fonts, hk, hk_sz, Weight::MEDIUM);
                 let chip_w = hk_w + 14.0 * s;
@@ -1952,6 +2420,41 @@ mod win32_impl {
                     w: (chip_x - label_x).max(40.0 * s),
                     h: top_h,
                 });
+                if let Some(conf) = inp.confirm {
+                    draw_confirm_card(
+                        pix,
+                        fonts,
+                        swash,
+                        conf,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        inp.expand_up,
+                        CANVAS_W * s,
+                        CANVAS_H * s,
+                        s,
+                        inp.dark,
+                        &mut hits,
+                    );
+                } else if let Some(reply) = inp.reply_text {
+                    draw_reply_bubble(
+                        pix,
+                        fonts,
+                        swash,
+                        reply,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        inp.expand_up,
+                        CANVAS_W * s,
+                        CANVAS_H * s,
+                        s,
+                        inp.dark,
+                        &mut hits,
+                    );
+                }
                 return hits;
             }
             if is_listening_or_active && inp.status_detail.is_empty() && inp.state != SurfaceState::Paused {
@@ -2024,6 +2527,41 @@ mod win32_impl {
                     w: (stop_x - label_x).max(40.0 * s),
                     h: top_h,
                 });
+                if let Some(conf) = inp.confirm {
+                    draw_confirm_card(
+                        pix,
+                        fonts,
+                        swash,
+                        conf,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        inp.expand_up,
+                        CANVAS_W * s,
+                        CANVAS_H * s,
+                        s,
+                        inp.dark,
+                        &mut hits,
+                    );
+                } else if let Some(reply) = inp.reply_text {
+                    draw_reply_bubble(
+                        pix,
+                        fonts,
+                        swash,
+                        reply,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        inp.expand_up,
+                        CANVAS_W * s,
+                        CANVAS_H * s,
+                        s,
+                        inp.dark,
+                        &mut hits,
+                    );
+                }
                 return hits;
             }
         }
@@ -2128,8 +2666,8 @@ mod win32_impl {
 
         // Sleek model capsule chip (only when Pill is idle/empty typing so input stays roomy)
         if !show_stop && inp.text.is_empty() && !inp.model_label.is_empty() {
-            let label = if inp.model_label.chars().count() > 14 {
-                inp.model_label.chars().take(13).collect::<String>() + "…"
+            let label = if inp.model_label.chars().count() > 18 {
+                inp.model_label.chars().take(17).collect::<String>() + "…"
             } else {
                 inp.model_label.to_string()
             };
@@ -2483,8 +3021,73 @@ mod win32_impl {
                 );
             }
 
+            // Compact session bar inside Panel (+ New session with isolated context)
+            let mut ry = py + qs_h + 8.0 * s;
+            let ses_h = 30.0 * s;
+            fill_round_rect(
+                pix,
+                px,
+                ry,
+                pw,
+                ses_h,
+                10.0 * s,
+                pal.card_bg,
+                Some((pal.card_border, 0.85 * s)),
+            );
+            let ses_lbl = if inp.session_label.trim().is_empty() {
+                "Session 1"
+            } else {
+                inp.session_label.trim()
+            };
+            let nb_w = 56.0 * s;
+            let nb_h = 22.0 * s;
+            let nb_x = px + pw - 5.0 * s - nb_w;
+            let nb_y = ry + (ses_h - nb_h) * 0.5;
+            draw_dot(pix, px + 11.0 * s, ry + ses_h * 0.5, 2.8 * s, rgba(0x0a, 0x84, 0xff, 0xff));
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                ses_lbl,
+                px + 20.0 * s,
+                ry + (ses_h - 10.8 * s * 1.32) * 0.5,
+                (nb_x - px - 26.0 * s).max(40.0 * s),
+                10.8 * s,
+                Weight::SEMIBOLD,
+                pal.fg_primary,
+            );
+            fill_round_rect(
+                pix,
+                nb_x,
+                nb_y,
+                nb_w,
+                nb_h,
+                nb_h * 0.5,
+                rgba(0x0a, 0x84, 0xff, 0xff),
+                None,
+            );
+            let ntw = measure_text(fonts, "+ New", 10.0 * s, Weight::SEMIBOLD);
+            draw_text(
+                pix,
+                fonts,
+                swash,
+                "+ New",
+                nb_x + (nb_w - ntw) * 0.5,
+                nb_y + (nb_h - 10.0 * s * 1.32) * 0.5,
+                nb_w,
+                10.0 * s,
+                Weight::SEMIBOLD,
+                Color::rgb(0xff, 0xff, 0xff),
+            );
+            hits.hit_new_session = Some(BoxF {
+                x: nb_x,
+                y: nb_y,
+                w: nb_w,
+                h: nb_h,
+            });
+
             // Recent requests list
-            let mut ry = py + qs_h + 14.0 * s;
+            ry += ses_h + 10.0 * s;
             draw_text(
                 pix,
                 fonts,
@@ -2523,7 +3126,7 @@ mod win32_impl {
                     pal.fg_muted,
                 );
             } else {
-                for item in inp.recents.iter().take(4) {
+                for item in inp.recents.iter().take(3) {
                     let rh = 42.0 * s;
                     if ry + rh > by + bh - 34.0 * s {
                         break;
@@ -2624,7 +3227,7 @@ mod win32_impl {
                 0.85 * s,
                 pal.divider,
             );
-            let hint = "Drag to move · Esc shrinks · Ctrl+Alt+S stops";
+            let hint = "Drag to move · Esc shrinks · Alt+S stops";
             let hw = measure_text(fonts, hint, 9.8 * s, Weight::NORMAL);
             draw_text(
                 pix,
@@ -2637,6 +3240,45 @@ mod win32_impl {
                 9.8 * s,
                 Weight::NORMAL,
                 pal.fg_muted,
+            );
+        }
+
+        // Draw floating confirm card (or reply bubble when voice reply is off) beneath Pill/Orb.
+        if let Some(conf) = inp.confirm {
+            draw_confirm_card(
+                pix,
+                fonts,
+                swash,
+                conf,
+                bx,
+                by,
+                bw,
+                bh,
+                inp.expand_up,
+                CANVAS_W * s,
+                CANVAS_H * s,
+                s,
+                inp.dark,
+                &mut hits,
+            );
+        } else if inp.form == SurfaceForm::Pill
+            && let Some(reply) = inp.reply_text
+        {
+            draw_reply_bubble(
+                pix,
+                fonts,
+                swash,
+                reply,
+                bx,
+                by,
+                bw,
+                bh,
+                inp.expand_up,
+                CANVAS_W * s,
+                CANVAS_H * s,
+                s,
+                inp.dark,
+                &mut hits,
             );
         }
 
@@ -2780,6 +3422,9 @@ mod win32_impl {
                 status_title: &self.status_title,
                 status_detail: &self.status_detail,
                 recents: &self.recents,
+                session_label: &self.session_label,
+                confirm: self.confirm.as_ref(),
+                reply_text: self.reply_text.as_deref(),
                 orb_time: if animations_enabled() {
                     self.orb_epoch.elapsed().as_secs_f32()
                 } else {
@@ -2798,6 +3443,10 @@ mod win32_impl {
             self.hit_ask = hits.hit_ask;
             self.hit_input = hits.hit_input;
             self.hit_recents = hits.hit_recents;
+            self.hit_confirm_allow = hits.hit_confirm_allow;
+            self.hit_confirm_deny = hits.hit_confirm_deny;
+            self.hit_new_session = hits.hit_new_session;
+            self.hit_reply = hits.hit_reply;
 
             if !self.animating {
                 let tag = match self.form {
@@ -2883,6 +3532,7 @@ mod win32_impl {
                 return;
             }
             self.history.push(&trimmed);
+            self.reply_text = None;
             let _ = self.events.send(SurfaceEvent::Submit {
                 text: trimmed,
                 target_hwnd: self.target_hwnd,
@@ -3009,6 +3659,22 @@ mod win32_impl {
                         st.render_and_present();
                     }
                 }
+                SurfaceCmd::SetSessionLabel(lbl) => {
+                    st.session_label = lbl;
+                    st.render_and_present();
+                }
+                SurfaceCmd::SetConfirm(conf) => {
+                    st.confirm = conf;
+                    st.render_and_present();
+                }
+                SurfaceCmd::SetReply(reply) => {
+                    st.reply_text = reply.filter(|s| !s.trim().is_empty());
+                    if st.reply_text.is_some() && st.form == SurfaceForm::Orb {
+                        st.set_form(SurfaceForm::Pill);
+                    } else {
+                        st.render_and_present();
+                    }
+                }
                 SurfaceCmd::Quit => unsafe {
                     PostQuitMessage(0);
                 },
@@ -3108,6 +3774,24 @@ mod win32_impl {
                 let lx = (lp as i16) as f32;
                 let ly = ((lp >> 16) as i16) as f32;
                 with_state(|st| {
+                    if st.hit_confirm_allow.is_some_and(|b| b.contains(lx, ly)) {
+                        let _ = st.events.send(SurfaceEvent::ConfirmAllow);
+                        return;
+                    }
+                    if st.hit_confirm_deny.is_some_and(|b| b.contains(lx, ly)) {
+                        let _ = st.events.send(SurfaceEvent::ConfirmDeny);
+                        return;
+                    }
+                    if st.hit_new_session.is_some_and(|b| b.contains(lx, ly)) {
+                        let _ = st.events.send(SurfaceEvent::NewSession);
+                        return;
+                    }
+                    if st.hit_reply.is_some_and(|b| b.contains(lx, ly)) {
+                        st.reply_text = None;
+                        let _ = st.events.send(SurfaceEvent::DismissReply);
+                        st.render_and_present();
+                        return;
+                    }
                     if st.hit_orb_mic.is_some_and(|b| b.contains(lx, ly))
                         || st.hit_pill_mic.is_some_and(|b| b.contains(lx, ly))
                     {
@@ -3215,7 +3899,9 @@ mod win32_impl {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
                     match wp as u16 {
                         VK_ESCAPE => {
-                            if matches!(
+                            if st.confirm.is_some() {
+                                let _ = st.events.send(SurfaceEvent::ConfirmDeny);
+                            } else if matches!(
                                 st.state,
                                 SurfaceState::Planning
                                     | SurfaceState::Acting
@@ -3225,6 +3911,7 @@ mod win32_impl {
                             ) {
                                 let _ = st.events.send(SurfaceEvent::Stop);
                             } else {
+                                st.reply_text = None;
                                 st.step_back();
                             }
                         }
@@ -3238,6 +3925,7 @@ mod win32_impl {
                                 let b1 = char_to_byte(&st.text, st.caret);
                                 st.text.replace_range(b0..b1, "");
                                 st.caret -= 1;
+                                st.history.reset_cursor();
                                 st.caret_visible = true;
                                 st.render_and_present();
                             }
@@ -3247,6 +3935,7 @@ mod win32_impl {
                                 let b0 = char_to_byte(&st.text, st.caret);
                                 let b1 = char_to_byte(&st.text, st.caret + 1);
                                 st.text.replace_range(b0..b1, "");
+                                st.history.reset_cursor();
                                 st.caret_visible = true;
                                 st.render_and_present();
                             }
@@ -3296,13 +3985,16 @@ mod win32_impl {
                                 let bi = char_to_byte(&st.text, st.caret);
                                 st.text.insert_str(bi, &paste);
                                 st.caret += paste.chars().count();
+                                st.history.reset_cursor();
                                 st.caret_visible = true;
                                 st.render_and_present();
                             }
                         }
                         b if ctrl && b == b'A' as u16 => {
-                            st.text.clear();
-                            st.caret = 0;
+                            // Selection range is not yet supported in the layered Pill input.
+                            // Never wipe the user's typed text on Ctrl+A.
+                            st.caret = st.text.chars().count();
+                            st.caret_visible = true;
                             st.render_and_present();
                         }
                         _ => {}
@@ -3325,6 +4017,7 @@ mod win32_impl {
                         let bi = char_to_byte(&st.text, st.caret);
                         st.text.insert(bi, c);
                         st.caret += 1;
+                        st.history.reset_cursor();
                         st.caret_visible = true;
                         if matches!(
                             st.state,
@@ -3448,6 +4141,9 @@ mod win32_impl {
                     target_hwnd: None,
                     target_title: String::new(),
                     recents: init.recents,
+                    session_label: init.session_label,
+                    confirm: None,
+                    reply_text: None,
                     morph: 0.0,
                     morph_from: 0.0,
                     morph_to: 0.0,
@@ -3484,6 +4180,10 @@ mod win32_impl {
                     hit_ask: None,
                     hit_input: None,
                     hit_recents: Vec::new(),
+                    hit_confirm_allow: None,
+                    hit_confirm_deny: None,
+                    hit_new_session: None,
+                    hit_reply: None,
                 };
                 inner.render_and_present();
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -3599,6 +4299,9 @@ mod win32_impl {
                     status_title: st_title,
                     status_detail: st_detail,
                     recents: &recents,
+                    session_label: "Session 1",
+                    confirm: None,
+                    reply_text: None,
                     orb_time,
                 };
                 let hits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &inp);
@@ -3628,9 +4331,80 @@ mod win32_impl {
                 }
                 save_preview(&pix, name, dark);
             }
+
+            // Preview 1: frameless confirmation card beneath Orb (matching Screenshot 2)
+            let sample_confirm = SurfaceConfirm {
+                title: "Press Ctrl+W?".into(),
+                reason: "This closes the active tab or window.".into(),
+                password_refused: false,
+                remaining_seconds: 28,
+            };
+            let conf_inp = RenderInput {
+                s,
+                orb_lx: (CANVAS_W - ORB_SIZE) * 0.5 * s,
+                orb_ly: PAD * s,
+                expand_left: false,
+                expand_up: false,
+                morph: 0.0,
+                form: SurfaceForm::Orb,
+                state: SurfaceState::WaitingConfirmation,
+                dark: true,
+                full_mode: false,
+                mic_state: MicState::Asking,
+                hovered: false,
+                focused: false,
+                caret_visible: false,
+                caret: 0,
+                text: "",
+                model_label: "gemini-live-1",
+                model_is_local: false,
+                status_title: "Ask",
+                status_detail: "",
+                recents: &recents,
+                session_label: "Session 1",
+                confirm: Some(&sample_confirm),
+                reply_text: None,
+                orb_time: 0.4,
+            };
+            let chits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &conf_inp);
+            assert!(chits.hit_confirm_allow.is_some());
+            assert!(chits.hit_confirm_deny.is_some());
+            save_preview(&pix, "orb_confirm_dark", true);
+
+            // Preview 2: reply bubble beneath Pill when voice reply is off (matching Screenshot 3)
+            let reply_inp = RenderInput {
+                s,
+                orb_lx: PAD * s,
+                orb_ly: PAD * s,
+                expand_left: false,
+                expand_up: false,
+                morph: 1.0,
+                form: SurfaceForm::Pill,
+                state: SurfaceState::Idle,
+                dark: true,
+                full_mode: false,
+                mic_state: MicState::Off,
+                hovered: false,
+                focused: false,
+                caret_visible: false,
+                caret: 0,
+                text: "",
+                model_label: "gemini-live-1",
+                model_is_local: false,
+                status_title: "Ready",
+                status_detail: "",
+                recents: &recents,
+                session_label: "Session 1",
+                confirm: None,
+                reply_text: Some("What should I call it, and what should it do?"),
+                orb_time: 0.0,
+            };
+            let rhits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &reply_inp);
+            assert!(rhits.hit_reply.is_some());
+            save_preview(&pix, "pill_reply_dark", true);
         }
     }
 }
 
 #[cfg(windows)]
-pub use win32_impl::{SurfaceEvent, SurfaceHandle, SurfaceInit, SurfaceRecent, spawn_surface};
+pub use win32_impl::{SurfaceConfirm, SurfaceEvent, SurfaceHandle, SurfaceInit, SurfaceRecent, spawn_surface};

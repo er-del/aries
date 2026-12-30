@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use super::{
     ModelError, ProfileConfig,
     chat::Reply,
+    reasoning_policy,
     transport::{Transport, invalid_response},
 };
 
@@ -44,6 +45,40 @@ pub(in crate::models) fn thinking_budget(
     Ok(Some(budget))
 }
 
+/// Optional per-turn reasoning policy inputs for [`request_with_policy`].
+#[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
+pub(in crate::models) struct RequestPolicy<'a> {
+    pub effort: Option<&'a str>,
+    pub user_request: &'a str,
+    pub look: usize,
+    pub forced_auto_tool_choice: bool,
+    pub server_web_search: bool,
+    pub per_message_effort: bool,
+}
+
+fn attach_tools(body: &mut Value, declarations: Vec<Value>, breakpoint: bool) {
+    body["tools"] = Value::Array(
+        declarations
+            .into_iter()
+            .map(|tool| {
+                json!({
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "input_schema": tool["parameters"],
+                })
+            })
+            .collect(),
+    );
+    if breakpoint
+        && let Some(tool) = body["tools"]
+            .as_array_mut()
+            .and_then(|tools| tools.last_mut())
+    {
+        tool["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
 pub(super) fn request(
     transport: &Transport,
     mut body: Value,
@@ -55,17 +90,82 @@ pub(super) fn request(
     if let Some(budget) = thinking_budget {
         body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
     }
-    body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
-        "name":tool["name"], "description":tool["description"], "input_schema":tool["parameters"],
-    })).collect());
-    if breakpoint && let Some(tool) = body["tools"].as_array_mut().unwrap().last_mut() {
-        tool["cache_control"] = json!({"type":"ephemeral"});
-    }
+    attach_tools(&mut body, declarations, breakpoint);
     let request = transport
         .post("/messages")
         .header("anthropic-version", "2023-06-01");
-    let request = if thinking_budget.is_some() {
-        request.header("anthropic-beta", "interleaved-thinking-2025-05-14")
+    let request = if let Some(beta) =
+        reasoning_policy::anthropic_beta_header(thinking_budget.is_some(), None, false)
+    {
+        request.header("anthropic-beta", beta)
+    } else {
+        request
+    };
+    request.json(&body)
+}
+
+/// Policy-aware Messages API request builder applying [`reasoning_policy`] for
+/// adaptive thinking suppression, `max_tokens` tiers, `tool_choice: auto`, and
+/// combined `anthropic-beta` headers.
+#[allow(dead_code)]
+pub(in crate::models) fn request_with_policy(
+    transport: &Transport,
+    mut body: Value,
+    declarations: Vec<Value>,
+    profile_thinking_budget: Option<u32>,
+    breakpoint: bool,
+    policy: &RequestPolicy<'_>,
+) -> RequestBuilder {
+    let model_id = body["model"].as_str().unwrap_or_default().to_owned();
+    let effort = policy
+        .effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .unwrap_or("low");
+    let acts_at_once = reasoning_policy::acts_at_once(policy.user_request, policy.look);
+    let effective_budget = reasoning_policy::effective_thinking_budget(
+        profile_thinking_budget,
+        policy.user_request,
+        policy.look,
+    );
+    let thinking_possible = effective_budget.is_some()
+        || (reasoning_policy::thinks_by_itself(&model_id) && !acts_at_once)
+        || reasoning_policy::effort_allows_thinking(effort);
+    let max_tokens = reasoning_policy::anthropic_max_tokens(effort, thinking_possible);
+    let max_tokens =
+        effective_budget.map_or(max_tokens, |budget| max_tokens.max(budget.saturating_add(4096)));
+    body["max_tokens"] = json!(max_tokens);
+    if let Some(budget) = effective_budget {
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    }
+    attach_tools(&mut body, declarations, breakpoint);
+    if body["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+        && body.get("tool_choice").is_none()
+        && reasoning_policy::should_use_auto_tool_choice(
+            &model_id,
+            effort,
+            policy.forced_auto_tool_choice,
+            policy.server_web_search,
+            acts_at_once,
+        )
+    {
+        body["tool_choice"] = json!({"type": "auto"});
+    }
+    let has_marker = reasoning_policy::has_per_message_effort_marker(&body);
+    let request = transport
+        .post("/messages")
+        .header("anthropic-version", "2023-06-01");
+    let request = if policy.per_message_effort || has_marker {
+        reasoning_policy::apply_per_message_effort_header(
+            request,
+            &model_id,
+            effort,
+            effective_budget.is_some(),
+        )
+    } else if let Some(beta) =
+        reasoning_policy::anthropic_beta_header(effective_budget.is_some(), None, false)
+    {
+        request.header("anthropic-beta", beta)
     } else {
         request
     };
@@ -311,4 +411,78 @@ async fn replay_preserves_signed_thinking_and_the_tool_breakpoint() {
     assert_eq!(body["messages"][0]["content"], "first");
     assert_eq!(body["messages"][1]["content"][0], thinking);
     assert_eq!(body["messages"][2]["content"][1]["type"], "image");
+}
+
+#[test]
+fn request_with_policy_suppresses_thinking_on_plain_early_turn() {
+    let transport =
+        Transport::new("https://api.anthropic.com/v1", Some("sk-test"), "x-api-key").unwrap();
+    let body = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [{"role": "user", "content": "open notepad"}]
+    });
+    let tools = vec![json!({
+        "name": "action_block",
+        "description": "Run steps",
+        "parameters": {"type": "object"}
+    })];
+    let policy = RequestPolicy {
+        effort: Some("low"),
+        user_request: "open notepad",
+        look: 1,
+        ..RequestPolicy::default()
+    };
+    let req = request_with_policy(&transport, body, tools, Some(1024), true, &policy)
+        .build()
+        .unwrap();
+    assert_eq!(req.headers().get("anthropic-version").unwrap(), "2023-06-01");
+    assert!(req.headers().get("anthropic-beta").is_none());
+    let payload: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(payload["max_tokens"], 4096);
+    assert!(payload.get("thinking").is_none());
+    assert!(payload.get("tool_choice").is_none());
+    assert_eq!(
+        payload["tools"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[test]
+fn request_with_policy_combines_beta_headers_and_sets_auto_tool_choice() {
+    let transport =
+        Transport::new("https://api.anthropic.com/v1", Some("sk-test"), "x-api-key").unwrap();
+    let long_request = vec!["word"; reasoning_policy::PLAIN_WORDS + 1].join(" ");
+    let body = json!({
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": long_request}]
+    });
+    let tools = vec![json!({
+        "name": "action_block",
+        "description": "Run steps",
+        "parameters": {"type": "object"}
+    })];
+    let policy = RequestPolicy {
+        effort: Some("max"),
+        user_request: &long_request,
+        look: 1,
+        per_message_effort: true,
+        ..RequestPolicy::default()
+    };
+    let req = request_with_policy(&transport, body, tools, Some(8192), false, &policy)
+        .build()
+        .unwrap();
+    let betas: Vec<_> = req.headers().get_all("anthropic-beta").iter().collect();
+    assert_eq!(betas.len(), 1);
+    assert_eq!(
+        betas[0].to_str().unwrap(),
+        format!(
+            "{},{}",
+            reasoning_policy::INTERLEAVED_THINKING_BETA,
+            reasoning_policy::PER_MESSAGE_EFFORT_BETA
+        )
+    );
+    let payload: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+    assert_eq!(payload["max_tokens"], 32000);
+    assert_eq!(payload["thinking"]["budget_tokens"], 8192);
+    assert_eq!(payload["tool_choice"]["type"], "auto");
 }

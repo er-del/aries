@@ -605,3 +605,33 @@ WM_CLOSE reopen note (Phase 5 Live QA): raw external ShowWindow after WM_CLOSE l
 - Live GUI inspection of the new `Provider Usage` card, live ChatGPT SIWC sign-in end-to-end, and live multi-step task testing against the newly built binary have not yet been run on the user's real desktop.
 - Note: `reference/` was not committed or modified.
 - **Next step:** Launch `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe ui` (stopping any older `aries.exe` from `C:\Users\Lenovo\Desktop\Aries\target\release\`) to verify synced `gpt-6-luna` display, the quota card, and smoother autonomous tasks.
+
+## Master Audit, Reference Comparisons & Phase 1 Fixes — DONE (`2026-12-30`)
+
+### Done
+- **6-worker read-only audit & reference comparisons (`benson`, `DeskDive`, `freefall`):** Master 5-phase plan written to [2026-12-29-aries-master-fix-and-reference-plan.md](docs/superpowers/plans/2026-12-29-aries-master-fix-and-reference-plan.md).
+- **Phase 1A — OpenAI SIWC login fixes ([siwc_auth.rs](src/models/siwc_auth.rs), [siwc_responses.rs](src/models/brain/siwc_responses.rs), [setup_wizard.slint](ui/setup_wizard.slint), [app.rs](src/ui/app.rs)):**
+  - Fixed `pending_client_id` poisoning: initial dynamic-reg `invalid_grant` performs 1 bounded `302` retry (no `agent_name_hint`, fresh `state`/`nonce`/PKCE); unverified `pending_client_id` failing with `invalid_grant`/`invalid_client` is now cleared (also inside `finish_with_callback_inner`), matching Benson `ChatGPTOAuth.swift`.
+  - Added unique temp file + `sync_all()` in `SiwcRegistry::save`, `ID_TOKEN_CLOCK_SKEW_SECS = 60`, strict RFC-3986 `%20` authorize encoding, literal-`+`-safe callback decoding + optional `iss` check, `jwk.alg` check + ES256 `=` trim, keeping valid unexpired tokens on transient refresh errors, static revoke fallback + `access_token` fallback in `sign_out`, and full `req_id` logging (removed 120-char truncation).
+  - Buffered raw SSE bytes before UTF-8 decoding in `siwc_responses.rs`, preserved real error status codes, handled `subscription_sharing_workplace_individual_usage_limit_exceeded`, filtered `supported_in_api != false`, added 1 forced-refresh retry on HTTP `401`, and gated test-only `consume_sse_chunk` behind `#[cfg(test)]`.
+  - Added `"New account"` (`siwc-reset-registration`) button and handler to `SetupWizardWindow`, prevented `toggle_use_chatgpt_plan` from persisting nonexistent `active_provider = "chatgpt"`, and restricted `validate_browser_url` to `https://` (or loopback `http://127.0.0.1:`/`localhost:`) with no ASCII whitespace/controls.
+- **Phase 1B — Full session management & state sync ([sessions.rs](src/ui/sessions.rs), [main_window.slint](ui/main_window.slint), [app.rs](src/ui/app.rs)):**
+  - Wired `on_delete_session` (inline confirm-before-delete; deleting last session creates a fresh empty one), `on_rename_session` (inline `LineEdit`), and existing `clear-session` callback inside a horizontally scrollable session bar (`content-width`/`content-height`) showing turn counts and `active-session-id`.
+  - Fixed cross-session reply leak (`record_turn_for_session` using captured `session_id_ev`), `trigger_stop` wiping tray sessions (`build_quick_panel`), `apply_session_change` restoring `last_assistant_reply()` and resetting mic/pause state, `on_clear_session` stopping active tasks/confirms, and `remembers_conversation = false` purging `sessions.json`.
+  - Adapted Benson `ConversationMemory.cs` hygiene: secret redaction via `privacy_shield::redact_secrets`, line-end stripping, `saw_outside_text`, 4 MB cap, unique temp file + `sync_all()`, corrupt JSON backup (`.corrupt-<ts>`), and warning logs on save errors.
+- **Phase 1C — Immediate input/UI/caption fixes ([executor.rs](src/ui/executor.rs), [surface_win32.rs](src/ui/surface_win32.rs), [heard_line.rs](src/ui/heard_line.rs)):**
+  - Restricted single-char VK fallback (`resolve_key_vk`) strictly to `'a'..='z' | '0'..='9'` (no punctuation cast to `VK_DELETE`/`VK_SNAPSHOT`/`VK_HELP`/`VK_LEFT`).
+  - Stopped `Ctrl+A` from wiping typed Pill text, called `st.history.reset_cursor()` on text mutations, and added `draw_text_wrapped` with explicit `layout_h`/`clip_y1` for confirm reason & reply bubble.
+  - Redacted `LiveCaption` speech (`confirmed` + `uncertain`) via `privacy_shield::redact_secrets` and prepended `…` when leading words are trimmed.
+- **Attribution:** Updated [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for newly adapted Benson files (`ConversationMemory.cs`, `LiveCaption.cs`, `ChatGPTOAuth.swift`).
+
+### Verified
+- Targeted `cargo test --lib -j 2 -- models::siwc_auth:: models::brain::siwc_responses:: ui::sessions:: ui::heard_line:: ui::executor:: ui::surface_win32:: ui::app::tests` → **43 passed, 747 filtered out** (`5.08s`, exit `0`).
+- `cargo clippy --all-targets -j 2 -- -D warnings` → **No issues found** (before #24); `cargo clippy --lib -j 2 -- -D warnings` → **No issues found** (after #24).
+- `cargo build --release -j 2` → **exit `0`** (`10m 35s` incremental rebuild with #24 fixes, `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
+
+### Not done / honest caveats
+- Live OpenAI SIWC browser sign-in against `auth.openai.com` has not yet been tested end-to-end on a real ChatGPT Plus/Pro account after this rebuild (previous `siwc_trace.log` showed 11/11 `HTTP 400 invalid_grant` before this fix; note ChatGPT Free plans are ineligible for third-party SIWC).
+- Phases 2–5 of the master plan are not started (bridge token signing, `ProtectedEntry` regression fix, `hide_password_managers` + `WindowsInView`, `app_notes` sanitizer, live `LocalScheduler`, `turn_prep.rs` wiring, tray/a11y/theme fixes, dead `src/desktop/x11/` & legacy HUD cleanup).
+- Unrelated 28 tracked doc/PNG deletions, 45.4 MB untracked MP4s, OSS/marketing files, and `reference/` were intentionally left uncommitted.
+- **Next step:** Test live session delete/rename/clear and **Continue with ChatGPT** in the rebuilt binary (note: click **New account** once if a stale pending registration remains, or let the new auto-clear handle it), then start **Phase 2** in a new conversation.

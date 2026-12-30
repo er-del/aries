@@ -17,6 +17,8 @@ pub enum PanelAction {
     Pause,
     Resume,
     Stop,
+    NewSession,
+    SwitchSession(String),
     SwitchToAsk,
     ToggleMute,
     ResetSession,
@@ -43,6 +45,8 @@ pub struct QuickPanel {
     pub available_skins: Vec<SkinId>,
     pub last_trace: Option<(uuid::Uuid, u64)>,
     pub session_state: Option<SessionState>,
+    pub active_session_title: Option<String>,
+    pub sessions: Vec<(String, String, bool)>,
     pub watch: crate::daemon::WatchStatus,
 }
 

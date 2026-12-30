@@ -42,13 +42,15 @@ impl LiveCaption {
 
     pub fn set_text(&mut self, final_text: &str, interim_text: &str) {
         self.words.clear();
-        for w in final_text.split_whitespace() {
+        let redacted_final = crate::privacy_shield::redact_secrets(final_text);
+        let redacted_interim = crate::privacy_shield::redact_secrets(interim_text);
+        for w in redacted_final.split_whitespace() {
             self.words.push(CaptionWord {
                 text: w.to_owned(),
                 confident: true,
             });
         }
-        for w in interim_text.split_whitespace() {
+        for w in redacted_interim.split_whitespace() {
             self.words.push(CaptionWord {
                 text: w.to_owned(),
                 confident: false,
@@ -100,9 +102,19 @@ impl LiveCaption {
             }
         }
 
+        let mut sure_str = sure.join(" ");
+        let mut unsure_str = unsure.join(" ");
+        if start > 0 {
+            if !sure_str.is_empty() {
+                sure_str.insert(0, '…');
+            } else if !unsure_str.is_empty() {
+                unsure_str.insert(0, '…');
+            }
+        }
+
         FittedCaption {
-            sure: sure.join(" "),
-            unsure: unsure.join(" "),
+            sure: sure_str,
+            unsure: unsure_str,
             spoken,
         }
     }
@@ -129,12 +141,22 @@ mod tests {
         assert_eq!(full.spoken, "open the chrome browser now");
 
         let tight = cap.fit_chars(18);
-        assert_eq!(tight.sure, "chrome");
+        assert_eq!(tight.sure, "…chrome");
         assert_eq!(tight.unsure, "browser now");
         assert_eq!(tight.spoken, "open the chrome browser now");
 
         cap.clear();
         assert!(!cap.has_text());
         assert_eq!(cap.fit_chars(40), FittedCaption::default());
+    }
+
+    #[test]
+    fn redacts_secrets_from_live_caption() {
+        let mut cap = LiveCaption::new();
+        cap.set_text("use key sk-1234567890abcdefghijklmnop", "please");
+        assert!(!cap.spoken().contains("sk-1234567890abcdefghijklmnop"));
+        let fitted = cap.fit_chars(80);
+        assert!(!fitted.sure.contains("sk-1234567890abcdefghijklmnop"));
+        assert!(fitted.unsure.contains("please"));
     }
 }

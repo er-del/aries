@@ -12,7 +12,10 @@
 use std::{
     fmt, fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -126,6 +129,11 @@ pub struct SiwcRegistry {
     pub ext_agent_host_id: String,
     #[serde(default)]
     pub active_account_id: Option<String>,
+    /// Issued `oaiapp_...` client_id saved on callback arrival so retries after `invalid_grant`
+    /// or a closed browser tab reuse the same registration instead of creating duplicate agents.
+    /// Cleared on success, `invalid_client`, or explicit user reset (`clear_pending_registration`).
+    #[serde(default)]
+    pub pending_client_id: Option<String>,
     #[serde(default)]
     pub accounts: Vec<SiwcAccountRecord>,
 }
@@ -135,6 +143,7 @@ impl SiwcRegistry {
         Self {
             ext_agent_host_id: format!("urn:uuid:{}", Uuid::new_v4()),
             active_account_id: None,
+            pending_client_id: None,
             accounts: Vec::new(),
         }
     }
@@ -155,10 +164,18 @@ impl SiwcRegistry {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| SiwcError::Storage(e.to_string()))?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| SiwcError::Storage(e.to_string()))?;
-        fs::write(&tmp, bytes).map_err(|e| SiwcError::Storage(e.to_string()))?;
-        fs::rename(&tmp, path).map_err(|e| SiwcError::Storage(e.to_string()))
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp).map_err(|e| SiwcError::Storage(e.to_string()))?;
+            file.write_all(&bytes).map_err(|e| SiwcError::Storage(e.to_string()))?;
+            file.sync_all().map_err(|e| SiwcError::Storage(e.to_string()))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            SiwcError::Storage(e.to_string())
+        })
     }
 
     pub fn active_account(&self) -> Option<&SiwcAccountRecord> {
@@ -420,9 +437,34 @@ pub struct PendingAuth {
     pub state: String,
     pub nonce: String,
     pub code_verifier: String,
+    pub code_challenge: String,
     pub redirect_uri: String,
     pub existing_account_id: Option<String>,
     pub existing_client_id: Option<String>,
+    pub exchange_count: Arc<AtomicUsize>,
+}
+
+impl PendingAuth {
+    pub fn new(
+        state: String,
+        nonce: String,
+        code_verifier: String,
+        redirect_uri: String,
+        existing_account_id: Option<String>,
+        existing_client_id: Option<String>,
+    ) -> Self {
+        let code_challenge = pkce_challenge_s256(&code_verifier);
+        Self {
+            state,
+            nonce,
+            code_verifier,
+            code_challenge,
+            redirect_uri,
+            existing_account_id,
+            existing_client_id,
+            exchange_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
 }
 
 impl Drop for PendingAuth {
@@ -482,9 +524,49 @@ struct JwtClaims {
     exp: u64,
     #[serde(default)]
     nonce: Option<String>,
+    #[serde(default)]
+    azp: Option<String>,
     sub: String,
     #[serde(default)]
     email: Option<String>,
+}
+
+const ID_TOKEN_CLOCK_SKEW_SECS: u64 = 60;
+const DEFAULT_REVOKE_URL: &str = "https://auth.openai.com/api/accounts/oauth/revoke";
+
+/// Strict RFC-3986 percent-encoding (encodes space as `%20`, never `+`).
+fn percent_encode_rfc3986(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Percent-decode an RFC-3986 query component without turning literal `+` into space.
+fn percent_decode_strict(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[derive(Deserialize)]
@@ -508,6 +590,17 @@ pub fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn random_b64url(num_bytes: usize) -> Result<String, SiwcError> {
@@ -535,33 +628,82 @@ pub fn build_authorize_url(
     id_token_hint: Option<&str>,
     login_hint: Option<&str>,
 ) -> Result<String, SiwcError> {
-    let mut url =
+    let base =
         Url::parse(&endpoints.authorize_url).map_err(|e| SiwcError::InvalidClient(e.to_string()))?;
-    {
-        let mut q = url.query_pairs_mut();
-        if let Some(issued) = &pending.existing_client_id {
-            q.append_pair("client_id", issued);
-            if let Some(hint) = id_token_hint.filter(|s| !s.is_empty()) {
-                q.append_pair("id_token_hint", hint);
-            }
-            if let Some(email) = login_hint.filter(|s| !s.is_empty()) {
-                q.append_pair("login_hint", email);
-            }
-        } else {
-            q.append_pair("client_id", DYNAMIC_AGENT_CLIENT_ID);
-            q.append_pair("agent_name_hint", &endpoints.agent_name_hint);
+    let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(12);
+    if let Some(issued) = &pending.existing_client_id {
+        pairs.push(("client_id", issued));
+        if let Some(hint) = id_token_hint.filter(|s| !s.is_empty()) {
+            pairs.push(("id_token_hint", hint));
         }
-        q.append_pair("ext_agent_host_id", ext_agent_host_id);
-        q.append_pair("response_type", "code");
-        q.append_pair("redirect_uri", redirect_uri);
-        q.append_pair("scope", OAUTH_SCOPE);
-        q.append_pair("resource", &endpoints.resource);
-        q.append_pair("state", &pending.state);
-        q.append_pair("nonce", &pending.nonce);
-        q.append_pair("code_challenge_method", "S256");
-        q.append_pair("code_challenge", &pkce_challenge_s256(&pending.code_verifier));
+        if let Some(email) = login_hint.filter(|s| !s.is_empty()) {
+            pairs.push(("login_hint", email));
+        }
+    } else {
+        pairs.push(("client_id", DYNAMIC_AGENT_CLIENT_ID));
+        pairs.push(("agent_name_hint", &endpoints.agent_name_hint));
     }
-    Ok(url.into())
+    pairs.push(("ext_agent_host_id", ext_agent_host_id));
+    pairs.push(("response_type", "code"));
+    pairs.push(("redirect_uri", redirect_uri));
+    pairs.push(("scope", OAUTH_SCOPE));
+    pairs.push(("resource", &endpoints.resource));
+    pairs.push(("state", &pending.state));
+    pairs.push(("nonce", &pending.nonce));
+    pairs.push(("code_challenge_method", "S256"));
+    pairs.push(("code_challenge", &pending.code_challenge));
+
+    let query = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", percent_encode_rfc3986(k), percent_encode_rfc3986(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut out: String = base.into();
+    let sep = if out.contains('?') { '&' } else { '?' };
+    if let Some(pos) = out.find('#') {
+        let frag = out.split_off(pos);
+        out.push(sep);
+        out.push_str(&query);
+        out.push_str(&frag);
+    } else {
+        out.push(sep);
+        out.push_str(&query);
+    }
+    Ok(out)
+}
+
+/// Pure token-exchange form builder matching the OpenAI SIWC spec exactly:
+/// `grant_type`, `client_id` (issued ID only, never `dynamic_agent_client`),
+/// `code`, `code_verifier`, `redirect_uri`, `resource`. Zero extra fields.
+pub fn build_token_form<'a>(
+    issued_client_id: &'a str,
+    code: &'a str,
+    code_verifier: &'a str,
+    redirect_uri: &'a str,
+    resource: &'a str,
+) -> Result<[(&'static str, &'a str); 6], SiwcError> {
+    let cid = issued_client_id.trim();
+    if cid.is_empty() || cid == DYNAMIC_AGENT_CLIENT_ID {
+        return Err(SiwcError::InvalidClient(
+            "Token exchange requires an issued client_id, never dynamic_agent_client.".into(),
+        ));
+    }
+    if code.trim().is_empty() {
+        return Err(SiwcError::Callback("Authorization code is empty.".into()));
+    }
+    if !(43..=128).contains(&code_verifier.len()) {
+        return Err(SiwcError::Callback(
+            "PKCE code_verifier length outside RFC 7636 range (43..=128).".into(),
+        ));
+    }
+    Ok([
+        ("grant_type", "authorization_code"),
+        ("client_id", cid),
+        ("code", code),
+        ("code_verifier", code_verifier),
+        ("redirect_uri", redirect_uri),
+        ("resource", resource),
+    ])
 }
 
 /// Encode an unsigned integer big-endian byte slice into DER INTEGER format (minimal positive).
@@ -650,6 +792,11 @@ pub fn verify_id_token(
             if jwk.kty != "RSA" {
                 return Err(SiwcError::InvalidIdToken("JWKS key type mismatch".into()));
             }
+            if let Some(jwk_alg) = jwk.alg.as_deref()
+                && jwk_alg != "RS256"
+            {
+                return Err(SiwcError::InvalidIdToken("JWKS algorithm mismatch".into()));
+            }
             let n = URL_SAFE_NO_PAD
                 .decode(
                     jwk.n
@@ -675,11 +822,26 @@ pub fn verify_id_token(
             if jwk.kty != "EC" || jwk.crv.as_deref() != Some("P-256") {
                 return Err(SiwcError::InvalidIdToken("JWKS EC key mismatch".into()));
             }
+            if let Some(jwk_alg) = jwk.alg.as_deref()
+                && jwk_alg != "ES256"
+            {
+                return Err(SiwcError::InvalidIdToken("JWKS algorithm mismatch".into()));
+            }
             let x = URL_SAFE_NO_PAD
-                .decode(jwk.x.as_deref().ok_or_else(|| SiwcError::InvalidIdToken("Missing EC x".into()))?)
+                .decode(
+                    jwk.x
+                        .as_deref()
+                        .ok_or_else(|| SiwcError::InvalidIdToken("Missing EC x".into()))?
+                        .trim_end_matches('='),
+                )
                 .map_err(|_| SiwcError::InvalidIdToken("Invalid EC x".into()))?;
             let y = URL_SAFE_NO_PAD
-                .decode(jwk.y.as_deref().ok_or_else(|| SiwcError::InvalidIdToken("Missing EC y".into()))?)
+                .decode(
+                    jwk.y
+                        .as_deref()
+                        .ok_or_else(|| SiwcError::InvalidIdToken("Missing EC y".into()))?
+                        .trim_end_matches('='),
+                )
                 .map_err(|_| SiwcError::InvalidIdToken("Invalid EC y".into()))?;
             if x.len() != 32 || y.len() != 32 {
                 return Err(SiwcError::InvalidIdToken("Invalid P-256 coordinate length".into()));
@@ -711,7 +873,19 @@ pub fn verify_id_token(
     if !claims.aud.contains(expected_client_id) {
         return Err(SiwcError::InvalidIdToken("Audience mismatch".into()));
     }
-    if claims.exp <= now_unix {
+    if let Some(azp) = claims.azp.as_deref()
+        && azp != expected_client_id
+    {
+        return Err(SiwcError::InvalidIdToken("Authorized party mismatch".into()));
+    }
+    if matches!(&claims.aud, AudienceClaim::Many(list) if list.len() > 1)
+        && claims.azp.as_deref() != Some(expected_client_id)
+    {
+        return Err(SiwcError::InvalidIdToken(
+            "Multi-audience ID token missing matching azp".into(),
+        ));
+    }
+    if claims.exp.saturating_add(ID_TOKEN_CLOCK_SKEW_SECS) <= now_unix {
         return Err(SiwcError::InvalidIdToken("ID token expired".into()));
     }
     if claims.nonce.as_deref() != Some(expected_nonce) {
@@ -732,6 +906,7 @@ pub struct CallbackParams {
     pub code: Option<String>,
     pub state: Option<String>,
     pub client_id: Option<String>,
+    pub iss: Option<String>,
     pub error: Option<String>,
     pub error_description: Option<String>,
 }
@@ -751,20 +926,62 @@ pub fn parse_callback_query(request_line: &str) -> Result<CallbackParams, SiwcEr
         code: None,
         state: None,
         client_id: None,
+        iss: None,
         error: None,
         error_description: None,
     };
-    for (k, v) in url.query_pairs() {
-        match k.as_ref() {
-            "code" => out.code = Some(v.into_owned()),
-            "state" => out.state = Some(v.into_owned()),
-            "client_id" => out.client_id = Some(v.into_owned()),
-            "error" => out.error = Some(v.into_owned()),
-            "error_description" => out.error_description = Some(v.into_owned()),
-            _ => {}
+    if let Some(raw_query) = url.query() {
+        for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode_strict(raw_k)
+                .ok_or_else(|| SiwcError::Callback("Invalid percent encoding in callback.".into()))?;
+            let v = percent_decode_strict(raw_v)
+                .ok_or_else(|| SiwcError::Callback("Invalid percent encoding in callback.".into()))?;
+            match k.as_str() {
+                "code" => {
+                    if out.code.is_some() {
+                        return Err(SiwcError::Callback(
+                            "Duplicate code parameter in callback.".into(),
+                        ));
+                    }
+                    out.code = Some(v);
+                }
+                "state" => {
+                    if out.state.is_some() {
+                        return Err(SiwcError::Callback(
+                            "Duplicate state parameter in callback.".into(),
+                        ));
+                    }
+                    out.state = Some(v);
+                }
+                "client_id" => {
+                    if out.client_id.is_some() {
+                        return Err(SiwcError::Callback(
+                            "Duplicate client_id parameter in callback.".into(),
+                        ));
+                    }
+                    out.client_id = Some(v);
+                }
+                "iss" => out.iss = Some(v),
+                "error" => out.error = Some(v),
+                "error_description" => out.error_description = Some(v),
+                _ => {}
+            }
         }
     }
     Ok(out)
+}
+
+fn de_opt_unix_ts<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match opt {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -778,7 +995,7 @@ struct TokenEndpointResponse {
     token_type: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_unix_ts")]
     earliest_refresh_at: Option<u64>,
     #[serde(default)]
     scope: Option<String>,
@@ -899,6 +1116,7 @@ impl SiwcAuthManager {
     ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
         Self {
@@ -960,6 +1178,18 @@ impl SiwcAuthManager {
         Ok(())
     }
 
+    /// Explicitly clear an unfinished `pending_client_id` (e.g. when switching to a different
+    /// account or workspace after `3p_login_workspace_scope_denied`). Keeps `ext_agent_host_id`
+    /// and all completed account registrations intact.
+    pub fn clear_pending_registration(&self) -> Result<bool, SiwcError> {
+        let mut reg = SiwcRegistry::load_or_create(&self.registry_path)?;
+        let had_pending = reg.pending_client_id.take().is_some();
+        if had_pending {
+            reg.save(&self.registry_path)?;
+        }
+        Ok(had_pending)
+    }
+
     /// Bind a temporary loopback listener strictly on `127.0.0.1:<port>/auth/callback`
     /// and construct the authorize URL + pending PKCE state.
     pub async fn start_sign_in(
@@ -967,6 +1197,14 @@ impl SiwcAuthManager {
         existing_account_id: Option<&str>,
     ) -> Result<(TcpListener, PendingAuth, String), SiwcError> {
         let reg = SiwcRegistry::load_or_create(&self.registry_path)?;
+        // Keep `pending_client_id` across retries so a closed/rejected authorize screen never
+        // causes the next click to register another duplicate "Aries" agent. It is cleared on
+        // success, `invalid_client`, or explicit `clear_pending_registration()`.
+        let retry_client_id = if existing_account_id.is_none() {
+            reg.pending_client_id.clone()
+        } else {
+            None
+        };
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| SiwcError::Callback(format!("Could not bind 127.0.0.1 listener: {e}")))?;
@@ -978,54 +1216,136 @@ impl SiwcAuthManager {
 
         let existing = existing_account_id
             .and_then(|id| reg.accounts.iter().find(|a| a.account_id == id));
-        let (id_token_hint, login_hint) = if let Some(acct) = existing {
-            let id_tok = self
-                .secrets
-                .load_tokens(&acct.account_id)
-                .ok()
-                .flatten()
-                .map(|t| t.id_token.clone())
-                .filter(|s| !s.is_empty());
-            (id_tok, (!acct.email.is_empty()).then(|| acct.email.clone()))
-        } else {
-            (None, None)
-        };
+        // Keep saved JWTs out of browser URLs (OS openers expose command-line args);
+        // the verified `sub` claim binds returning profiles instead.
+        let login_hint = existing
+            .filter(|a| !a.email.is_empty())
+            .map(|a| a.email.clone());
 
-        let pending = PendingAuth {
-            state: random_b64url(24)?,
-            nonce: random_b64url(24)?,
-            code_verifier: random_b64url(32)?,
-            redirect_uri: redirect_uri.clone(),
-            existing_account_id: existing.map(|a| a.account_id.clone()),
-            existing_client_id: existing.map(|a| a.client_id.clone()),
-        };
+        let reuse_client_id = existing.map(|a| a.client_id.clone()).or_else(|| {
+            retry_client_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != DYNAMIC_AGENT_CLIENT_ID)
+        });
+
+        let pending = PendingAuth::new(
+            random_b64url(24)?,
+            random_b64url(24)?,
+            random_b64url(32)?,
+            redirect_uri.clone(),
+            existing.map(|a| a.account_id.clone()),
+            reuse_client_id,
+        );
 
         let auth_url = build_authorize_url(
             &self.endpoints,
             &reg.ext_agent_host_id,
-            &redirect_uri,
+            &pending.redirect_uri,
             &pending,
-            id_token_hint.as_deref(),
+            None,
             login_hint.as_deref(),
         )?;
         Ok((listener, pending, auth_url))
     }
 
-    /// Wait for the single loopback callback (ignoring favicon requests), send a clean HTML response,
-    /// validate state/error/client_id, exchange the code, validate the ID token, and persist tokens.
+    /// Wait for the loopback callback (ignoring preconnects, stray paths, and stale states),
+    /// exchange the code, and follow OpenAI's SIWC recovery rule on initial `invalid_grant`:
+    /// perform at most 1 bounded `302 Found` retry on the same tab using the newly issued
+    /// `oaiapp_...` client ID (omitting `agent_name_hint`, fresh `state`/`nonce`/PKCE).
     pub async fn complete_sign_in(
         &self,
         listener: TcpListener,
         pending: &PendingAuth,
         timeout: Duration,
     ) -> Result<SiwcAccountSummary, SiwcError> {
-        let cb = tokio::time::timeout(timeout, Self::accept_callback(listener))
+        let port = listener
+            .local_addr()
+            .map_err(|e| SiwcError::Callback(e.to_string()))?
+            .port();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut current = pending.clone();
+        for attempt in 0..=1u8 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(SiwcError::Callback(
+                    "Timed out waiting for OpenAI sign-in callback.".into(),
+                ));
+            }
+            let (mut sock, cb) = tokio::time::timeout(
+                remaining,
+                Self::accept_callback_socket(&listener, &current.state, port),
+            )
             .await
-            .map_err(|_| SiwcError::Callback("Timed out waiting for OpenAI sign-in callback.".into()))??;
-        self.finish_with_callback(pending, cb).await
+            .map_err(|_| {
+                SiwcError::Callback("Timed out waiting for OpenAI sign-in callback.".into())
+            })??;
+
+            let (result, issued_cid, is_invalid_grant) =
+                self.finish_with_callback_inner(&current, cb).await;
+            // Match Benson ChatGPTOAuth.swift:384-456:
+            // - Only an initial dynamic registration (no verified account, no reused pending ID)
+            //   triggers one bounded 302 retry with the newly issued oaiapp_... client_id.
+            // - If a retry or previously saved unverified pending_client_id fails with
+            //   invalid_grant, clear pending_client_id so the user is never trapped on a dead ID.
+            if attempt == 0
+                && current.existing_account_id.is_none()
+                && current.existing_client_id.is_none()
+                && is_invalid_grant
+                && let Some(cid) = issued_cid
+            {
+                let reg = SiwcRegistry::load_or_create(&self.registry_path)?;
+                let retry_pending = PendingAuth::new(
+                    random_b64url(24)?,
+                    random_b64url(24)?,
+                    random_b64url(32)?,
+                    current.redirect_uri.clone(),
+                    None,
+                    Some(cid),
+                );
+                let retry_url = build_authorize_url(
+                    &self.endpoints,
+                    &reg.ext_agent_host_id,
+                    &retry_pending.redirect_uri,
+                    &retry_pending,
+                    None,
+                    None,
+                )?;
+                let redirect_resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {retry_url}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(redirect_resp.as_bytes()).await;
+                drop(sock);
+                trace_siwc("invalid_grant_auto_retry_302");
+                current = retry_pending;
+                continue;
+            }
+            if is_invalid_grant && current.existing_account_id.is_none() {
+                let _ = self.clear_pending_registration();
+                trace_siwc("pending_client_id_cleared_on_invalid_grant");
+            }
+
+            let html = match &result {
+                Ok(_) => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Signed in to Aries</h2><p>You can close this browser tab and return to Aries.</p></body></html>",
+                Err(_) => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Sign-in did not complete</h2><p>Return to Aries for details.</p></body></html>",
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            return result;
+        }
+        Err(SiwcError::ReauthRequired(
+            "Sign-in could not be completed after retrying.".into(),
+        ))
     }
 
-    async fn accept_callback(listener: TcpListener) -> Result<CallbackParams, SiwcError> {
+    async fn accept_callback_socket(
+        listener: &TcpListener,
+        expected_state: &str,
+        expected_port: u16,
+    ) -> Result<(tokio::net::TcpStream, CallbackParams), SiwcError> {
+        let expected_host = format!("127.0.0.1:{expected_port}");
         loop {
             let (mut sock, _) = listener
                 .accept()
@@ -1075,18 +1395,53 @@ impl SiwcAuthManager {
                     .await;
                 continue;
             }
-            trace_siwc("callback_received");
-            let parsed = parse_callback_query(first_line);
-            let html = match &parsed {
-                Ok(p) if p.error.is_none() => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Signed in to Aries</h2><p>You can close this browser tab and return to Aries.</p></body></html>",
-                _ => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Sign-in did not complete</h2><p>Return to Aries for details.</p></body></html>",
+            let host_ok = req
+                .lines()
+                .skip(1)
+                .take_while(|l| !l.is_empty())
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+                })
+                .is_some_and(|h| h.eq_ignore_ascii_case(&expected_host));
+            if !host_ok {
+                trace_siwc("callback_ignored_bad_host");
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                continue;
+            }
+            let parsed = match parse_callback_query(first_line) {
+                Ok(p) => p,
+                Err(_) => {
+                    trace_siwc("callback_ignored_malformed");
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    continue;
+                }
             };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                html.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-            return parsed;
+            let state_ok = parsed
+                .state
+                .as_deref()
+                .is_some_and(|st| constant_time_eq(st.as_bytes(), expected_state.as_bytes()));
+            if !state_ok {
+                // Stale attempt-1 or unrelated loopback requests must not kill the listener.
+                trace_siwc("callback_ignored_stale_state");
+                let body = "Invalid sign-in state. Return to the browser tab that started sign-in.";
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                continue;
+            }
+            trace_siwc("callback_received");
+            return Ok((sock, parsed));
         }
     }
 
@@ -1095,28 +1450,69 @@ impl SiwcAuthManager {
         pending: &PendingAuth,
         cb: CallbackParams,
     ) -> Result<SiwcAccountSummary, SiwcError> {
-        if cb.state.as_deref() != Some(pending.state.as_str()) {
-            return Err(SiwcError::InvalidState);
+        self.finish_with_callback_inner(pending, cb).await.0
+    }
+
+    async fn finish_with_callback_inner(
+        &self,
+        pending: &PendingAuth,
+        cb: CallbackParams,
+    ) -> (Result<SiwcAccountSummary, SiwcError>, Option<String>, bool) {
+        let state_ok = cb
+            .state
+            .as_deref()
+            .is_some_and(|st| constant_time_eq(st.as_bytes(), pending.state.as_bytes()));
+        if !state_ok {
+            return (Err(SiwcError::InvalidState), None, false);
+        }
+        if let Some(iss) = cb.iss.as_deref()
+            && iss.trim_end_matches('/') != self.endpoints.issuer.trim_end_matches('/')
+        {
+            return (
+                Err(SiwcError::Callback(
+                    "Callback issuer mismatch (rejected for safety).".into(),
+                )),
+                None,
+                false,
+            );
         }
         if let Some(err) = cb.error {
             let desc = cb.error_description.unwrap_or(err);
-            return Err(SiwcError::AccessDenied(desc));
+            return (Err(SiwcError::AccessDenied(desc)), None, false);
         }
-        let code = cb
-            .code
-            .filter(|c| !c.trim().is_empty())
-            .ok_or_else(|| SiwcError::Callback("Callback missing authorization code.".into()))?;
+        let code = match cb.code.filter(|c| !c.trim().is_empty()) {
+            Some(c) => c,
+            None => {
+                return (
+                    Err(SiwcError::Callback(
+                        "Callback missing authorization code.".into(),
+                    )),
+                    None,
+                    false,
+                );
+            }
+        };
 
         // Check client_id rules per OpenAI SIWC docs.
-        let issued_client_id = match (&pending.existing_client_id, cb.client_id.as_deref()) {
+        let cb_client_id = cb.client_id.clone();
+        let issued_client_id = match (&pending.existing_client_id, cb_client_id.as_deref()) {
             (None, Some(cid)) if !cid.trim().is_empty() && cid != DYNAMIC_AGENT_CLIENT_ID => {
                 cid.to_string()
             }
-            (None, _) => return Err(SiwcError::MissingIssuedClientId),
+            (None, _) => return (Err(SiwcError::MissingIssuedClientId), None, false),
             (Some(saved), None) => saved.clone(),
             (Some(saved), Some(returned)) if returned == saved => saved.clone(),
-            (Some(_), Some(_)) => return Err(SiwcError::MismatchedClientId),
+            (Some(_), Some(_)) => return (Err(SiwcError::MismatchedClientId), None, false),
         };
+        // Persist issued client_id immediately on callback arrival so retries reuse the same
+        // registration instead of registering another "Aries" agent with `dynamic_agent_client`.
+        if let Ok(mut reg) = SiwcRegistry::load_or_create(&self.registry_path)
+            && reg.pending_client_id.as_deref() != Some(issued_client_id.as_str())
+        {
+            reg.pending_client_id = Some(issued_client_id.clone());
+            let _ = reg.save(&self.registry_path);
+        }
+
         let cid_kind = if issued_client_id.starts_with("oaiapp_") {
             "oaiapp"
         } else {
@@ -1127,21 +1523,63 @@ impl SiwcAuthManager {
             code.len()
         ));
 
-        let form = [
-            ("grant_type", "authorization_code"),
-            ("client_id", issued_client_id.as_str()),
-            ("code", code.as_str()),
-            ("code_verifier", pending.code_verifier.as_str()),
-            ("redirect_uri", pending.redirect_uri.as_str()),
-            ("resource", self.endpoints.resource.as_str()),
-        ];
-        let resp = self
+        let exchange_num = pending.exchange_count.fetch_add(1, Ordering::AcqRel) + 1;
+        if exchange_num != 1 {
+            trace_siwc(&format!(
+                "token_exchange_blocked_duplicate count={exchange_num}"
+            ));
+            return (
+                Err(SiwcError::ReauthRequired(
+                    "Authorization code was already redeemed once; start a fresh sign-in.".into(),
+                )),
+                Some(issued_client_id),
+                false,
+            );
+        }
+
+        let form = match build_token_form(
+            &issued_client_id,
+            &code,
+            &pending.code_verifier,
+            &pending.redirect_uri,
+            &self.endpoints.resource,
+        ) {
+            Ok(f) => f,
+            Err(e) => return (Err(e), Some(issued_client_id), false),
+        };
+        let field_names = form.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(",");
+        let challenge_matches_verifier =
+            pkce_challenge_s256(&pending.code_verifier) == pending.code_challenge;
+        let redirect_uri_matches_authorize = form[4].1 == pending.redirect_uri;
+        let client_id_matches_callback = match cb_client_id.as_deref() {
+            Some(cb_cid) => cb_cid == issued_client_id,
+            None => pending.existing_client_id.as_deref() == Some(issued_client_id.as_str()),
+        };
+        trace_siwc(&format!(
+            "token_exchange_req fields=[{field_names}] code_len={} verifier_len={} redirect_uri={} challenge_matches_verifier={challenge_matches_verifier} redirect_uri_matches_authorize={redirect_uri_matches_authorize} client_id_matches_callback={client_id_matches_callback} exchange_count={exchange_num}",
+            code.len(),
+            pending.code_verifier.len(),
+            pending.redirect_uri,
+        ));
+        let resp = match self
             .http
             .post(&self.endpoints.token_url)
+            .header(reqwest::header::ACCEPT, "application/json")
             .form(&form)
             .send()
             .await
-            .map_err(|e| SiwcError::Transient(format!("Token exchange network error: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    Err(SiwcError::Transient(format!(
+                        "Token exchange network error: {e}"
+                    ))),
+                    Some(issued_client_id),
+                    false,
+                );
+            }
+        };
 
         let status = resp.status();
         let req_id = extract_request_id(resp.headers());
@@ -1154,14 +1592,47 @@ impl SiwcAuthManager {
                 "Token exchange rejected",
             );
             trace_siwc(&format!("token_exchange_err msg={msg}"));
-            return Err(match err_code.as_str() {
-                "invalid_client" => SiwcError::InvalidClient(msg),
-                "invalid_grant" => SiwcError::ReauthRequired(msg),
-                _ => SiwcError::Transient(msg),
-            });
+            if err_code == "invalid_client" {
+                let _ = self.clear_pending_registration();
+                return (Err(SiwcError::InvalidClient(msg)), None, false);
+            }
+            if err_code == "invalid_grant" {
+                let is_unverified_pending = pending.existing_account_id.is_none()
+                    && pending.existing_client_id.is_some();
+                if is_unverified_pending {
+                    let _ = self.clear_pending_registration();
+                }
+                let reg_note = if is_unverified_pending {
+                    " Aries cleared the unfinished app registration so your next click starts fresh."
+                } else {
+                    " Aries will retry once with the issued app registration."
+                };
+                let friendly = format!(
+                    "OpenAI rejected this authorization code ({msg}). Most common causes: (1) ChatGPT Free plans are not eligible (a ChatGPT Plus or Pro personal workspace is required), or (2) a workspace admin policy blocked third-party sign-in.{reg_note}"
+                );
+                return (
+                    Err(SiwcError::ReauthRequired(friendly)),
+                    Some(issued_client_id),
+                    true,
+                );
+            }
+            return (Err(SiwcError::Transient(msg)), Some(issued_client_id), false);
         }
 
-        let tok_resp: TokenEndpointResponse = serde_json::from_str(&body)
+        let res = self
+            .finalize_token_response(pending, issued_client_id.clone(), &body)
+            .await;
+        (res, Some(issued_client_id), false)
+    }
+
+    async fn finalize_token_response(
+        &self,
+        pending: &PendingAuth,
+        issued_client_id: String,
+        body: &str,
+    ) -> Result<SiwcAccountSummary, SiwcError> {
+
+        let tok_resp: TokenEndpointResponse = serde_json::from_str(body)
             .map_err(|_| SiwcError::Transient("Malformed token endpoint JSON".into()))?;
         trace_siwc("token_exchange_ok");
         let scopes = split_scopes(tok_resp.scope.as_deref());
@@ -1237,6 +1708,7 @@ impl SiwcAuthManager {
             });
         }
         reg.active_account_id = Some(account_id.clone());
+        reg.pending_client_id = None;
         reg.save(&self.registry_path)?;
         trace_siwc("registry_saved");
 
@@ -1280,6 +1752,15 @@ impl SiwcAuthManager {
     /// Return a valid access token, refreshing at most one time concurrently if near expiry.
     /// Per OpenAI docs: omits `scope` during refresh and atomically saves the rotated token set.
     pub async fn valid_access_token(&self) -> Result<SecretValue, SiwcError> {
+        self.access_token_inner(false).await
+    }
+
+    /// Force a single refresh cycle (used after HTTP `401` before failing).
+    pub async fn force_refresh_access_token(&self) -> Result<SecretValue, SiwcError> {
+        self.access_token_inner(true).await
+    }
+
+    async fn access_token_inner(&self, force_refresh: bool) -> Result<SecretValue, SiwcError> {
         let _guard = self.refresh_gate.lock().await;
         let reg = SiwcRegistry::load_or_create(&self.registry_path)?;
         let acct = reg
@@ -1295,8 +1776,16 @@ impl SiwcAuthManager {
         }
 
         let now = now_unix();
-        if !tokens.needs_refresh(now) {
-            return Ok(SecretValue::new(tokens.access_token.clone()));
+        let still_usable = now.saturating_add(5) < tokens.expires_at;
+        if !force_refresh {
+            if !tokens.needs_refresh(now) {
+                return Ok(SecretValue::new(tokens.access_token.clone()));
+            }
+            if still_usable
+                && tokens.earliest_refresh_at.is_some_and(|earliest| now < earliest)
+            {
+                return Ok(SecretValue::new(tokens.access_token.clone()));
+            }
         }
         if tokens.refresh_token.is_empty() {
             let _ = self.secrets.delete_tokens(&acct.account_id);
@@ -1311,13 +1800,25 @@ impl SiwcAuthManager {
             ("refresh_token", tokens.refresh_token.as_str()),
             ("resource", self.endpoints.resource.as_str()),
         ];
-        let resp = self
+        let resp = match self
             .http
             .post(&self.endpoints.token_url)
+            .header(reqwest::header::ACCEPT, "application/json")
             .form(&form)
             .send()
             .await
-            .map_err(|e| SiwcError::Transient(format!("Token refresh network error: {e}")))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                if !force_refresh && still_usable {
+                    trace_siwc("refresh_transient_kept_valid_token");
+                    return Ok(SecretValue::new(tokens.access_token.clone()));
+                }
+                return Err(SiwcError::Transient(format!(
+                    "Token refresh network error: {e}"
+                )));
+            }
+        };
 
         let status = resp.status();
         let req_id = extract_request_id(resp.headers());
@@ -1338,6 +1839,10 @@ impl SiwcAuthManager {
             }
             if code == "invalid_client" {
                 return Err(SiwcError::InvalidClient(msg));
+            }
+            if !force_refresh && still_usable {
+                trace_siwc("refresh_http_transient_kept_valid_token");
+                return Ok(SecretValue::new(tokens.access_token.clone()));
             }
             return Err(SiwcError::Transient(msg));
         }
@@ -1381,23 +1886,37 @@ impl SiwcAuthManager {
         };
         let maybe_tokens = self.secrets.load_tokens(&acct.account_id).ok().flatten();
         let mut revoked = false;
-        if let Some(tok) = maybe_tokens
-            && !tok.refresh_token.is_empty()
-            && let Ok(disc) = self.fetch_discovery().await
-            && let Some(rev_url) = disc.revocation_endpoint
-        {
-            let form = [
-                ("token", tok.refresh_token.as_str()),
-                ("token_type_hint", "refresh_token"),
-                ("client_id", acct.client_id.as_str()),
-            ];
-            revoked = self
-                .http
-                .post(rev_url)
-                .form(&form)
-                .send()
+        if let Some(tok) = maybe_tokens {
+            let rev_url = self
+                .fetch_discovery()
                 .await
-                .is_ok_and(|r| r.status().is_success());
+                .ok()
+                .and_then(|d| d.revocation_endpoint)
+                .or_else(|| {
+                    (self.endpoints.issuer.trim_end_matches('/') == DEFAULT_ISSUER)
+                        .then(|| DEFAULT_REVOKE_URL.to_string())
+                });
+            if let Some(rev_url) = rev_url {
+                let (token_str, hint) = if !tok.refresh_token.is_empty() {
+                    (tok.refresh_token.as_str(), "refresh_token")
+                } else {
+                    (tok.access_token.as_str(), "access_token")
+                };
+                if !token_str.is_empty() {
+                    let form = [
+                        ("token", token_str),
+                        ("token_type_hint", hint),
+                        ("client_id", acct.client_id.as_str()),
+                    ];
+                    revoked = self
+                        .http
+                        .post(rev_url)
+                        .form(&form)
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().is_success());
+                }
+            }
         }
         self.secrets.delete_tokens(&acct.account_id)?;
         Ok(revoked)
@@ -1457,27 +1976,27 @@ mod tests {
     #[test]
     fn authorize_url_omits_agent_name_hint_on_reauth() {
         let ep = SiwcEndpoints::default();
-        let p_new = PendingAuth {
-            state: "st1".into(),
-            nonce: "n1".into(),
-            code_verifier: "v1".into(),
-            redirect_uri: "http://127.0.0.1:41234/auth/callback".into(),
-            existing_account_id: None,
-            existing_client_id: None,
-        };
+        let p_new = PendingAuth::new(
+            "st1".into(),
+            "n1".into(),
+            "v1".into(),
+            "http://127.0.0.1:41234/auth/callback".into(),
+            None,
+            None,
+        );
         let u_new = build_authorize_url(&ep, "urn:uuid:abc", &p_new.redirect_uri, &p_new, None, None).unwrap();
         assert!(u_new.contains("client_id=dynamic_agent_client"));
         assert!(u_new.contains("agent_name_hint=Aries"));
         assert!(u_new.contains("chatgpt.tokens.use.direct"));
 
-        let p_ret = PendingAuth {
-            state: p_new.state.clone(),
-            nonce: p_new.nonce.clone(),
-            code_verifier: p_new.code_verifier.clone(),
-            redirect_uri: p_new.redirect_uri.clone(),
-            existing_account_id: Some("acct1".into()),
-            existing_client_id: Some("oaiapp_123".into()),
-        };
+        let p_ret = PendingAuth::new(
+            p_new.state.clone(),
+            p_new.nonce.clone(),
+            p_new.code_verifier.clone(),
+            p_new.redirect_uri.clone(),
+            Some("acct1".into()),
+            Some("oaiapp_123".into()),
+        );
         let u_ret = build_authorize_url(&ep, "urn:uuid:abc", &p_ret.redirect_uri, &p_ret, Some("idt"), Some("a@b.com")).unwrap();
         assert!(u_ret.contains("client_id=oaiapp_123"));
         assert!(!u_ret.contains("agent_name_hint="));
@@ -1513,7 +2032,27 @@ mod tests {
         assert_eq!(id.sub, "user_42");
         assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "wrong", "nonce_ok", now).is_err());
         assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "bad_nonce", now).is_err());
-        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now + 900).is_err());
+        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now + 659).is_ok()); // 59s skew within 60s tolerance
+        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now + 661).is_err());
+        let multi_aud = serde_json::json!({
+            "iss": "https://auth.openai.com",
+            "aud": ["oaiapp_test", "other_aud"],
+            "exp": now + 600,
+            "nonce": "nonce_ok",
+            "sub": "user_42"
+        });
+        let (jwt_no_azp, jwks_m) = sign_es256_jwt(&kp, "k1", &multi_aud);
+        assert!(verify_id_token(&jwt_no_azp, &jwks_m, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now).is_err());
+        let bad_azp = serde_json::json!({
+            "iss": "https://auth.openai.com",
+            "aud": ["oaiapp_test", "other_aud"],
+            "azp": "wrong_azp",
+            "exp": now + 600,
+            "nonce": "nonce_ok",
+            "sub": "user_42"
+        });
+        let (jwt_bad_azp, jwks_b) = sign_es256_jwt(&kp, "k1", &bad_azp);
+        assert!(verify_id_token(&jwt_bad_azp, &jwks_b, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now).is_err());
     }
 
     #[tokio::test]
@@ -1644,6 +2183,7 @@ mod tests {
                     code: Some("code_1".into()),
                     state: Some(pending.state.clone()),
                     client_id: Some("oaiapp_issued_1".into()),
+                    iss: None,
                     error: None,
                     error_description: None,
                 },
@@ -1652,6 +2192,8 @@ mod tests {
             .unwrap();
         assert!(summary.connected);
         assert_eq!(summary.email, "me@example.com");
+        let saved = SiwcRegistry::load_or_create(&mgr.registry_path).unwrap();
+        assert!(saved.pending_client_id.is_none());
 
         // expires_in=60 is inside the 120s skew window -> triggers refresh rotation once!
         let fresh = mgr.valid_access_token().await.unwrap();
@@ -1674,6 +2216,7 @@ mod tests {
                     code: Some("code_2".into()),
                     state: Some(pending2.state.clone()),
                     client_id: Some("oaiapp_issued_1".into()),
+                    iss: None,
                     error: None,
                     error_description: None,
                 },
@@ -1759,10 +2302,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_callback_ignores_preconnect_and_stray_paths() {
+    async fn accept_callback_ignores_preconnect_stray_paths_and_stale_state() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(SiwcAuthManager::accept_callback(listener));
+        let server = tokio::spawn(async move {
+            SiwcAuthManager::accept_callback_socket(&listener, "xyz", port)
+                .await
+                .map(|(_s, cb)| cb)
+        });
 
         // 1. Empty speculative preconnect socket
         let s1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1774,19 +2321,41 @@ mod tests {
         let mut s2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        s2.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .await
-            .unwrap();
+        s2.write_all(
+            format!("GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
         let mut r2 = vec![0u8; 256];
         let _ = s2.read(&mut r2).await.unwrap();
         assert!(String::from_utf8_lossy(&r2).starts_with("HTTP/1.1 404"));
 
-        // 3. Real OAuth callback succeeds
+        // 3. Stale/mismatched state must return 400 and NOT consume the listener
+        let mut s_bad = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s_bad
+            .write_all(
+                format!(
+                    "GET /auth/callback?code=old&state=wrong&client_id=oaiapp_1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r_bad = vec![0u8; 512];
+        let _ = s_bad.read(&mut r_bad).await.unwrap();
+        assert!(String::from_utf8_lossy(&r_bad).starts_with("HTTP/1.1 400"));
+
+        // 4. Real OAuth callback succeeds
         let mut s3 = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
         s3.write_all(
-            b"GET /auth/callback?code=abc&state=xyz&client_id=oaiapp_1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            format!(
+                "GET /auth/callback?code=abc&state=xyz&client_id=oaiapp_1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            )
+            .as_bytes(),
         )
         .await
         .unwrap();
@@ -1831,5 +2400,453 @@ mod tests {
         );
         assert_eq!(c3, "");
         assert!(m3.contains("region blocked"));
+    }
+
+    #[test]
+    fn pkce_rfc7636_test_vector_matches_exactly() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(pkce_challenge_s256(verifier), expected);
+    }
+
+    #[test]
+    fn token_form_matches_authorize_values_and_rejects_dynamic_client() {
+        let endpoints = SiwcEndpoints::default();
+        let redirect_uri = "http://127.0.0.1:41234/auth/callback";
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let pending = PendingAuth::new(
+            "state123".into(),
+            "nonce123".into(),
+            verifier.into(),
+            redirect_uri.into(),
+            None,
+            None,
+        );
+        let auth_url = build_authorize_url(
+            &endpoints,
+            "urn:uuid:11111111-1111-1111-1111-111111111111",
+            &pending.redirect_uri,
+            &pending,
+            None,
+            None,
+        )
+        .unwrap();
+        let parsed = Url::parse(&auth_url).unwrap();
+        let auth_redirect = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .into_owned();
+        let auth_resource = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "resource")
+            .unwrap()
+            .1
+            .into_owned();
+        let auth_challenge = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(auth_challenge, pending.code_challenge);
+
+        let form = build_token_form(
+            "oaiapp_test123",
+            "code_xyz",
+            &pending.code_verifier,
+            &pending.redirect_uri,
+            &endpoints.resource,
+        )
+        .unwrap();
+        assert_eq!(form[0], ("grant_type", "authorization_code"));
+        assert_eq!(form[1], ("client_id", "oaiapp_test123"));
+        assert_eq!(form[4].1, auth_redirect);
+        assert_eq!(form[5].1, auth_resource);
+
+        assert!(
+            build_token_form(
+                DYNAMIC_AGENT_CLIENT_ID,
+                "code_xyz",
+                verifier,
+                redirect_uri,
+                &endpoints.resource,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn callback_code_percent_decodes_once_and_rejects_duplicates() {
+        let cb = parse_callback_query(
+            "GET /auth/callback?code=a%2Bb%2Fc%3D&state=s1&client_id=oaiapp_1 HTTP/1.1",
+        )
+        .unwrap();
+        assert_eq!(cb.code.as_deref(), Some("a+b/c="));
+        assert!(
+            parse_callback_query("GET /auth/callback?code=a&code=b&state=s1 HTTP/1.1").is_err()
+        );
+        assert!(
+            parse_callback_query("GET /auth/callback?code=a&state=s1&state=s2 HTTP/1.1").is_err()
+        );
+        assert!(
+            parse_callback_query(
+                "GET /auth/callback?code=a&state=s1&client_id=oaiapp_1&client_id=oaiapp_2 HTTP/1.1"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn earliest_refresh_at_accepts_string_number_or_iso() {
+        let n: TokenEndpointResponse =
+            serde_json::from_str(r#"{"access_token":"a","earliest_refresh_at":1790001000}"#)
+                .unwrap();
+        assert_eq!(n.earliest_refresh_at, Some(1790001000));
+        let s: TokenEndpointResponse =
+            serde_json::from_str(r#"{"access_token":"a","earliest_refresh_at":"1790001000"}"#)
+                .unwrap();
+        assert_eq!(s.earliest_refresh_at, Some(1790001000));
+        let iso: TokenEndpointResponse = serde_json::from_str(
+            r#"{"access_token":"a","earliest_refresh_at":"2026-12-29T16:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(iso.earliest_refresh_at, None);
+    }
+
+    #[tokio::test]
+    async fn pending_client_id_persists_until_invalid_client_or_explicit_reset() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("siwc_registry.json");
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let token_err = Arc::new(StdMutex::new("invalid_grant"));
+        let err_srv = token_err.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = server.accept().await else { break };
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let code = *err_srv.lock().unwrap();
+                let body = format!(r#"{{"error":"{code}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mgr = SiwcAuthManager::new(
+            SiwcEndpoints {
+                token_url: format!("http://127.0.0.1:{port}/token"),
+                ..SiwcEndpoints::default()
+            },
+            path.clone(),
+            Arc::new(MemStore::default()),
+        );
+
+        // First registration gets a callback, but exchange returns invalid_grant
+        let (_l1, first, first_url) = mgr.start_sign_in(None).await.unwrap();
+        assert!(first_url.contains("client_id=dynamic_agent_client"));
+        let err = mgr
+            .finish_with_callback(
+                &first,
+                CallbackParams {
+                    code: Some("code_1".into()),
+                    state: Some(first.state.clone()),
+                    client_id: Some("oaiapp_keep".into()),
+                    iss: None,
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SiwcError::ReauthRequired(_)));
+        assert!(err.to_string().contains("ChatGPT Free"));
+
+        // Retrying reuses oaiapp_keep (never creates duplicate dynamic agents on click 2)
+        let (_l2, retry1, retry1_url) = mgr.start_sign_in(None).await.unwrap();
+        assert!(retry1_url.contains("client_id=oaiapp_keep"));
+        assert!(!retry1_url.contains("agent_name_hint="));
+
+        // If the saved unverified pending_client_id fails again with invalid_grant, clear it
+        // so the user is never permanently stuck on a dead registration.
+        let err_retry = mgr
+            .finish_with_callback(
+                &retry1,
+                CallbackParams {
+                    code: Some("code_retry".into()),
+                    state: Some(retry1.state.clone()),
+                    client_id: None,
+                    iss: None,
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_retry, SiwcError::ReauthRequired(_)));
+        assert!(err_retry.to_string().contains("cleared"));
+        assert!(
+            SiwcRegistry::load_or_create(&path)
+                .unwrap()
+                .pending_client_id
+                .is_none()
+        );
+
+        // Next sign-in cleanly starts fresh with dynamic_agent_client
+        let (_l3, fresh, fresh_url) = mgr.start_sign_in(None).await.unwrap();
+        assert!(fresh_url.contains("client_id=dynamic_agent_client"));
+        let _ = mgr
+            .finish_with_callback(
+                &fresh,
+                CallbackParams {
+                    code: Some("code_fresh".into()),
+                    state: Some(fresh.state.clone()),
+                    client_id: Some("oaiapp_keep2".into()),
+                    iss: None,
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+
+        // Explicit reset clears pending_client_id while preserving ext_agent_host_id
+        let host_before = SiwcRegistry::load_or_create(&path).unwrap().ext_agent_host_id;
+        assert!(mgr.clear_pending_registration().unwrap());
+        let reg_after_reset = SiwcRegistry::load_or_create(&path).unwrap();
+        assert!(reg_after_reset.pending_client_id.is_none());
+        assert_eq!(reg_after_reset.ext_agent_host_id, host_before);
+
+        // Save again, then invalid_client clears it automatically
+        let (_l4, fourth, _) = mgr.start_sign_in(None).await.unwrap();
+        *token_err.lock().unwrap() = "invalid_client";
+        let err_ic = mgr
+            .finish_with_callback(
+                &fourth,
+                CallbackParams {
+                    code: Some("code_2".into()),
+                    state: Some(fourth.state.clone()),
+                    client_id: Some("oaiapp_revoked".into()),
+                    iss: None,
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err_ic, SiwcError::InvalidClient(_)));
+        assert!(
+            SiwcRegistry::load_or_create(&path)
+                .unwrap()
+                .pending_client_id
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_sign_in_auto_retries_once_with_302_on_initial_invalid_grant() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = token_hits.clone();
+        let last_form = Arc::new(StdMutex::new(String::new()));
+        let form_srv = last_form.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = server.accept().await else { break };
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = s.read(&mut buf).await else { break };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                *form_srv.lock().unwrap() = body;
+                let hit = hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                let reply = r#"{"error":"invalid_grant"}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-request-id: req_attempt_{hit}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("siwc_registry.json");
+        let mgr = Arc::new(SiwcAuthManager::new(
+            SiwcEndpoints {
+                token_url: format!("http://127.0.0.1:{port}/token"),
+                ..SiwcEndpoints::default()
+            },
+            path.clone(),
+            Arc::new(MemStore::default()),
+        ));
+
+        let (listener, pending, _url) = mgr.start_sign_in(None).await.unwrap();
+        let cb_port = listener.local_addr().unwrap().port();
+        let first_state = pending.state.clone();
+        let first_nonce = pending.nonce.clone();
+        let first_challenge = pending.code_challenge.clone();
+        let mgr_task = mgr.clone();
+        let task = tokio::spawn(async move {
+            mgr_task
+                .complete_sign_in(listener, &pending, Duration::from_secs(5))
+                .await
+        });
+
+        // Attempt 1 callback returns issued client_id -> token exchange fails -> expects 302 retry
+        let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+            .await
+            .unwrap();
+        c1.write_all(
+            format!(
+                "GET /auth/callback?code=code_1&state={first_state}&client_id=oaiapp_retry1 HTTP/1.1\r\nHost: 127.0.0.1:{cb_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r1 = vec![0u8; 4096];
+        let n1 = c1.read(&mut r1).await.unwrap();
+        let resp1 = String::from_utf8_lossy(&r1[..n1]).to_string();
+        assert!(resp1.starts_with("HTTP/1.1 302 Found"), "got: {resp1}");
+        assert!(resp1.contains("Cache-Control: no-store"));
+        assert!(resp1.contains("Referrer-Policy: no-referrer"));
+        let loc = resp1
+            .lines()
+            .find_map(|l| l.strip_prefix("Location: "))
+            .expect("Location header")
+            .trim();
+        let loc_url = Url::parse(loc).unwrap();
+        assert_eq!(
+            loc_url.query_pairs().find(|(k, _)| k == "client_id").unwrap().1,
+            "oaiapp_retry1"
+        );
+        assert!(loc_url.query_pairs().all(|(k, _)| k != "agent_name_hint"));
+        let retry_state = loc_url
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let retry_nonce = loc_url
+            .query_pairs()
+            .find(|(k, _)| k == "nonce")
+            .unwrap()
+            .1
+            .into_owned();
+        let retry_challenge = loc_url
+            .query_pairs()
+            .find(|(k, _)| k == "code_challenge")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_ne!(retry_state, first_state);
+        assert_ne!(retry_nonce, first_nonce);
+        assert_ne!(retry_challenge, first_challenge);
+
+        // Stale attempt-1 state is rejected with 400 and does NOT consume the retry
+        let mut c_stale = tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+            .await
+            .unwrap();
+        c_stale
+            .write_all(
+                format!(
+                    "GET /auth/callback?code=code_stale&state={first_state} HTTP/1.1\r\nHost: 127.0.0.1:{cb_port}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut r_stale = vec![0u8; 512];
+        let ns = c_stale.read(&mut r_stale).await.unwrap();
+        assert!(String::from_utf8_lossy(&r_stale[..ns]).starts_with("HTTP/1.1 400"));
+
+        // Attempt 2 callback omits client_id (valid on returning flow) -> bounded to 2 total hits
+        let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", cb_port))
+            .await
+            .unwrap();
+        c2.write_all(
+            format!(
+                "GET /auth/callback?code=code_2&state={retry_state} HTTP/1.1\r\nHost: 127.0.0.1:{cb_port}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut r2 = vec![0u8; 1024];
+        let n2 = c2.read(&mut r2).await.unwrap();
+        assert!(String::from_utf8_lossy(&r2[..n2]).starts_with("HTTP/1.1 200 OK"));
+
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, SiwcError::ReauthRequired(_)));
+        assert!(err.to_string().contains("req_attempt_2"));
+        assert_eq!(token_hits.load(Ordering::Acquire), 2);
+        assert!(last_form.lock().unwrap().contains("client_id=oaiapp_retry1"));
+        assert_eq!(
+            SiwcRegistry::load_or_create(&path)
+                .unwrap()
+                .pending_client_id
+                .as_deref(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_url_uses_rfc3986_encoding_and_callback_parses_literal_plus_and_iss() {
+        let pending = PendingAuth::new(
+            "st+1".into(),
+            "nc".into(),
+            "v".repeat(43),
+            "http://127.0.0.1:41234/auth/callback".into(),
+            None,
+            None,
+        );
+        let url = build_authorize_url(
+            &SiwcEndpoints::default(),
+            "urn:uuid:00000000-0000-0000-0000-000000000000",
+            &pending.redirect_uri,
+            &pending,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(url.contains("scope=openid%20profile%20email"), "got: {url}");
+        assert!(!url.contains("scope=openid+profile"));
+
+        let cb = parse_callback_query(
+            "GET /auth/callback?code=abc+def%2Bghi&state=st+1&iss=https%3A%2F%2Fauth.openai.com HTTP/1.1",
+        )
+        .unwrap();
+        assert_eq!(cb.code.as_deref(), Some("abc+def+ghi"));
+        assert_eq!(cb.state.as_deref(), Some("st+1"));
+        assert_eq!(cb.iss.as_deref(), Some("https://auth.openai.com"));
+
+        // Mismatched RFC 9207 callback issuer must be rejected before token exchange.
+        let dir = tempdir().unwrap();
+        let mgr = SiwcAuthManager::new(
+            SiwcEndpoints::default(),
+            dir.path().join("siwc_registry.json"),
+            Arc::new(MemStore::default()),
+        );
+        let err = mgr
+            .finish_with_callback(
+                &pending,
+                CallbackParams {
+                    code: Some("code_ok".into()),
+                    state: Some(pending.state.clone()),
+                    client_id: Some("oaiapp_1".into()),
+                    iss: Some("https://evil.example".into()),
+                    error: None,
+                    error_description: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SiwcError::Callback(_)));
+        assert!(err.to_string().contains("issuer"));
     }
 }

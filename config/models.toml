@@ -112,6 +112,8 @@ api_key_env = "GEMINI_API_KEY"
 credential_name = "GEMINI_API_KEY"
 hosting = "hosted"
 free_tier = true
+vision_max_edge = 1600
+vision_detail = "high"
 default_model = "gemini-3.5-flash-lite"
 fallback_models = ["gemini-3.5-flash", "gemini-3.8-flash"]
 data_use_note = "Free tier inputs and screenshots may be reviewed/used to improve Google products. Paid tiers exclude training use."
@@ -131,6 +133,8 @@ api_key_env = "GEMINI_API_KEY"
 credential_name = "GEMINI_API_KEY"
 hosting = "hosted"
 free_tier = true
+vision_max_edge = 1600
+vision_detail = "high"
 default_model = "gemini-live-1"
 fallback_models = []
 data_use_note = "Free tier audio, video/screenshots, and text may be reviewed/used to improve Google products. Paid tiers exclude training use."
@@ -245,12 +249,13 @@ adapter = "chatgpt-siwc"
 base_url = "https://api.openai.com/v1"
 hosting = "hosted"
 free_tier = true
-default_model = "gpt-6.2-sol"
+default_model = "gpt-6-luna"
 data_use_note = "Uses your own ChatGPT plan via OpenAI Sign in with ChatGPT (OAuth + PKCE, store: false, stream: true). No API key needed."
 docs_url = "https://developers.openai.com/siwc/token-sharing-open-source"
 docs_verified = "2026-12-29"
 models = [
-  { id = "gpt-6.2-sol", vision = true, context_tokens = 128000, free = true, note = "Default preview slug; live list comes from GET /v1/models after sign-in" },
+  { id = "gpt-6-luna", vision = true, context_tokens = 128000, free = true, note = "Default preview slug; live list comes from GET /v1/models after sign-in" },
+  { id = "gpt-6.2-sol", vision = true, context_tokens = 128000, free = true, note = "Available when listed by GET /v1/models for your ChatGPT account" },
 ]
 
 [providers.openai]

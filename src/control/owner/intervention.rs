@@ -399,7 +399,7 @@ impl Owner {
         if event.source == InputSource::Synthetic {
             return;
         }
-        // Global stop hotkey (Ctrl+Alt+S) ends the task immediately in both Ask and Full modes.
+        // Global stop hotkey (Alt+S / legacy Ctrl+Alt+S) ends the task immediately in both Ask and Full modes.
         // No Resume is needed.
         if event.is_global_stop_hotkey() {
             let running = self.active_automated_control(event.at);
@@ -411,7 +411,7 @@ impl Owner {
             self.log_event(
                 ActionSource::Operator,
                 "stop",
-                "Ctrl+Alt+S",
+                "Alt+S",
                 crate::telemetry::ActionOutcome::Stopped,
                 Some("Global stop hotkey pressed"),
             );

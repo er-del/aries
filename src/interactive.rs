@@ -8,7 +8,10 @@ use aries::{
     i18n::{I18nCatalog, Locale, MsgKey::*},
     overlay::{
         OverlayEvent, ReviewActivation,
-        bridge::{BridgeCommand, BridgeEvent, BridgeOverlay, emit_event, parse_command_line},
+        bridge::{
+            BridgeCommand, BridgeEvent, BridgeOverlay, emit_event, emit_task_done_once,
+            is_pipe_broken, parse_command_line,
+        },
     },
     ui_copy::HINT_DOUBLE_ESC,
 };
@@ -77,6 +80,8 @@ pub async fn run_with_bridge(
     let mut prompt_started = false;
     let mut manually_paused = false;
     let mut mic_muted = false;
+    let mut task_done_emitted = false;
+    let mut reply_buf = String::new();
     if bridge.is_some() {
         aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
             |waiting| {
@@ -111,10 +116,7 @@ pub async fn run_with_bridge(
     );
     if initial.state == SessionState::Terminated {
         if bridge.is_some() {
-            emit_event(&BridgeEvent::TaskDone {
-                ok: false,
-                message: "Stopped before starting.".into(),
-            });
+            emit_task_done_once(&mut task_done_emitted, false, "Stopped before starting.".into());
         }
         return Ok(());
     }
@@ -142,6 +144,16 @@ pub async fn run_with_bridge(
                     if writing {
                         println!();
                         writing = false;
+                    }
+                    if bridge.is_some() && !reply_buf.is_empty() && matches!(
+                        state,
+                        SessionState::Ready | SessionState::Paused | SessionState::Terminated
+                    ) {
+                        emit_event(&BridgeEvent::Reply {
+                            text: reply_buf.trim().to_string(),
+                            is_final: true,
+                        });
+                        reply_buf.clear();
                     }
                     if state == SessionState::Paused {
                         let status = control.status().await?;
@@ -180,10 +192,11 @@ pub async fn run_with_bridge(
                     }
                     if state == SessionState::Terminated {
                         if bridge.is_some() {
-                            emit_event(&BridgeEvent::TaskDone {
-                                ok: false,
-                                message: "Cancelled immediately. Held keys released.".into(),
-                            });
+                            emit_task_done_once(
+                                &mut task_done_emitted,
+                                false,
+                                "Cancelled immediately. Held keys released.".into(),
+                            );
                         }
                         break;
                     }
@@ -193,14 +206,18 @@ pub async fn run_with_bridge(
                         && prompt_started
                         && !manually_paused
                     {
-                        emit_event(&BridgeEvent::TaskDone {
-                            ok: !failed,
-                            message: if failed {
+                        emit_task_done_once(
+                            &mut task_done_emitted,
+                            !failed,
+                            if failed {
                                 "Task ended with an error.".into()
                             } else {
                                 "Done.".into()
                             },
-                        });
+                        );
+                        break;
+                    }
+                    if bridge.is_some() && is_pipe_broken() {
                         break;
                     }
                     if !matches!(state, SessionState::Running | SessionState::Reviewing) {
@@ -213,6 +230,15 @@ pub async fn run_with_bridge(
                         stdout.write_all(delta.as_bytes())?;
                         stdout.flush()?;
                         writing = true;
+                    } else {
+                        reply_buf.push_str(&delta);
+                        let trimmed = reply_buf.trim().to_string();
+                        if !trimmed.is_empty() {
+                            emit_event(&BridgeEvent::Reply {
+                                text: trimmed,
+                                is_final: false,
+                            });
+                        }
                     }
                 }
                 SessionEvent::Error(reason) if !interactive => {
@@ -221,10 +247,7 @@ pub async fn run_with_bridge(
                         show(status.state, status.pause_cause, status.error_pause, locale);
                     }
                     if bridge.is_some() {
-                        emit_event(&BridgeEvent::TaskDone {
-                            ok: false,
-                            message: reason.clone(),
-                        });
+                        emit_task_done_once(&mut task_done_emitted, false, reason.clone());
                         return Ok(());
                     }
                     return Err(reason.into());
@@ -345,11 +368,37 @@ pub async fn run_with_bridge(
                                 },
                             });
                         }
+                        BridgeCommand::SetExecutionMode { mode, full_mode } => {
+                            let exec_mode = match mode.as_str() {
+                                "dry-run" | "dry_run" | "preview" => {
+                                    aries::control::ExecutionMode::DryRun
+                                }
+                                "guide" => aries::control::ExecutionMode::Guide,
+                                _ => aries::control::ExecutionMode::Standard,
+                            };
+                            let _ = control.set_execution_mode(exec_mode).await;
+                            if full_mode && exec_mode == aries::control::ExecutionMode::Standard {
+                                if let Ok(token) =
+                                    aries::control::permission::authorize_full_mode_from_ui(
+                                        true, true,
+                                    )
+                                {
+                                    let _ = control.set_permission_mode_full(token).await;
+                                }
+                            } else {
+                                let _ = aries::control::permission::store_ask_mode();
+                                let _ = control.set_permission_mode_ask().await;
+                            }
+                        }
                         BridgeCommand::Quit => {
-                            emit_event(&BridgeEvent::TaskDone {
-                                ok: !failed,
-                                message: "Stopped.".into(),
-                            });
+                            if !reply_buf.trim().is_empty() {
+                                emit_event(&BridgeEvent::Reply {
+                                    text: reply_buf.trim().to_string(),
+                                    is_final: true,
+                                });
+                                reply_buf.clear();
+                            }
+                            emit_task_done_once(&mut task_done_emitted, !failed, "Stopped.".into());
                             break;
                         }
                     }

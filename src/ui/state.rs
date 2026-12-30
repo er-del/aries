@@ -158,6 +158,8 @@ pub struct UiPreferences {
     #[serde(default)]
     pub active_provider: Option<String>,
     #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
     pub custom_instructions: String,
     #[serde(default)]
     pub cursor_speed: CursorSpeed,
@@ -332,6 +334,7 @@ impl Default for UiPreferences {
             setup_skipped: false,
             hosted_screenshot_consent: None,
             active_provider: None,
+            active_model: None,
             custom_instructions: String::new(),
             cursor_speed: CursorSpeed::default(),
             cursor_motion_trails: true,

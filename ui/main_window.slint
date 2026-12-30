@@ -108,6 +108,13 @@ export struct TaskStepRow {
     timing: string,
 }
 
+export struct SessionRow {
+    id: string,
+    title: string,
+    active: bool,
+    turn-count: int,
+}
+
 component NavRow inherits Rectangle {
     in property <string> label;
     in property <image> icon;
@@ -435,6 +442,215 @@ component SettingRow inherits HorizontalLayout {
     @children
 }
 
+component SubTabBtn inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked;
+
+    height: 30px;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-sm;
+    background: root.selected
+        ? Theme.surface-bg
+        : (ta.has-hover ? (Theme.dark ? #ffffff0e : #0f172a08) : transparent);
+    border-width: root.selected ? 1px : 0px;
+    border-color: root.selected ? Theme.border-strong : transparent;
+    animate background { duration: Theme.anim-fast; }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        color: root.selected ? Theme.text-primary : Theme.text-secondary;
+        font-family: Theme.font-family;
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+component ProviderGroupRow inherits Rectangle {
+    in property <ProviderRow> provider;
+    in property <string> extra-badge: "";
+    in property <color> extra-badge-bg: Theme.ok-bg;
+    in property <color> extra-badge-fg: Theme.ok-fg;
+    in property <string> subtitle-override: "";
+    callback select-clicked();
+    callback key-clicked();
+
+    min-height: 58px;
+    border-radius: Theme.radius-sm;
+    background: root.provider.active
+        ? (Theme.dark ? #0f74f516 : #0f6cbd10)
+        : (row-ta.has-hover ? Theme.surface-elevated : Theme.surface-subtle);
+    border-width: 1px;
+    border-color: root.provider.active ? Theme.accent : Theme.border-subtle;
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
+
+    row-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.select-clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 12px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: root.provider.name;
+                    color: Theme.text-primary;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                if (root.extra-badge != ""): PillBadge {
+                    label: root.extra-badge;
+                    bg: root.extra-badge-bg;
+                    fg: root.extra-badge-fg;
+                    outline: transparent;
+                }
+                PillBadge {
+                    label: root.provider.is-local ? "Local" : "Cloud";
+                    bg: root.provider.is-local ? Theme.info-bg : Theme.surface-elevated;
+                    fg: root.provider.is-local ? Theme.info-fg : Theme.text-secondary;
+                    outline: transparent;
+                }
+                if (root.provider.key-configured): PillBadge {
+                    label: "Key saved";
+                    bg: Theme.ok-bg;
+                    fg: Theme.ok-fg;
+                    outline: transparent;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            Text {
+                text: root.subtitle-override != ""
+                    ? root.subtitle-override
+                    : (root.provider.default-model == "—" ? "Auto-detect local model" : root.provider.default-model);
+                color: Theme.text-muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                if (!root.provider.is-local && !root.provider.key-configured): Btn {
+                    label: "Set key";
+                    btn-height: 26px;
+                    clicked => { root.key-clicked(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Btn {
+                    label: root.provider.active ? "Active" : "Select";
+                    primary: root.provider.active;
+                    btn-height: 26px;
+                    clicked => { root.select-clicked(); }
+                }
+            }
+        }
+    }
+}
+
+component DeciderGroupRow inherits Rectangle {
+    in property <DeciderRow> item;
+    callback use-clicked();
+
+    min-height: 58px;
+    border-radius: Theme.radius-sm;
+    background: root.item.active
+        ? (Theme.dark ? #0f74f516 : #0f6cbd10)
+        : (dta.has-hover ? Theme.surface-elevated : Theme.surface-subtle);
+    border-width: 1px;
+    border-color: root.item.active ? Theme.accent : Theme.border-subtle;
+    animate background { duration: Theme.anim-fast; }
+    animate border-color { duration: Theme.anim-fast; }
+
+    dta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.use-clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 12px;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: root.item.name;
+                    color: Theme.text-primary;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                if (root.item.free-tier): PillBadge {
+                    label: "Free";
+                    bg: Theme.ok-bg;
+                    fg: Theme.ok-fg;
+                    outline: transparent;
+                }
+                if (root.item.is-local): PillBadge {
+                    label: "Local";
+                    bg: Theme.info-bg;
+                    fg: Theme.info-fg;
+                    outline: transparent;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            Text {
+                text: root.item.note;
+                color: Theme.text-muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                label: root.item.active ? "Active" : "Use";
+                primary: root.item.active;
+                btn-height: 26px;
+                clicked => { root.use-clicked(); }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "Aries";
     preferred-width: 820px;
@@ -482,6 +698,7 @@ export component MainWindow inherits Window {
     in-out property <bool> needs-setup: false;
 
     // Models & Helper / Decision model
+    in-out property <int> models-sub-tab: 0; // 0 = Primary, 1 = Helper & Decisions, 2 = API Keys & Advanced
     in-out property <string> active-provider: "Google Gemini";
     in-out property <string> active-provider-id: "gemini";
     in-out property <string> active-model: "gemini-3.5-flash-lite";
@@ -537,9 +754,31 @@ export component MainWindow inherits Window {
     in-out property <bool> mouse-pauses: false;
     in-out property <bool> keyboard-pauses: false;
 
-    // Shortcuts
-    in-out property <string> bar-hotkey: "Ctrl+Alt+Space";
-    in-out property <string> stop-hotkey: "Ctrl+Alt+S / Esc";
+    // Provider quota & daily usage (from telemetry/usage-*.jsonl + config/models.toml)
+    in-out property <string> quota-provider-label: "Google Gemini Live";
+    in-out property <string> quota-model-label: "gemini-live-1";
+    in-out property <string> quota-requests-label: "0 req today";
+    in-out property <string> quota-tokens-label: "0 in · 0 out (0% cached)";
+    in-out property <string> quota-cost-label: "$0.00 today";
+    in-out property <string> quota-limits-label: "No local cap configured";
+    in-out property <string> quota-status-note: "Tracked locally from telemetry/usage-*.jsonl.";
+    in-out property <float> quota-rpd-fraction: 0.0;
+    in-out property <bool> quota-has-cap: false;
+    in-out property <bool> quota-has-external-url: false;
+
+    // Sessions (strictly isolated context per session)
+    in-out property <string> active-session-id: "";
+    in-out property <string> active-session-title: "Session 1";
+    in-out property <[SessionRow]> session-rows: [];
+    in-out property <string> pending-delete-session-id: "";
+    in-out property <string> pending-delete-session-title: "";
+    in-out property <string> renaming-session-id: "";
+    in-out property <string> rename-session-draft: "";
+
+    // Shortcuts (all simple two-key combinations)
+    in-out property <string> bar-hotkey: "Alt+A";
+    in-out property <string> mic-hotkey: "Alt+Space";
+    in-out property <string> stop-hotkey: "Alt+S / Esc";
     in-out property <string> stop-extra-hotkey: "";
     in-out property <string> shortcut-feedback: "";
 
@@ -596,6 +835,12 @@ export component MainWindow inherits Window {
     callback allow-voice();
     callback open-command-bar();
     callback stop-task();
+    callback new-session();
+    callback switch-session(string);
+    callback delete-session(string);
+    callback rename-session(string, string);
+    callback clear-session();
+    callback refresh-quota();
     callback toggle-live-mode(bool);
     callback set-execution-style(string);
     callback copy-answer();
@@ -622,6 +867,9 @@ export component MainWindow inherits Window {
     callback select-decider(string);
     callback save-decider-config(string, string, string);
     callback siwc-sign-in();
+    callback siwc-cancel-sign-in();
+    callback siwc-dismiss-error();
+    callback siwc-reset-registration();
     callback siwc-sign-out();
     callback siwc-refresh-models();
     callback siwc-select-model(string);
@@ -930,6 +1178,276 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // Provider Usage & Quota card (live from local telemetry + models.toml caps)
+                    Card {
+                        background: Theme.surface-subtle;
+                        border-color: Theme.border;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 1px;
+                                    Text {
+                                        text: "PROVIDER USAGE · " + root.quota-provider-label + " (" + root.quota-model-label + ")";
+                                        color: Theme.text-muted;
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.4px;
+                                    }
+                                    Text {
+                                        text: root.quota-requests-label + " · " + root.quota-tokens-label + " · " + root.quota-cost-label;
+                                        color: Theme.text-primary;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    if (root.quota-has-external-url): Btn {
+                                        label: "Open usage";
+                                        btn-height: 24px;
+                                        clicked => { root.siwc-open-usage(); }
+                                    }
+                                    Btn {
+                                        label: "Refresh";
+                                        btn-height: 24px;
+                                        clicked => { root.refresh-quota(); }
+                                    }
+                                }
+                            }
+                            if (root.quota-has-cap): Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.surface-elevated;
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    height: parent.height;
+                                    width: parent.width * max(0.0, min(1.0, root.quota-rpd-fraction));
+                                    border-radius: 3px;
+                                    background: root.quota-rpd-fraction >= 0.9
+                                        ? Theme.danger-fg
+                                        : (root.quota-rpd-fraction >= 0.7 ? Theme.warn-fg : Theme.accent);
+                                }
+                            }
+                            Text {
+                                text: root.quota-limits-label + " — " + root.quota-status-note;
+                                color: Theme.text-muted;
+                                font-size: 10.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Session switcher bar (scrollable; each session has isolated context, rename, clear, and confirm-before-delete)
+                    Card {
+                        background: Theme.surface-subtle;
+                        border-color: Theme.border-subtle;
+                        border-radius: 10px;
+
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: stretch;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: "SESSION";
+                                        color: Theme.text-muted;
+                                        font-size: 9.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.6px;
+                                    }
+                                }
+
+                                Flickable {
+                                    horizontal-stretch: 1;
+                                    height: 28px;
+                                    content-width: ses-row-layout.preferred-width;
+                                    content-height: 28px;
+
+                                    ses-row-layout := HorizontalLayout {
+                                        spacing: 5px;
+                                        height: 28px;
+                                        alignment: start;
+
+                                        for ses in root.session-rows: VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 24px;
+                                                width: ses-chip.preferred-width + 14px;
+                                                border-radius: 12px;
+                                                background: ses.active ? Theme.accent : Theme.surface-bg;
+                                                border-width: 1px;
+                                                border-color: ses.active ? Theme.accent : Theme.border;
+
+                                                ses-chip := HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 4px;
+                                                    spacing: 4px;
+                                                    alignment: center;
+
+                                                    Rectangle {
+                                                        width: st.preferred-width;
+                                                        height: 22px;
+                                                        st := Text {
+                                                            text: ses.turn-count > 0 ? ses.title + " (" + ses.turn-count + ")" : ses.title;
+                                                            color: ses.active ? Theme.text-on-accent : Theme.text-secondary;
+                                                            font-size: 11px;
+                                                            font-weight: ses.active ? 600 : 500;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                root.pending-delete-session-id = "";
+                                                                root.switch-session(ses.id);
+                                                            }
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        width: 16px;
+                                                        height: 16px;
+                                                        y: 3px;
+                                                        border-radius: 8px;
+                                                        background: del-ta.has-hover ? (ses.active ? Theme.border-strong : Theme.surface-elevated) : transparent;
+                                                        Text {
+                                                            text: "×";
+                                                            color: ses.active ? Theme.text-on-accent : Theme.text-muted;
+                                                            font-size: 12px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        del-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            accessible-role: button;
+                                                            accessible-label: "Delete session " + ses.title;
+                                                            clicked => {
+                                                                root.renaming-session-id = "";
+                                                                root.pending-delete-session-id = ses.id;
+                                                                root.pending-delete-session-title = ses.title;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    alignment: end;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Btn {
+                                            label: "Rename";
+                                            btn-height: 24px;
+                                            clicked => {
+                                                root.pending-delete-session-id = "";
+                                                root.renaming-session-id = root.active-session-id;
+                                                root.rename-session-draft = root.active-session-title;
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Btn {
+                                            label: "Clear";
+                                            btn-height: 24px;
+                                            clicked => { root.clear-session(); }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Btn {
+                                            label: "+ New";
+                                            btn-height: 24px;
+                                            clicked => {
+                                                root.pending-delete-session-id = "";
+                                                root.renaming-session-id = "";
+                                                root.new-session();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Inline delete confirmation (prevents accidental one-click deletion)
+                            if (root.pending-delete-session-id != ""): HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: "Delete session \"" + root.pending-delete-session-title + "\"?";
+                                    color: Theme.danger-fg;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    wrap: word-wrap;
+                                }
+                                Btn {
+                                    label: "Delete";
+                                    danger: true;
+                                    btn-height: 22px;
+                                    clicked => {
+                                        root.delete-session(root.pending-delete-session-id);
+                                        root.pending-delete-session-id = "";
+                                        root.pending-delete-session-title = "";
+                                    }
+                                }
+                                Btn {
+                                    label: "Cancel";
+                                    btn-height: 22px;
+                                    clicked => {
+                                        root.pending-delete-session-id = "";
+                                        root.pending-delete-session-title = "";
+                                    }
+                                }
+                            }
+
+                            // Inline rename input
+                            if (root.renaming-session-id != ""): HorizontalLayout {
+                                spacing: 6px;
+                                alignment: stretch;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: 26px;
+                                    placeholder-text: "Session name";
+                                    text <=> root.rename-session-draft;
+                                    accepted(v) => {
+                                        root.rename-session(root.renaming-session-id, v);
+                                        root.renaming-session-id = "";
+                                    }
+                                }
+                                Btn {
+                                    label: "Save";
+                                    primary: true;
+                                    btn-height: 24px;
+                                    clicked => {
+                                        root.rename-session(root.renaming-session-id, root.rename-session-draft);
+                                        root.renaming-session-id = "";
+                                    }
+                                }
+                                Btn {
+                                    label: "Cancel";
+                                    btn-height: 24px;
+                                    clicked => { root.renaming-session-id = ""; }
+                                }
+                            }
+                        }
+                    }
+
                     // Optional update banner
                     if (root.update-banner != ""): Card {
                         HorizontalLayout {
@@ -941,65 +1459,79 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Freefall-style command bar: circular mic + input + shortcut chip
+                    // Freefall-style command bar: circular mic + input + shortcut chip + Run
                     Card {
                         background: Theme.surface-bg;
                         border-color: root.mic-on ? Theme.accent : Theme.border-strong;
                         border-radius: 12px;
+                        height: 48px;
 
                         HorizontalLayout {
-                            padding: 8px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
                             spacing: 8px;
 
-                            Rectangle {
-                                width: 32px;
-                                height: 32px;
-                                border-radius: 16px;
-                                background: root.mic-on ? Theme.accent : transparent;
-                                border-width: 1.5px;
-                                border-color: Theme.accent;
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.toggle-mic(); }
-                                }
-                                Image {
-                                    width: 15px;
-                                    height: 15px;
-                                    x: 8.5px;
-                                    y: 8.5px;
-                                    source: root.mic-on
-                                        ? @image-url("../assets/ui/icons/mic-listening.svg")
-                                        : @image-url("../assets/ui/icons/mic.svg");
-                                    colorize: root.mic-on ? #ffffff : Theme.accent;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 16px;
+                                    background: root.mic-on ? Theme.accent : transparent;
+                                    border-width: 1.5px;
+                                    border-color: Theme.accent;
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-mic(); }
+                                    }
+                                    Image {
+                                        width: 15px;
+                                        height: 15px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: root.mic-on
+                                            ? @image-url("../assets/ui/icons/mic-listening.svg")
+                                            : @image-url("../assets/ui/icons/mic.svg");
+                                        colorize: root.mic-on ? #ffffff : Theme.accent;
+                                    }
                                 }
                             }
 
-                            LineEdit {
+                            VerticalLayout {
                                 horizontal-stretch: 1;
-                                height: 32px;
-                                text <=> root.ask-draft;
-                                placeholder-text: "Ask Aries to do something…";
-                                accepted(val) => {
-                                    root.submit-ask(val);
-                                    root.ask-draft = "";
+                                alignment: center;
+                                LineEdit {
+                                    height: 32px;
+                                    text <=> root.ask-draft;
+                                    placeholder-text: "Ask Aries to do something…";
+                                    accepted(val) => {
+                                        root.submit-ask(val);
+                                        root.ask-draft = "";
+                                    }
                                 }
                             }
 
-                            PillBadge {
-                                y: 6px;
-                                label: root.bar-hotkey;
-                                bg: Theme.surface-subtle;
-                                fg: Theme.text-muted;
+                            VerticalLayout {
+                                alignment: center;
+                                PillBadge {
+                                    label: root.bar-hotkey;
+                                    bg: Theme.surface-subtle;
+                                    fg: Theme.text-muted;
+                                }
                             }
 
-                            Btn {
-                                label: "Run";
-                                primary: true;
-                                btn-height: 30px;
-                                y: 1px;
-                                clicked => {
-                                    root.submit-ask(root.ask-draft);
-                                    root.ask-draft = "";
+                            VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    label: "Run";
+                                    primary: true;
+                                    btn-height: 30px;
+                                    clicked => {
+                                        root.submit-ask(root.ask-draft);
+                                        root.ask-draft = "";
+                                    }
                                 }
                             }
                         }
@@ -1010,7 +1542,7 @@ export component MainWindow inherits Window {
                         padding-right: 2px;
                         spacing: 6px;
                         Text {
-                            text: "Press " + root.bar-hotkey + " from any app · Mic: " + root.mic-state;
+                            text: "Bar: " + root.bar-hotkey + " · Mic: " + root.mic-hotkey + " (" + root.mic-state + ") · Stop: " + root.stop-hotkey;
                             color: Theme.text-muted;
                             font-size: 11px;
                             horizontal-stretch: 1;
@@ -1120,7 +1652,7 @@ export component MainWindow inherits Window {
                                     : (root.execution-style == "background"
                                         ? "Works inside the target app while you keep working. Ask-first confirmations stay active."
                                         : (root.execution-style == "drive"
-                                            ? "Uses your real mouse and keyboard (Full mode). Press Esc twice to stop immediately."
+                                            ? "Uses your real mouse and keyboard (Full mode). Press Alt+S or Esc to stop immediately."
                                             : "Explains, points, and highlights steps. You do the clicking."));
                                 color: Theme.text-secondary;
                                 font-size: 11.5px;
@@ -1702,305 +2234,725 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // ---- 5. SETTINGS -> MODELS (Primary + ChatGPT/Codex + Helper/Decision + Custom + Keys) ----
+            // ---- 5. SETTINGS -> MODELS (Segmented: Primary | Helper & Decisions | API Keys & Advanced) ----
             if (root.active-tab == MainTab.models): ScrollView {
                 VerticalLayout {
                     padding: 18px;
-                    spacing: 12px;
+                    spacing: 14px;
                     alignment: start;
-                    Text { text: "Models & Helper"; color: Theme.text-primary; font-family: Theme.font-display; font-size: 18px; font-weight: 700; }
 
-                    // Continue with ChatGPT (OpenAI SIWC OAuth PKCE — no API key, zero tokens in UI)
-                    Card {
-                        border-color: root.siwc-connected ? Theme.accent : Theme.border;
+                    // Header row
+                    HorizontalLayout {
+                        spacing: 12px;
                         VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            HorizontalLayout {
-                                SectionTitle { text: "CONTINUE WITH CHATGPT"; horizontal-stretch: 1; }
-                                PillBadge {
-                                    label: root.siwc-connected ? "Connected" : "No API key";
-                                    bg: root.siwc-connected ? Theme.ok-bg : Theme.surface-elevated;
-                                    fg: root.siwc-connected ? Theme.ok-fg : Theme.text-secondary;
-                                    outline: transparent;
-                                }
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "Models";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-display;
+                                font-size: 18px;
+                                font-weight: 700;
                             }
                             Text {
-                                text: root.siwc-connected
-                                    ? ("Account: " + root.siwc-account-label + " · " + root.siwc-status-text)
-                                    : root.siwc-status-text;
-                                color: root.siwc-is-error
-                                    ? Theme.danger-fg
-                                    : (root.siwc-connected ? Theme.ok-fg : Theme.text-secondary);
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                alignment: start;
-                                if (!root.siwc-connected): Btn {
-                                    label: root.siwc-busy ? "Waiting for browser…" : "Continue with ChatGPT";
-                                    primary: true;
-                                    enabled-btn: !root.siwc-busy;
-                                    clicked => { root.siwc-sign-in(); }
-                                }
-                                if (root.siwc-connected): Btn {
-                                    label: "Refresh models";
-                                    enabled-btn: !root.siwc-busy;
-                                    clicked => { root.siwc-refresh-models(); }
-                                }
-                                if (root.siwc-connected): Btn {
-                                    label: "Manage usage";
-                                    clicked => { root.siwc-open-usage(); }
-                                }
-                                if (root.siwc-connected): Btn {
-                                    label: "Sign out";
-                                    danger: true;
-                                    clicked => { root.siwc-sign-out(); }
-                                }
-                            }
-                            if (root.siwc-connected && root.siwc-models.length == 0 && !root.siwc-busy): Text {
-                                text: "No listable models returned yet. Click Refresh models to load models from your ChatGPT plan.";
+                                text: "Choose how Aries connects, configure the helper model, or manage encrypted keys.";
                                 color: Theme.text-muted;
-                                font-size: 11px;
+                                font-size: 11.5px;
                                 wrap: word-wrap;
                             }
-                            if (root.siwc-connected && root.siwc-models.length > 0): VerticalLayout {
-                                spacing: 4px;
-                                Text { text: "Models available on your ChatGPT plan:"; color: Theme.text-secondary; font-size: 11px; }
-                                for sm in root.siwc-models: HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: sm.display-name + "  (" + sm.slug + ")";
-                                        color: Theme.text-primary;
-                                        font-size: 11.5px;
-                                        horizontal-stretch: 1;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    Btn {
-                                        label: root.siwc-selected-model == sm.slug ? "Selected" : "Use";
-                                        primary: root.siwc-selected-model == sm.slug;
-                                        btn-height: 22px;
-                                        clicked => { root.siwc-select-model(sm.slug); }
-                                    }
-                                }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            PillBadge {
+                                label: "Active: " + root.active-provider;
+                                bg: Theme.info-bg;
+                                fg: Theme.info-fg;
+                                outline: transparent;
                             }
                         }
                     }
 
-                    // ChatGPT / Codex CLI login provider (optional fallback)
-                    Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            HorizontalLayout {
-                                SectionTitle { text: "CHATGPT PLAN (VIA CODEX CLI)"; horizontal-stretch: 1; }
-                                PillBadge {
-                                    label: root.codex-usable ? "Signed in" : "Optional";
-                                    bg: root.codex-usable ? Theme.ok-bg : Theme.surface-elevated;
-                                    fg: root.codex-usable ? Theme.ok-fg : Theme.text-secondary;
-                                    outline: transparent;
-                                }
+                    // Segmented sub-tab switcher
+                    Rectangle {
+                        height: 38px;
+                        border-radius: Theme.radius-md;
+                        background: Theme.surface-subtle;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 4px;
+                            SubTabBtn {
+                                label: "Primary";
+                                selected: root.models-sub-tab == 0;
+                                clicked => { root.models-sub-tab = 0; }
                             }
-                            Text {
-                                text: root.codex-status-text + " · Default model: gpt-6-luna. Aries never reads Codex credential files.";
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
+                            SubTabBtn {
+                                label: "Helper & Decisions";
+                                selected: root.models-sub-tab == 1;
+                                clicked => { root.models-sub-tab = 1; }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                CheckBox {
-                                    text: "Use my ChatGPT plan";
-                                    checked <=> root.use-chatgpt-plan;
-                                    enabled: root.codex-usable || root.use-chatgpt-plan;
-                                    toggled => { root.toggle-use-chatgpt-plan(self.checked); }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                Btn { label: "Check again"; btn-height: 24px; clicked => { root.check-codex-plan(); } }
-                                if (root.codex-can-sign-in): Btn { label: "Sign in with ChatGPT"; primary: true; btn-height: 24px; clicked => { root.sign-in-codex(); } }
+                            SubTabBtn {
+                                label: "API Keys & Advanced";
+                                selected: root.models-sub-tab == 2;
+                                clicked => { root.models-sub-tab = 2; }
                             }
                         }
                     }
 
-                    // Helper / Decision Model (Google Gemini Decision, JEV, OpenRouter JEV, Local, Ollama, Custom)
-                    Card {
-                        border-color: Theme.accent;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-                            HorizontalLayout {
-                                SectionTitle { text: "HELPER / DECISION MODEL"; horizontal-stretch: 1; }
-                                PillBadge { label: "Active: " + root.decider-provider-name; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
-                            }
-                            Text {
-                                text: "Handles fast yes/no safety checks, step verification, and wake filtering. Defaults to Built-in Local (free, offline).";
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            for d in root.decider-providers: Rectangle {
-                                min-height: 64px;
-                                border-radius: Theme.radius-sm;
-                                background: Theme.surface-subtle;
-                                border-width: 1px;
-                                border-color: d.active ? Theme.accent : Theme.border-subtle;
+                    // ===== SUB-TAB 0: PRIMARY =====
+                    if (root.models-sub-tab == 0): VerticalLayout {
+                        spacing: 12px;
+
+                        // Active Provider Quota summary
+                        Card {
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
                                 HorizontalLayout {
-                                    padding: 12px;
-                                    spacing: 12px;
+                                    spacing: 8px;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        SectionTitle { text: "ACTIVE PROVIDER QUOTA"; }
+                                        Text {
+                                            text: root.quota-provider-label + " · " + root.quota-model-label + " — " + root.quota-requests-label;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: root.quota-tokens-label + " · " + root.quota-cost-label;
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        if (root.quota-has-external-url): Btn {
+                                            label: "Open usage";
+                                            btn-height: 26px;
+                                            clicked => { root.siwc-open-usage(); }
+                                        }
+                                        Btn {
+                                            label: "Refresh";
+                                            btn-height: 26px;
+                                            clicked => { root.refresh-quota(); }
+                                        }
+                                    }
+                                }
+                                if (root.quota-has-cap): Rectangle {
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: Theme.surface-elevated;
+                                    Rectangle {
+                                        x: 0px;
+                                        y: 0px;
+                                        height: parent.height;
+                                        width: parent.width * max(0.0, min(1.0, root.quota-rpd-fraction));
+                                        border-radius: 3px;
+                                        background: root.quota-rpd-fraction >= 0.9
+                                            ? Theme.danger-fg
+                                            : (root.quota-rpd-fraction >= 0.7 ? Theme.warn-fg : Theme.accent);
+                                    }
+                                }
+                                Text {
+                                    text: root.quota-limits-label + " · " + root.quota-status-note;
+                                    color: Theme.text-muted;
+                                    font-size: 10.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // Unified ChatGPT Account card (SIWC OAuth + Codex CLI fallback merged cleanly)
+                        Card {
+                            border-color: (root.siwc-connected || root.use-chatgpt-plan) ? Theme.accent : (root.siwc-is-error ? Theme.danger-fg : Theme.border);
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        SectionTitle { text: "SIGN IN WITH ACCOUNT (CHATGPT)"; }
+                                        Text {
+                                            text: "Use your ChatGPT plan without pasting an API key.";
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                    VerticalLayout {
                                         alignment: center;
-                                        spacing: 4px;
+                                        PillBadge {
+                                            label: root.siwc-busy
+                                                ? "Waiting…"
+                                                : (root.siwc-connected
+                                                    ? "Connected"
+                                                    : (root.siwc-is-error
+                                                        ? "Error"
+                                                        : (root.codex-usable ? "Codex Ready" : "Optional")));
+                                            bg: root.siwc-busy
+                                                ? Theme.info-bg
+                                                : (root.siwc-connected || root.codex-usable
+                                                    ? Theme.ok-bg
+                                                    : (root.siwc-is-error ? Theme.danger-bg : Theme.surface-elevated));
+                                            fg: root.siwc-busy
+                                                ? Theme.info-fg
+                                                : (root.siwc-connected || root.codex-usable
+                                                    ? Theme.ok-fg
+                                                    : (root.siwc-is-error ? Theme.danger-fg : Theme.text-secondary));
+                                            outline: transparent;
+                                        }
+                                    }
+                                }
+
+                                // Busy / waiting for browser state with Cancel button
+                                if (root.siwc-busy): Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.info-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.accent;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                background: Theme.accent;
+                                                opacity: 0.4 + 0.6 * abs(sin(animation-tick() / 650ms * 180deg));
+                                            }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.siwc-status-text;
+                                            color: Theme.text-primary;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Btn {
+                                                label: "Cancel";
+                                                btn-height: 26px;
+                                                clicked => { root.siwc-cancel-sign-in(); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Error state with Retry, Dismiss, and Switch to API Key
+                                if (!root.siwc-busy && root.siwc-is-error): Rectangle {
+                                    border-radius: Theme.radius-sm;
+                                    background: Theme.danger-bg;
+                                    border-width: 1px;
+                                    border-color: Theme.danger-fg;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.siwc-status-text;
+                                            color: Theme.danger-fg;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
                                         HorizontalLayout {
                                             spacing: 8px;
                                             alignment: start;
-                                            Text { text: d.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-                                            if (d.free-tier): PillBadge { label: "Free"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
-                                            if (d.is-local): PillBadge { label: "Local"; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
-                                            Rectangle { horizontal-stretch: 1; }
+                                            Btn {
+                                                label: "Retry sign-in";
+                                                primary: true;
+                                                btn-height: 26px;
+                                                clicked => { root.siwc-sign-in(); }
+                                            }
+                                            Btn {
+                                                label: "New account";
+                                                btn-height: 26px;
+                                                clicked => { root.siwc-reset-registration(); }
+                                            }
+                                            Btn {
+                                                label: "Use API key";
+                                                btn-height: 26px;
+                                                clicked => {
+                                                    root.siwc-dismiss-error();
+                                                    root.models-sub-tab = 2;
+                                                }
+                                            }
+                                            Btn {
+                                                label: "Dismiss";
+                                                btn-height: 26px;
+                                                clicked => { root.siwc-dismiss-error(); }
+                                            }
                                         }
-                                        Text { text: d.note; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
+                                    }
+                                }
+
+                                // Idle or Connected actions
+                                if (!root.siwc-busy && !root.siwc-connected && !root.siwc-is-error): HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Btn {
+                                        label: "Continue with ChatGPT";
+                                        primary: true;
+                                        btn-height: 28px;
+                                        clicked => { root.siwc-sign-in(); }
+                                    }
+                                    Text {
+                                        text: "Requires ChatGPT Plus/Pro (Free plans use Codex CLI or API keys)";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if (root.siwc-connected): VerticalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: "Account: " + root.siwc-account-label + " · " + root.siwc-status-text;
+                                        color: Theme.ok-fg;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Btn {
+                                            label: "Refresh models";
+                                            enabled-btn: !root.siwc-busy;
+                                            btn-height: 26px;
+                                            clicked => { root.siwc-refresh-models(); }
+                                        }
+                                        Btn {
+                                            label: "Manage usage";
+                                            btn-height: 26px;
+                                            clicked => { root.siwc-open-usage(); }
+                                        }
+                                        Btn {
+                                            label: "Sign out";
+                                            danger: true;
+                                            btn-height: 26px;
+                                            clicked => { root.siwc-sign-out(); }
+                                        }
+                                    }
+                                    if (root.siwc-models.length == 0 && !root.siwc-busy): Text {
+                                        text: "No listable models returned yet. Click Refresh models to load models from your ChatGPT plan.";
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    if (root.siwc-models.length > 0): VerticalLayout {
+                                        spacing: 4px;
+                                        Text { text: "Models available on your ChatGPT plan:"; color: Theme.text-secondary; font-size: 11px; }
+                                        for sm in root.siwc-models: HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: sm.display-name + "  (" + sm.slug + ")";
+                                                color: Theme.text-primary;
+                                                font-size: 11.5px;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Btn {
+                                                label: root.siwc-selected-model == sm.slug ? "Selected" : "Use";
+                                                primary: root.siwc-selected-model == sm.slug;
+                                                btn-height: 22px;
+                                                clicked => { root.siwc-select-model(sm.slug); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Unified Codex CLI fallback row inside the SAME card (no duplicate card!)
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        alignment: center;
+                                        Text {
+                                            text: "Codex CLI fallback: " + root.codex-status-text;
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: "Default model: gpt-6-luna · Never reads Codex credential files.";
+                                            color: Theme.text-muted;
+                                            font-size: 10.5px;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        CheckBox {
+                                            text: "Use plan";
+                                            checked <=> root.use-chatgpt-plan;
+                                            enabled: root.codex-usable || root.use-chatgpt-plan;
+                                            toggled => { root.toggle-use-chatgpt-plan(self.checked); }
+                                        }
                                     }
                                     VerticalLayout {
                                         alignment: center;
                                         Btn {
-                                            label: d.active ? "Active" : "Use";
-                                            primary: d.active;
-                                            btn-height: 26px;
-                                            clicked => { root.select-decider(d.id); }
+                                            label: "Check";
+                                            btn-height: 24px;
+                                            clicked => { root.check-codex-plan(); }
+                                        }
+                                    }
+                                    if (root.codex-can-sign-in): VerticalLayout {
+                                        alignment: center;
+                                        Btn {
+                                            label: "Codex sign-in";
+                                            btn-height: 24px;
+                                            clicked => { root.sign-in-codex(); }
                                         }
                                     }
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    height: 28px;
-                                    text <=> root.decider-model;
-                                    placeholder-text: "Decision model ID (e.g. gemini-decision-2)";
-                                }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    height: 28px;
-                                    text <=> root.decider-endpoint;
-                                    placeholder-text: "Custom endpoint URL (optional)";
-                                }
-                                Btn {
-                                    label: "Save";
-                                    primary: true;
-                                    btn-height: 28px;
-                                    clicked => { root.save-decider-config(root.decider-provider-id, root.decider-model, root.decider-endpoint); }
-                                }
-                            }
-                            if (root.decider-feedback != ""): Text { text: root.decider-feedback; color: Theme.info-fg; font-size: 11px; }
                         }
-                    }
 
-                    // Custom primary endpoint
-                    Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            SectionTitle { text: "CUSTOM PRIMARY MODEL ENDPOINT"; }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    height: 28px;
-                                    text <=> root.custom-endpoint;
-                                    placeholder-text: "https://your-server/v1";
-                                }
-                                LineEdit {
-                                    width: 170px;
-                                    height: 28px;
-                                    text <=> root.custom-model;
-                                    placeholder-text: "Model ID";
-                                }
-                                Btn {
-                                    label: "Apply";
-                                    primary: true;
-                                    btn-height: 28px;
-                                    clicked => { root.save-custom-endpoint(root.custom-endpoint, root.custom-model); }
-                                }
-                            }
-                            if (root.custom-endpoint-feedback != ""): Text { text: root.custom-endpoint-feedback; color: Theme.info-fg; font-size: 11px; }
-                        }
-                    }
-
-                    // API Keys manager (Windows Credential Manager)
-                    Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            SectionTitle { text: "API KEYS (WINDOWS CREDENTIAL MANAGER)"; }
-                            Text {
-                                text: "Active: " + root.active-provider + " · Keys stay encrypted in Windows Credential Manager, never in config files or logs.";
-                                color: Theme.text-muted;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            HorizontalLayout {
-                                spacing: 6px;
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    height: 28px;
-                                    input-type: InputType.password;
-                                    text <=> root.api-key-draft;
-                                    placeholder-text: "Paste key for " + root.active-provider;
-                                }
-                                Btn {
-                                    label: "Save";
-                                    primary: true;
-                                    btn-height: 28px;
-                                    clicked => {
-                                        root.save-provider-key(root.active-provider-id, root.api-key-draft);
-                                        root.api-key-draft = "";
+                        // Grouped Primary Providers (duplicate chatgpt_siwc removed from list!)
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "RECOMMENDED (API KEY)"; }
+                                Rectangle { height: 8px; }
+                                for p in root.providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (p.id == "gemini" || p.id == "gemini_live"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        ProviderGroupRow {
+                                            provider: p;
+                                            extra-badge: p.id == "gemini" ? "Recommended · Free tier" : "Free tier · Live";
+                                            subtitle-override: p.id == "gemini_live"
+                                                ? (p.default-model + " · Realtime voice/video · Shares GEMINI_API_KEY")
+                                                : (p.default-model + " · Fast vision & planning");
+                                            select-clicked => { root.select-provider(p.id); }
+                                            key-clicked => {
+                                                root.select-provider(p.id);
+                                                root.models-sub-tab = 2;
+                                            }
+                                        }
                                     }
                                 }
-                                Btn { label: "Test"; btn-height: 28px; clicked => { root.test-provider(root.active-provider-id); } }
-                                Btn { label: "Remove"; btn-height: 28px; clicked => { root.remove-provider-key(root.active-provider-id); } }
                             }
-                            if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.info-fg; font-size: 11px; wrap: word-wrap; }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "LOCAL & PRIVATE (NO API KEY)"; }
+                                Rectangle { height: 8px; }
+                                for p in root.providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (p.is-local): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        ProviderGroupRow {
+                                            provider: p;
+                                            select-clicked => { root.select-provider(p.id); }
+                                            key-clicked => { root.models-sub-tab = 2; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "OTHER CLOUD PROVIDERS"; }
+                                Rectangle { height: 8px; }
+                                for p in root.providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (!p.is-local && p.id != "gemini" && p.id != "gemini_live" && p.id != "chatgpt_siwc"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        ProviderGroupRow {
+                                            provider: p;
+                                            select-clicked => { root.select-provider(p.id); }
+                                            key-clicked => {
+                                                root.select-provider(p.id);
+                                                root.models-sub-tab = 2;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    // Provider registry list
-                    Card {
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 8px;
-                            SectionTitle { text: "PRIMARY PROVIDERS"; }
-                            for p in root.providers: Rectangle {
-                                min-height: 62px;
-                                border-radius: Theme.radius-sm;
-                                background: Theme.surface-subtle;
-                                border-width: 1px;
-                                border-color: p.active ? Theme.accent : Theme.border-subtle;
+                    // ===== SUB-TAB 1: HELPER & DECISIONS =====
+                    if (root.models-sub-tab == 1): VerticalLayout {
+                        spacing: 12px;
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 4px;
                                 HorizontalLayout {
-                                    padding: 12px;
-                                    spacing: 12px;
+                                    SectionTitle { text: "HELPER / DECISION MODEL"; horizontal-stretch: 1; }
+                                    PillBadge {
+                                        label: "Active: " + root.decider-provider-name;
+                                        bg: Theme.info-bg;
+                                        fg: Theme.info-fg;
+                                        outline: transparent;
+                                    }
+                                }
+                                Text {
+                                    text: "Runs fast yes/no safety checks, step verification, and wake filtering. Defaults to Built-in Local (free, offline).";
+                                    color: Theme.text-muted;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "OFFLINE & LOCAL"; }
+                                Rectangle { height: 8px; }
+                                for d in root.decider-providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (d.id == "local" || d.id == "ollama" || d.id == "disabled"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        DeciderGroupRow {
+                                            item: d;
+                                            use-clicked => { root.select-decider(d.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "FREE CLOUD DECISIONS"; }
+                                Rectangle { height: 8px; }
+                                for d in root.decider-providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (d.id == "gemini_decision" || d.id == "jev" || d.id == "openrouter_jev"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        DeciderGroupRow {
+                                            item: d;
+                                            use-clicked => { root.select-decider(d.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "PAID & CUSTOM"; }
+                                Rectangle { height: 8px; }
+                                for d in root.decider-providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (d.id != "local" && d.id != "ollama" && d.id != "disabled" && d.id != "gemini_decision" && d.id != "jev" && d.id != "openrouter_jev"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        DeciderGroupRow {
+                                            item: d;
+                                            use-clicked => { root.select-decider(d.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                SectionTitle { text: "MODEL & ENDPOINT OVERRIDE"; }
+                                HorizontalLayout {
+                                    spacing: 8px;
                                     VerticalLayout {
                                         horizontal-stretch: 1;
-                                        alignment: center;
                                         spacing: 4px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: start;
-                                            Text { text: p.name; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-                                            PillBadge { label: p.is-local ? "Local" : "Hosted"; bg: p.is-local ? Theme.info-bg : Theme.surface-elevated; fg: p.is-local ? Theme.info-fg : Theme.text-secondary; outline: transparent; }
-                                            if (p.key-configured): PillBadge { label: "Key saved"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
-                                            Rectangle { horizontal-stretch: 1; }
+                                        Text { text: "Decision model ID"; color: Theme.text-secondary; font-size: 11px; }
+                                        LineEdit {
+                                            height: 28px;
+                                            text <=> root.decider-model;
+                                            placeholder-text: "e.g. gemini-decision-2";
                                         }
-                                        Text { text: p.default-model; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
                                     }
                                     VerticalLayout {
-                                        alignment: center;
-                                        Btn { label: p.active ? "Active" : "Select"; primary: p.active; btn-height: 26px; clicked => { root.select-provider(p.id); } }
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "Custom endpoint URL (optional)"; color: Theme.text-secondary; font-size: 11px; }
+                                        LineEdit {
+                                            height: 28px;
+                                            text <=> root.decider-endpoint;
+                                            placeholder-text: "https://your-server/v1";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: end;
+                                        Btn {
+                                            label: "Save";
+                                            primary: true;
+                                            btn-height: 28px;
+                                            clicked => { root.save-decider-config(root.decider-provider-id, root.decider-model, root.decider-endpoint); }
+                                        }
                                     }
                                 }
+                                if (root.decider-feedback != ""): Text { text: root.decider-feedback; color: Theme.info-fg; font-size: 11px; }
+                            }
+                        }
+                    }
+
+                    // ===== SUB-TAB 2: API KEYS & ADVANCED =====
+                    if (root.models-sub-tab == 2): VerticalLayout {
+                        spacing: 12px;
+
+                        // API Keys manager (Windows Credential Manager)
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    SectionTitle { text: "API KEYS (WINDOWS CREDENTIAL MANAGER)"; horizontal-stretch: 1; }
+                                    PillBadge {
+                                        label: root.active-provider;
+                                        bg: Theme.info-bg;
+                                        fg: Theme.info-fg;
+                                        outline: transparent;
+                                    }
+                                }
+                                Text {
+                                    text: "Keys stay encrypted in Windows Credential Manager — never written to config files or logs.";
+                                    color: Theme.text-muted;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
+                                }
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Text { text: "Key for " + root.active-provider; color: Theme.text-secondary; font-size: 11px; font-weight: 600; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            height: 30px;
+                                            input-type: InputType.password;
+                                            text <=> root.api-key-draft;
+                                            placeholder-text: "Paste API key for " + root.active-provider;
+                                        }
+                                        Btn {
+                                            label: "Save";
+                                            primary: true;
+                                            btn-height: 30px;
+                                            clicked => {
+                                                root.save-provider-key(root.active-provider-id, root.api-key-draft);
+                                                root.api-key-draft = "";
+                                            }
+                                        }
+                                        Btn { label: "Test"; btn-height: 30px; clicked => { root.test-provider(root.active-provider-id); } }
+                                        Btn { label: "Remove"; btn-height: 30px; clicked => { root.remove-provider-key(root.active-provider-id); } }
+                                    }
+                                }
+                                if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.info-fg; font-size: 11px; wrap: word-wrap; }
+
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                Text { text: "Select a hosted provider to manage its key:"; color: Theme.text-secondary; font-size: 11px; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    for p in root.providers: VerticalLayout {
+                                        spacing: 0px;
+                                        if (!p.is-local && p.id != "chatgpt_siwc"): VerticalLayout {
+                                            padding-bottom: 3px;
+                                            Rectangle {
+                                                height: 34px;
+                                                border-radius: Theme.radius-sm;
+                                                background: p.active ? (Theme.dark ? #0f74f516 : #0f6cbd10) : (kta.has-hover ? Theme.surface-elevated : transparent);
+                                                border-width: p.active ? 1px : 0px;
+                                                border-color: Theme.accent;
+                                                kta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.select-provider(p.id); }
+                                                }
+                                                HorizontalLayout {
+                                                    padding-left: 10px;
+                                                    padding-right: 10px;
+                                                    spacing: 8px;
+                                                    Text {
+                                                        text: p.name;
+                                                        color: Theme.text-primary;
+                                                        font-size: 12px;
+                                                        font-weight: p.active ? 600 : 400;
+                                                        horizontal-stretch: 1;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    VerticalLayout {
+                                                        alignment: center;
+                                                        PillBadge {
+                                                            label: p.key-configured ? "Saved" : "Missing";
+                                                            bg: p.key-configured ? Theme.ok-bg : Theme.surface-elevated;
+                                                            fg: p.key-configured ? Theme.ok-fg : Theme.text-muted;
+                                                            outline: transparent;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Custom primary endpoint
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                SectionTitle { text: "CUSTOM PRIMARY MODEL ENDPOINT"; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+                                        Text { text: "OpenAI-compatible base URL"; color: Theme.text-secondary; font-size: 11px; }
+                                        LineEdit {
+                                            height: 30px;
+                                            text <=> root.custom-endpoint;
+                                            placeholder-text: "https://your-server/v1";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        width: 170px;
+                                        spacing: 4px;
+                                        Text { text: "Model ID"; color: Theme.text-secondary; font-size: 11px; }
+                                        LineEdit {
+                                            height: 30px;
+                                            text <=> root.custom-model;
+                                            placeholder-text: "Model ID";
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: end;
+                                        Btn {
+                                            label: "Apply";
+                                            primary: true;
+                                            btn-height: 30px;
+                                            clicked => { root.save-custom-endpoint(root.custom-endpoint, root.custom-model); }
+                                        }
+                                    }
+                                }
+                                if (root.custom-endpoint-feedback != ""): Text { text: root.custom-endpoint-feedback; color: Theme.info-fg; font-size: 11px; }
                             }
                         }
                     }
@@ -2123,6 +3075,11 @@ export component MainWindow inherits Window {
                             spacing: 12px;
                             SectionTitle { text: "GLOBAL KEYS"; }
                             SettingRow {
+                                title: "Start / toggle mic";
+                                subtitle: "Two-key voice trigger from any app.";
+                                PillBadge { label: root.mic-hotkey; }
+                            }
+                            SettingRow {
                                 title: "Open command bar / Ask";
                                 subtitle: "Focuses the Aries command bar from any app.";
                                 LineEdit { width: 160px; height: 28px; text <=> root.bar-hotkey; }
@@ -2130,7 +3087,7 @@ export component MainWindow inherits Window {
                             SettingRow {
                                 title: "Stop everything";
                                 subtitle: "Always active; cannot be disabled.";
-                                PillBadge { label: "Esc Esc / " + root.stop-hotkey; }
+                                PillBadge { label: root.stop-hotkey; }
                             }
                             SettingRow {
                                 title: "Extra stop hotkey (optional)";

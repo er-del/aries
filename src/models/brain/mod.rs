@@ -10,8 +10,10 @@ pub(super) mod media;
 pub(crate) mod ollama;
 pub(crate) mod openai_compat;
 pub(crate) mod qwen_omni_realtime;
+pub(crate) mod reasoning_policy;
 pub(crate) mod responses;
 pub(crate) mod siwc_responses;
+pub(crate) mod streaming;
 pub(super) mod tools;
 pub(super) mod trace;
 pub(super) mod transport;
@@ -270,7 +272,7 @@ pub fn build_with_vision(
             .model
             .clone()
             .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "gpt-6.2-sol".into());
+            .unwrap_or_else(|| "gpt-6-luna".into());
         let base_url = profile
             .endpoint_url()
             .unwrap_or(siwc_responses::DEFAULT_API_BASE_URL)

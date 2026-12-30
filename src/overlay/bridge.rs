@@ -55,6 +55,10 @@ pub enum BridgeEvent {
         y: i32,
         click: bool,
     },
+    Reply {
+        text: String,
+        is_final: bool,
+    },
     TaskDone {
         ok: bool,
         message: String,
@@ -86,6 +90,12 @@ pub enum BridgeCommand {
     BargeInPause {
         reason: String,
     },
+    /// Sync the user-selected execution mode (`"dry-run"` | `"background"` | `"drive"` | `"guide"`)
+    /// and locally authorized permission mode from the parent UI's private stdio pipe.
+    SetExecutionMode {
+        mode: String,
+        full_mode: bool,
+    },
     Quit,
 }
 
@@ -94,12 +104,82 @@ pub fn is_ui_bridge_enabled() -> bool {
     std::env::var(UI_BRIDGE_ENV).ok().as_deref() == Some("1")
 }
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static PIPE_BROKEN: AtomicBool = AtomicBool::new(false);
+static MALFORMED_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Write one framed [`BridgeEvent`] line to `writer` and flush immediately.
+pub fn write_event_to(writer: &mut impl Write, event: &BridgeEvent) -> io::Result<()> {
+    let json = serde_json::to_string(event)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    writeln!(writer, "{IPC_PREFIX}{json}")?;
+    writer.flush()
+}
+
+/// Returns `true` after `emit_event` has observed a broken pipe or write error.
+pub fn is_pipe_broken() -> bool {
+    PIPE_BROKEN.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub fn reset_pipe_broken_for_test() {
+    PIPE_BROKEN.store(false, Ordering::Release);
+}
+
+/// Count of malformed `__ARIES_IPC__ ` lines seen by [`parse_event_line_tracked`].
+pub fn malformed_event_count() -> u64 {
+    MALFORMED_EVENTS.load(Ordering::Relaxed)
+}
+
+/// Parse one line from child stdout, distinguishing plain text (`Ok(None)`),
+/// valid bridge frames (`Ok(Some(_))`), and malformed prefixed JSON (`Err`).
+pub fn parse_event_line_tracked(line: &str) -> Result<Option<BridgeEvent>, String> {
+    let Some(payload) = line.strip_prefix(IPC_PREFIX) else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<BridgeEvent>(payload) {
+        Ok(ev) => Ok(Some(ev)),
+        Err(err) => {
+            MALFORMED_EVENTS.fetch_add(1, Ordering::Relaxed);
+            Err(err.to_string())
+        }
+    }
+}
+
+/// Returns whether parent should send `BridgeCommand::Stop` before `Quit`.
+/// Once the child has already emitted `TaskDone`, sending `Stop` is redundant.
+pub fn should_send_stop_after_task_done(task_done_received: bool) -> bool {
+    !task_done_received
+}
+
+/// Emits `BridgeEvent::TaskDone` at most once per child session.
+/// Returns `true` when this call emitted the event.
+pub fn emit_task_done_once(sent: &mut bool, ok: bool, message: String) -> bool {
+    if *sent {
+        return false;
+    }
+    *sent = true;
+    emit_event(&BridgeEvent::TaskDone { ok, message });
+    true
+}
+
 /// Write one framed [`BridgeEvent`] line to stdout and flush immediately.
-pub fn emit_event(event: &BridgeEvent) {
-    if let Ok(json) = serde_json::to_string(event) {
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{IPC_PREFIX}{json}");
-        let _ = out.flush();
+/// Returns `false` if the pipe is closed/broken (setting [`is_pipe_broken`]).
+pub fn emit_event(event: &BridgeEvent) -> bool {
+    if is_pipe_broken() {
+        return false;
+    }
+    let mut out = io::stdout().lock();
+    match write_event_to(&mut out, event) {
+        Ok(()) => true,
+        Err(err) => {
+            PIPE_BROKEN.store(true, Ordering::Release);
+            if err.kind() != io::ErrorKind::BrokenPipe {
+                tracing::warn!(target: "aries::bridge", error = %err, "bridge_emit_failed");
+            }
+            false
+        }
     }
 }
 
@@ -286,36 +366,46 @@ impl Overlay for BridgeOverlay {
                     message: "Thinking…".into(),
                 });
             }
-            HudCueKind::Pointer { at: (x, y) } => emit_event(&BridgeEvent::Cursor {
-                visible: true,
-                x,
-                y,
-                click: false,
-            }),
-            HudCueKind::Target(target) => emit_event(&BridgeEvent::Cursor {
-                visible: true,
-                x: target.point.0,
-                y: target.point.1,
-                click: false,
-            }),
-            HudCueKind::Click { at: (x, y) } => emit_event(&BridgeEvent::Cursor {
-                visible: true,
-                x,
-                y,
-                click: true,
-            }),
-            HudCueKind::Drag { to: (x, y), .. } => emit_event(&BridgeEvent::Cursor {
-                visible: true,
-                x,
-                y,
-                click: false,
-            }),
-            HudCueKind::ActionFinished => emit_event(&BridgeEvent::Cursor {
-                visible: false,
-                x: 0,
-                y: 0,
-                click: false,
-            }),
+            HudCueKind::Pointer { at: (x, y) } => {
+                emit_event(&BridgeEvent::Cursor {
+                    visible: true,
+                    x,
+                    y,
+                    click: false,
+                });
+            }
+            HudCueKind::Target(target) => {
+                emit_event(&BridgeEvent::Cursor {
+                    visible: true,
+                    x: target.point.0,
+                    y: target.point.1,
+                    click: false,
+                });
+            }
+            HudCueKind::Click { at: (x, y) } => {
+                emit_event(&BridgeEvent::Cursor {
+                    visible: true,
+                    x,
+                    y,
+                    click: true,
+                });
+            }
+            HudCueKind::Drag { to: (x, y), .. } => {
+                emit_event(&BridgeEvent::Cursor {
+                    visible: true,
+                    x,
+                    y,
+                    click: false,
+                });
+            }
+            HudCueKind::ActionFinished => {
+                emit_event(&BridgeEvent::Cursor {
+                    visible: false,
+                    x: 0,
+                    y: 0,
+                    click: false,
+                });
+            }
             _ => {}
         }
     }
@@ -513,5 +603,56 @@ mod tests {
             assert_eq!(first, OverlayEvent::StopClicked);
             assert!(matches!(second, OverlayEvent::ConfirmClicked(a) if a.verified_origin));
         });
+    }
+
+    #[test]
+    fn write_event_propagates_broken_pipe() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = BrokenPipeWriter;
+        let err = write_event_to(
+            &mut w,
+            &BridgeEvent::Status {
+                state: "ready".into(),
+                message: "Ready".into(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn parse_event_line_tracked_counts_malformed_frames() {
+        let before = malformed_event_count();
+        assert_eq!(parse_event_line_tracked("normal stdout line"), Ok(None));
+        let valid = format!(
+            "{IPC_PREFIX}{}",
+            serde_json::to_string(&BridgeEvent::TaskDone {
+                ok: true,
+                message: "done".into(),
+            })
+            .unwrap()
+        );
+        assert!(matches!(parse_event_line_tracked(&valid), Ok(Some(BridgeEvent::TaskDone { ok: true, .. }))));
+        assert!(parse_event_line_tracked(&format!("{IPC_PREFIX}{{bad-json")).is_err());
+        assert_eq!(malformed_event_count(), before + 1);
+    }
+
+    #[test]
+    fn task_done_exit_and_once_guard() {
+        assert!(!should_send_stop_after_task_done(true));
+        assert!(should_send_stop_after_task_done(false));
+
+        let mut sent = false;
+        assert!(emit_task_done_once(&mut sent, true, "ok".into()));
+        assert!(sent);
+        assert!(!emit_task_done_once(&mut sent, true, "duplicate".into()));
     }
 }

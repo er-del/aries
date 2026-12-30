@@ -392,13 +392,14 @@ impl SafetyAdmission {
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Allow);
         }
-        // Pointer moves and scrolls press nothing, so once the mandatory floor has
-        // passed they run without asking a model. Everything else still needs review.
+        // Pointer moves, scrolls, and harmless navigation shortcuts press nothing
+        // destructive, so once the mandatory floor has passed they run without
+        // blocking on a decider model call.
         if !floor
-            && matches!(
+            && (matches!(
                 update,
                 Update::Ready(Action::Move { .. } | Action::Scroll { .. })
-            )
+            ) || is_safe_navigation_chord(update))
         {
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Allow);
@@ -469,12 +470,92 @@ impl SafetyAdmission {
     }
 }
 
+/// True only for harmless, reversible navigation/focus chords that never send,
+/// delete, close, submit, or execute commands.
+pub(super) fn is_safe_navigation_chord(update: &Update) -> bool {
+    let Update::Ready(Action::Key { chord }) = update else {
+        return false;
+    };
+    let mut keys: Vec<String> = chord
+        .iter()
+        .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+            "control" | "ctrl" | "lctrl" | "rctrl" => "ctrl".into(),
+            "menu" | "alt" | "lalt" | "ralt" => "alt".into(),
+            "arrowup" | "up" => "up".into(),
+            "arrowdown" | "down" => "down".into(),
+            "arrowleft" | "left" => "left".into(),
+            "arrowright" | "right" => "right".into(),
+            "pgup" | "pageup" => "pageup".into(),
+            "pgdn" | "pagedown" => "pagedown".into(),
+            other => other.into(),
+        })
+        .collect();
+    keys.sort();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["tab"]
+            | ["shift", "tab"]
+            | ["up"]
+            | ["down"]
+            | ["left"]
+            | ["right"]
+            | ["home"]
+            | ["end"]
+            | ["pageup"]
+            | ["pagedown"]
+            | ["a", "ctrl"]
+            | ["c", "ctrl"]
+            | ["ctrl", "f"]
+            | ["ctrl", "l"]
+            | ["ctrl", "t"]
+            | ["ctrl", "tab"]
+            | ["ctrl", "shift", "tab"]
+            | ["alt", "tab"]
+    )
+}
+
 impl super::ResolvedAction {
     pub(super) fn wait(frame: &super::Observation, delay: Duration) -> Self {
         Self {
             observation_id: frame.observation_id,
             bounds: frame.bounds,
             step: super::ResolvedStep::Wait(delay),
+        }
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    fn key(chord: &[&str]) -> Update {
+        Update::Ready(Action::Key {
+            chord: chord.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn allows_harmless_navigation_and_blocks_destructive_chords() {
+        for safe in [
+            &["Ctrl", "L"][..],
+            &["ctrl", "t"][..],
+            &["Tab"][..],
+            &["Shift", "Tab"][..],
+            &["Alt", "Tab"][..],
+            &["ArrowDown"][..],
+            &["Control", "c"][..],
+        ] {
+            assert!(is_safe_navigation_chord(&key(safe)), "expected safe: {safe:?}");
+        }
+        for gated in [
+            &["Ctrl", "W"][..],
+            &["Alt", "F4"][..],
+            &["Shift", "Delete"][..],
+            &["Enter"][..],
+            &["Ctrl", "V"][..],
+        ] {
+            assert!(!is_safe_navigation_chord(&key(gated)), "expected gated: {gated:?}");
         }
     }
 }

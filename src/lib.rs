@@ -22,6 +22,7 @@ pub mod memory;
 pub mod models;
 pub mod overlay;
 mod private_fs;
+pub mod privacy_shield;
 pub mod screenshots;
 pub mod session_events;
 pub mod subprocess;

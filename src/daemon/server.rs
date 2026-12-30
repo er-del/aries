@@ -410,6 +410,8 @@ impl DaemonServer {
                 available_skins,
                 last_trace,
                 settings: s.settings,
+                active_session_title: None,
+                sessions: Vec::new(),
                 watch: s.watch,
             }));
         }
@@ -672,7 +674,9 @@ impl DaemonServer {
                 crate::overlay::hud_snapshot::set_full_mode_indicator(false);
                 patch.mode = Some(crate::control::ExecutionMode::Standard);
             }
-            ResetSession => return self.request(IpcRequest::ResetSession).await,
+            ResetSession | NewSession | SwitchSession(_) => {
+                return self.request(IpcRequest::ResetSession).await;
+            }
             ReplayHistory {
                 session_id,
                 timestamp_ms,

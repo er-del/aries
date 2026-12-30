@@ -78,6 +78,9 @@ tick/cross feedback badge, schedule manager card, searchable model picker,
 update card & auto-update question, launch-at-login helper, adaptive typewriter
 reply card, command bar history & undo chip, dynamic tray status dots, local
 privacy shield & secret redactor (`PrivacyAppList.cs`, `PrivacyRedactor.cs`),
+session persistence hygiene (`ConversationMemory.cs`), live caption redaction
+& ellipsis trim (`LiveCaption.cs`), and OpenAI SIWC `pending_client_id`
+retry/reset state machine (`ChatGPTOAuth.swift`),
 state-graph loop breaker, stuck policy, tool-call repair concepts,
 HTTP/TLS pooling and throttled HEAD pre-warming (`LlmNetworking.cs`),
 adaptive screenshot sizing and JPEG quality policy (`ScreenshotPolicy.cs`),

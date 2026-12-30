@@ -47,33 +47,7 @@ pub struct ActionLogRecord {
 
 /// Scrub common credential/token patterns before writing free-form strings to disk.
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = input.to_owned();
-    for prefix in [
-        "sk-",
-        "sk_",
-        "rk-",
-        "AIza",
-        "AKIA",
-        "ASIA",
-        "ghp_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "Bearer ",
-        "bearer ",
-    ] {
-        while let Some(pos) = out.find(prefix) {
-            let start = pos + prefix.len();
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
-                .map_or(out.len(), |offset| start + offset);
-            if end == start {
-                break;
-            }
-            out.replace_range(pos..end, "[redacted]");
-        }
-    }
-    out
+    crate::privacy_shield::redact_secrets(input)
 }
 
 /// Build `(action_kind, target_summary, sensitive_redacted)` for an `Update`.

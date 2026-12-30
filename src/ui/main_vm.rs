@@ -2,15 +2,44 @@
 //! Loads providers from `config/models.toml` and activity rows from JSONL action logs
 //! (skipping damaged lines with a count notice). No network/Credential Manager on UI thread.
 
-use std::{fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use crate::telemetry::{ActionLogRecord, ActionOutcome};
 
 use super::{ActivityRow, DeciderRow, ProviderRow};
 
+/// Return a cached parsed `toml::Value` keyed by TOML content length and hash.
+/// Avoids repeatedly re-parsing `config/models.toml` on clicks and refreshes.
+pub fn cached_models_toml(toml_text: &str) -> Option<Arc<toml::Value>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    toml_text.hash(&mut hasher);
+    let key = (toml_text.len(), hasher.finish());
+
+    type TomlCache = HashMap<(usize, u64), Arc<toml::Value>>;
+    static CACHE: OnceLock<Mutex<TomlCache>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map.lock().ok().and_then(|g| g.get(&key).cloned()) {
+        return Some(hit);
+    }
+    let parsed = Arc::new(toml::from_str::<toml::Value>(toml_text).ok()?);
+    if let Ok(mut g) = map.lock() {
+        if g.len() >= 8 {
+            g.clear();
+        }
+        g.insert(key, parsed.clone());
+    }
+    Some(parsed)
+}
+
 /// Load helper / decision model provider rows directly from `config/models.toml` text.
 pub fn load_decider_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<DeciderRow> {
-    let Ok(val) = toml::from_str::<toml::Value>(toml_text) else {
+    let Some(val) = cached_models_toml(toml_text) else {
         return Vec::new();
     };
     let Some(table) = val.get("decision_providers").and_then(|v| v.as_table()) else {
@@ -73,9 +102,64 @@ pub fn load_decider_providers_from_toml(toml_text: &str, active_id: &str) -> Vec
     rows
 }
 
+/// Model option parsed from `config/models.toml` for a given provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub recommended: bool,
+    pub vision: bool,
+    pub free: bool,
+    pub note: String,
+}
+
+/// Load a provider's real model list from `config/models.toml`, flagging `default_model` as recommended.
+pub fn load_provider_models_from_toml(
+    toml_text: &str,
+    provider_id: &str,
+) -> Vec<ProviderModelOption> {
+    let Some(val) = cached_models_toml(toml_text) else {
+        return Vec::new();
+    };
+    let Some(entry) = val.get("providers").and_then(|p| p.get(provider_id)) else {
+        return Vec::new();
+    };
+    let default_model = entry
+        .get("default_model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let Some(models) = entry.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(models.len());
+    for m in models {
+        let Some(id) = m.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let vision = m.get("vision").and_then(|v| v.as_bool()).unwrap_or(false);
+        let free = m.get("free").and_then(|v| v.as_bool()).unwrap_or(false);
+        let note = m
+            .get("note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let recommended = !default_model.is_empty() && id == default_model;
+        out.push(ProviderModelOption {
+            id: id.to_string(),
+            recommended,
+            vision,
+            free,
+            note,
+        });
+    }
+    if !out.is_empty() && !out.iter().any(|o| o.recommended) {
+        out[0].recommended = true;
+    }
+    out
+}
+
 /// Load provider rows directly from `config/models.toml` text.
 pub fn load_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<ProviderRow> {
-    let Ok(val) = toml::from_str::<toml::Value>(toml_text) else {
+    let Some(val) = cached_models_toml(toml_text) else {
         return Vec::new();
     };
     let Some(table) = val.get("providers").and_then(|v| v.as_table()) else {
@@ -271,8 +355,7 @@ mod tests {
             .join("screenshots")
             .join("main_window");
         let toml_text = include_str!("../../config/models.toml");
-        let mut providers = load_providers_from_toml(toml_text, "gemini");
-        providers.truncate(4);
+        let providers = load_providers_from_toml(toml_text, "gemini");
 
         let deciders = load_decider_providers_from_toml(toml_text, "local");
         assert!(deciders.iter().any(|d| d.id == "gemini_decision"));
@@ -338,13 +421,15 @@ mod tests {
         ];
 
         let w = win();
-        for (slug, tab, dark, full, warn) in [
-            ("home_dark", MainTab::Home, true, false, false),
-            ("history_dark", MainTab::History, true, false, false),
-            ("models_dark", MainTab::Models, true, false, false),
-            ("voice_dark", MainTab::Voice, true, false, false),
-            ("safety_full_dark", MainTab::Safety, true, true, true),
-            ("privacy_dark", MainTab::Privacy, true, false, false),
+        for (slug, tab, sub_tab, dark, full, warn) in [
+            ("home_dark", MainTab::Home, 0, true, false, false),
+            ("history_dark", MainTab::History, 0, true, false, false),
+            ("models_dark", MainTab::Models, 0, true, false, false),
+            ("models_helper_dark", MainTab::Models, 1, true, false, false),
+            ("models_keys_dark", MainTab::Models, 2, true, false, false),
+            ("voice_dark", MainTab::Voice, 0, true, false, false),
+            ("safety_full_dark", MainTab::Safety, 0, true, true, true),
+            ("privacy_dark", MainTab::Privacy, 0, true, false, false),
         ] {
             let lw = 820u32;
             let lh = 580u32;
@@ -354,6 +439,7 @@ mod tests {
             });
             let ui = MainWindow::new().unwrap();
             ui.set_active_tab(tab);
+            ui.set_models_sub_tab(sub_tab);
             ui.set_dark_mode(dark);
             ui.set_full_mode_active(full);
             ui.set_show_full_warning(warn);
@@ -404,6 +490,14 @@ mod tests {
             image::save_buffer(&path, &rgba, lw, lh, image::ColorType::Rgba8).unwrap();
             assert!(path.exists());
         }
+    }
+
+    #[test]
+    fn cached_models_toml_returns_same_arc_pointer() {
+        let toml_text = include_str!("../../config/models.toml");
+        let a = cached_models_toml(toml_text).expect("parse models.toml");
+        let b = cached_models_toml(toml_text).expect("cached models.toml");
+        assert!(Arc::ptr_eq(&a, &b));
     }
 }
 

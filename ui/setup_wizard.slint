@@ -1,40 +1,90 @@
 import { Theme } from "theme.slint";
+import { ScrollView } from "std-widgets.slint";
+
+export struct SetupProviderRow {
+    id: string,
+    name: string,
+    default-model: string,
+    is-local: bool,
+    recommended: bool,
+    free-tier: bool,
+    key-configured: bool,
+    detected: bool,
+    group: string, // "recommended" | "local" | "other"
+    note: string,
+}
+
+export struct SetupModelRow {
+    id: string,
+    recommended: bool,
+    vision: bool,
+    free: bool,
+    note: string,
+    selected: bool,
+}
+
+export struct SetupDeciderRow {
+    id: string,
+    name: string,
+    badge: string,
+    selected: bool,
+}
 
 component WizBtn inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
     in property <bool> subtle: false;
+    in property <bool> danger: false;
+    in property <bool> enabled-btn: true;
+    in property <length> btn-height: 34px;
     callback clicked;
 
     accessible-role: button;
     accessible-label: label;
-    height: 34px;
-    width: t.preferred-width + 28px;
+    height: root.btn-height;
+    min-width: t.preferred-width + 26px;
     border-radius: Theme.radius-sm;
-    background: primary ? (ta.has-hover ? Theme.accent.brighter(0.10) : Theme.accent)
-        : subtle ? (ta.has-hover ? Theme.surface-elevated : transparent)
-        : (ta.has-hover ? Theme.surface-elevated : Theme.surface-subtle);
-    border-width: primary || subtle ? 0px : (fs.has-focus ? 1.5px : 1px);
-    border-color: fs.has-focus ? Theme.focus-ring : Theme.border-strong;
-    animate background { duration: Theme.anim-fast; }
+    opacity: root.enabled-btn ? 1.0 : 0.45;
+    background: root.danger
+        ? (ta.has-hover ? Theme.danger-fg : Theme.danger-bg)
+        : root.primary
+            ? (ta.has-hover ? Theme.accent.brighter(0.10) : Theme.accent)
+            : root.subtle
+                ? (ta.has-hover ? Theme.surface-elevated : transparent)
+                : (ta.has-hover ? Theme.surface-elevated : Theme.surface-subtle);
+    border-width: (root.primary || root.subtle) ? 0px : (fs.has-focus ? 1.5px : 1px);
+    border-color: root.danger
+        ? Theme.danger-fg
+        : (fs.has-focus ? Theme.focus-ring : Theme.border-strong);
+    animate background { duration: Theme.anim-fast; easing: ease-out; }
+    animate border-color { duration: Theme.anim-fast; easing: ease-out; }
 
     t := Text {
         text: root.label;
-        color: primary ? Theme.text-on-accent : (subtle ? Theme.text-secondary : Theme.text-primary);
+        color: root.primary
+            ? Theme.text-on-accent
+            : root.danger
+                ? (ta.has-hover ? #ffffff : Theme.danger-fg)
+                : (root.subtle ? Theme.text-secondary : Theme.text-primary);
         font-family: Theme.font-family;
-        font-size: Theme.font-sm;
+        font-size: 12px;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     fs := FocusScope {
+        enabled: root.enabled-btn;
         key-pressed(e) => {
-            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
             return reject;
         }
     }
     ta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled-btn;
+        mouse-cursor: root.enabled-btn ? pointer : default;
         clicked => { root.clicked(); }
     }
     forward-focus: fs;
@@ -44,20 +94,21 @@ component WizChip inherits Rectangle {
     in property <string> label;
     in property <color> bg: Theme.surface-elevated;
     in property <color> fg: Theme.text-secondary;
-    in property <color> outline: Theme.border;
+    in property <color> outline: transparent;
 
-    height: 22px;
-    preferred-width: ct.preferred-width + 18px;
+    height: 20px;
+    horizontal-stretch: 0;
+    preferred-width: ct.preferred-width + 14px;
     border-radius: Theme.radius-pill;
     background: root.bg;
-    border-width: 1px;
+    border-width: root.outline == transparent ? 0px : 1px;
     border-color: root.outline;
 
     ct := Text {
         text: root.label;
         color: root.fg;
         font-family: Theme.font-family;
-        font-size: 10.5px;
+        font-size: 10px;
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -67,7 +118,7 @@ component WizChip inherits Rectangle {
 component WizKeycap inherits Rectangle {
     in property <string> label;
     height: 24px;
-    preferred-width: kt.preferred-width + 18px;
+    preferred-width: kt.preferred-width + 16px;
     border-radius: Theme.radius-sm;
     background: Theme.surface-elevated;
     border-width: 1px;
@@ -84,443 +135,1359 @@ component WizKeycap inherits Rectangle {
     }
 }
 
+component WizSwitch inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle: "";
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+
+    min-height: 36px;
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: Theme.text-primary;
+                font-family: Theme.font-family;
+                font-size: 12.5px;
+                font-weight: 600;
+            }
+            if (root.subtitle != ""): Text {
+                text: root.subtitle;
+                color: Theme.text-muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 38px;
+                height: 21px;
+                border-radius: 11px;
+                background: root.checked ? Theme.accent : (Theme.dark ? #ffffff24 : #0f172a24);
+                border-width: 1px;
+                border-color: root.checked ? Theme.accent : Theme.border;
+                animate background { duration: Theme.anim-fast; easing: ease-out; }
+                Rectangle {
+                    width: 15px;
+                    height: 15px;
+                    y: 2px;
+                    x: root.checked ? 19px : 2px;
+                    border-radius: 8px;
+                    background: #ffffff;
+                    animate x { duration: Theme.anim-fast; easing: ease-out; }
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.checked = !root.checked;
+                        root.toggled(root.checked);
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ProviderPickCard inherits Rectangle {
+    in property <SetupProviderRow> provider;
+    in property <bool> selected: false;
+    callback picked();
+
+    min-height: 54px;
+    border-radius: Theme.radius-md;
+    background: root.selected
+        ? (Theme.dark ? #0f74f51a : #0f6cbd12)
+        : (pta.has-hover ? Theme.surface-elevated : Theme.surface-subtle);
+    border-width: root.selected ? 1.5px : 1px;
+    border-color: root.selected ? Theme.accent : (pta.has-hover ? Theme.border-strong : Theme.border-subtle);
+    animate background { duration: Theme.anim-fast; easing: ease-out; }
+    animate border-color { duration: Theme.anim-fast; easing: ease-out; }
+
+    pta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 10px;
+
+        // Radio dot
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: root.selected ? Theme.accent : transparent;
+                border-width: root.selected ? 0px : 1.5px;
+                border-color: Theme.border-strong;
+                animate background { duration: Theme.anim-fast; }
+                if (root.selected): Rectangle {
+                    width: 6px;
+                    height: 6px;
+                    x: 5px;
+                    y: 5px;
+                    border-radius: 3px;
+                    background: #ffffff;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: root.provider.name;
+                    color: Theme.text-primary;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                if (root.provider.recommended): WizChip { label: "Recommended"; bg: Theme.ok-bg; fg: Theme.ok-fg; }
+                if (root.provider.free-tier && !root.provider.is-local): WizChip { label: "Free tier"; bg: Theme.info-bg; fg: Theme.info-fg; }
+                if (root.provider.is-local): WizChip {
+                    label: root.provider.detected ? "Detected" : "Local";
+                    bg: root.provider.detected ? Theme.ok-bg : Theme.info-bg;
+                    fg: root.provider.detected ? Theme.ok-fg : Theme.info-fg;
+                }
+                if (root.provider.key-configured): WizChip { label: "Key saved"; bg: Theme.ok-bg; fg: Theme.ok-fg; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text {
+                text: root.provider.note;
+                color: Theme.text-muted;
+                font-size: 10.5px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
 export component SetupWizardWindow inherits Window {
-    title: "Welcome to Aries — Setup";
-    width: 660px;
-    height: 492px;
-    background: Theme.canvas-bg;
+    title: "Aries Setup";
+    no-frame: true;
+    width: 700px;
+    height: 640px;
+    background: transparent;
 
     in-out property <bool> dark-mode <=> Theme.dark;
-    in-out property <int> step-index: 0; // 0=Welcome,1=Provider,2=Key,3=Test,4=Preview,5=Consent,6=Hotkeys
-    in-out property <string> selected-provider: "Google Gemini";
+    in-out property <bool> reduce-motion <=> Theme.reduce-motion;
+
+    // 0 = Welcome, 1 = Connect AI (ChatGPT vs API/Local), 2 = Provider/Key/Model, 3 = Essentials & Helper, 4 = Ready
+    in-out property <int> step-index: 0;
+    in-out property <bool> used-chatgpt-path: false;
+    in-out property <bool> step-entering: false;
+    in-out property <bool> show-more-providers: false;
+
+    // ChatGPT / Account auth state (mirrors MainWindow; zero tokens in UI)
+    in-out property <bool> siwc-connected: false;
+    in-out property <bool> siwc-busy: false;
+    in-out property <bool> siwc-is-error: false;
+    in-out property <string> siwc-account-label: "";
+    in-out property <string> siwc-status-text: "Sign in through your browser. No API key needed.";
+    in-out property <bool> codex-usable: false;
+    in-out property <string> codex-status-text: "Checking Codex CLI…";
+
+    // Progressive provider / key / model state (Step 2)
+    in-out property <[SetupProviderRow]> providers: [];
+    in-out property <string> selected-provider-id: "";
+    in-out property <string> selected-provider: "";
+    in-out property <bool> selected-provider-is-local: false;
+    in-out property <bool> selected-provider-key-saved: false;
+    in-out property <string> selected-provider-key-note: "";
     in-out property <string> local-detected: "Checking localhost…";
     in-out property <string> api-key-input: "";
     in-out property <string> key-status: "Stored encrypted in Windows Credential Manager.";
-    in-out property <string> test-result: "Not tested yet.";
-    in-out property <string> dry-run-action: "No preview run yet.";
-    in-out property <string> dry-run-target: "";
-    in-out property <string> consent-notice: "";
+    in-out property <bool> key-status-is-error: false;
+    in-out property <bool> key-status-is-ok: false;
+    in-out property <string> test-result: "";
+    in-out property <bool> test-ok: false;
+    in-out property <bool> test-busy: false;
+    in-out property <[SetupModelRow]> provider-models: [];
+    in-out property <string> selected-model: "";
 
+    // Essentials & Decision Model (Step 3)
+    in-out property <bool> screenshot-decided: false;
+    in-out property <bool> screenshot-allowed: false;
+    in-out property <string> consent-notice: "";
+    in-out property <bool> launch-at-login: false;
+    in-out property <[SetupDeciderRow]> decider-options: [];
+    in-out property <string> selected-decider-id: "local";
+    in-out property <string> selected-decider-name: "Built-in Local (Offline)";
+
+    // Ready & safe preview (Step 4)
+    in-out property <string> dry-run-action: "";
+    in-out property <string> dry-run-target: "";
+
+    // Callbacks
+    callback drag-start();
+    callback drag-move();
+    callback siwc-sign-in();
+    callback siwc-cancel-sign-in();
+    callback siwc-dismiss-error();
+    callback siwc-reset-registration();
+    callback use-codex-plan();
+    callback check-codex-plan();
     callback pick-provider(string, bool);
+    callback pick-model(string);
     callback save-key(string);
     callback test-connection();
-    callback run-dry-run();
     callback set-screenshot-consent(bool);
+    callback toggle-launch-at-login(bool);
+    callback pick-decider(string);
+    callback run-dry-run();
     callback skip-setup();
     callback finish-setup();
 
-    // Outer jet-black elevated shell
+    function go-to(target: int) {
+        if (target != root.step-index) {
+            root.step-index = target;
+            if (!Theme.reduce-motion) {
+                root.step-entering = true;
+            }
+        }
+    }
+
+    function step-label(idx: int) -> string {
+        if (idx == 0) { return "Welcome"; }
+        if (idx == 1) { return "Connect AI"; }
+        if (idx == 2) { return "Provider & Model"; }
+        if (idx == 3) { return "Essentials"; }
+        return "Ready";
+    }
+
+    // One-frame reset timer for crisp ease-out slide + fade transitions
+    Timer {
+        interval: 16ms;
+        running: root.step-entering;
+        triggered => {
+            root.step-entering = false;
+        }
+    }
+
+    // Layered soft outer shadow for frameless floating window
     Rectangle {
-        x: 16px; y: 16px;
-        width: parent.width - 32px;
-        height: parent.height - 32px;
-        border-radius: Theme.radius-lg;
+        x: 6px; y: 10px;
+        width: parent.width - 12px;
+        height: parent.height - 12px;
+        border-radius: 18px;
+        background: Theme.shadow-1;
+    }
+    Rectangle {
+        x: 3px; y: 6px;
+        width: parent.width - 6px;
+        height: parent.height - 8px;
+        border-radius: 17px;
+        background: Theme.shadow-2;
+    }
+
+    // Main rounded obsidian card shell (no native titlebar, no upper close button)
+    Rectangle {
+        x: 8px;
+        y: 6px;
+        width: parent.width - 16px;
+        height: parent.height - 16px;
+        border-radius: 16px;
         background: Theme.surface-bg;
         border-width: 1px;
-        border-color: Theme.border;
+        border-color: Theme.border-strong;
+        clip: true;
+
+        // Subtle top-edge highlight hairline
+        Rectangle {
+            x: 16px;
+            y: 0px;
+            width: parent.width - 32px;
+            height: 1px;
+            background: Theme.hairline-highlight;
+        }
 
         VerticalLayout {
-            padding: 24px;
-            spacing: 18px;
+            padding-left: 26px;
+            padding-right: 26px;
+            padding-top: 20px;
+            padding-bottom: 20px;
+            spacing: 16px;
 
-            // Header: Official Aries mark + step indicator pills
-            HorizontalLayout {
-                alignment: space-between;
-                HorizontalLayout {
-                    spacing: 12px;
-                    Image {
-                        source: @image-url("../assets/aries.svg");
-                        width: 32px;
-                        height: 32px;
-                        vertical-alignment: center;
+            // Draggable header: Aries brand mark + step title + animated progress pills (no X button)
+            Rectangle {
+                height: 44px;
+
+                TouchArea {
+                    mouse-cursor: default;
+                    pointer-event(ev) => {
+                        if (ev.button == PointerEventButton.left && ev.kind == PointerEventKind.down) {
+                            root.drag-start();
+                        }
                     }
+                    moved => {
+                        if (self.pressed) {
+                            root.drag-move();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Image {
+                            source: @image-url("../assets/aries.svg");
+                            width: 32px;
+                            height: 32px;
+                            y: (parent.height - self.height) / 2;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: "Aries Setup";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-display;
+                                font-size: 15px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Step " + (root.step-index + 1) + " of 5 · " + root.step-label(root.step-index);
+                                color: Theme.text-muted;
+                                font-family: Theme.font-family;
+                                font-size: 11px;
+                            }
+                        }
+                    }
+
                     VerticalLayout {
                         alignment: center;
-                        spacing: 1px;
-                        Text {
-                            text: "Aries Setup";
-                            color: Theme.text-primary;
-                            font-family: Theme.font-display;
-                            font-size: 16px;
-                            font-weight: 700;
-                        }
-                        Text {
-                            text: "Step " + (root.step-index + 1) + " of 7";
-                            color: Theme.text-muted;
-                            font-family: Theme.font-family;
-                            font-size: 11px;
-                        }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        spacing: 6px;
-                        for idx in [0, 1, 2, 3, 4, 5, 6]: Rectangle {
-                            width: idx == root.step-index ? 20px : 7px;
-                            height: 7px;
-                            border-radius: 4px;
-                            background: idx < root.step-index
-                                ? Theme.ok-fg
-                                : (idx == root.step-index ? Theme.accent : Theme.surface-elevated);
-                            border-width: idx > root.step-index ? 1px : 0px;
-                            border-color: Theme.border;
-                            animate width { duration: Theme.anim-fast; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for idx in [0, 1, 2, 3, 4]: Rectangle {
+                                width: idx == root.step-index ? 26px : 8px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: idx < root.step-index
+                                    ? Theme.ok-fg
+                                    : (idx == root.step-index ? Theme.accent : Theme.surface-elevated);
+                                border-width: idx > root.step-index ? 1px : 0px;
+                                border-color: Theme.border;
+                                animate width { duration: 220ms; easing: ease-out; }
+                                animate background { duration: 220ms; easing: ease-out; }
+                            }
                         }
                     }
                 }
             }
 
-            // Hairline divider
-            Rectangle {
-                height: 1px;
-                background: Theme.border-subtle;
-            }
+            Rectangle { height: 1px; background: Theme.border-subtle; }
 
-            // Step body
+            // Animated step body viewport
             Rectangle {
                 vertical-stretch: 1;
+                clip: true;
 
-                // 0: Welcome
-                if (root.step-index == 0): VerticalLayout {
-                    spacing: 14px;
-                    alignment: center;
-                    Text {
-                        text: "Meet Aries, your calm desktop agent";
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 22px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: "Aries sees your screen, plans steps, and operates Windows apps with your permission. Ask mode (default) confirms risky actions, blocks password typing, and stops instantly on Ctrl+Alt+S or Esc.";
-                        color: Theme.text-secondary;
-                        font-family: Theme.font-family;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-                        WizChip { label: "Ask-first safety"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
-                        WizChip { label: "Local or Cloud"; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
-                        WizChip { label: "Voice + Vision"; }
-                    }
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle;
-                        border-width: 1px;
-                        border-color: Theme.border-subtle;
+                // Animated inner container (slides up slightly + fades in on step transitions)
+                Rectangle {
+                    width: parent.width;
+                    height: parent.height;
+                    opacity: root.step-entering ? 0.0 : 1.0;
+                    y: root.step-entering ? 10px : 0px;
+                    animate opacity { duration: Theme.reduce-motion ? 0ms : 220ms; easing: ease-out; }
+                    animate y { duration: Theme.reduce-motion ? 0ms : 220ms; easing: ease-out; }
+
+                    // ===== STEP 0: WELCOME =====
+                    if (root.step-index == 0): VerticalLayout {
+                        alignment: center;
+                        spacing: 18px;
+                        padding-left: 8px;
+                        padding-right: 8px;
+
                         HorizontalLayout {
-                            padding: 14px;
-                            spacing: 12px;
+                            alignment: start;
+                            Rectangle {
+                                width: 58px;
+                                height: 58px;
+                                border-radius: 16px;
+                                background: Theme.info-bg;
+                                border-width: 1px;
+                                border-color: Theme.dark ? #0f74f550 : #0f6cbd30;
+                                Image {
+                                    source: @image-url("../assets/aries.svg");
+                                    width: 38px;
+                                    height: 38px;
+                                    x: 10px;
+                                    y: 10px;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 8px;
                             Text {
-                                text: "Takes about 1 minute. You can skip now and adjust every option later in Settings.";
-                                color: Theme.text-muted;
-                                font-size: 11.5px;
+                                text: "Meet Aries, your calm desktop agent";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-display;
+                                font-size: 24px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "Aries sees your screen, plans each step, and operates Windows apps only with your permission. Setup takes about a minute — and you can change any setting later.";
+                                color: Theme.text-secondary;
+                                font-family: Theme.font-family;
+                                font-size: 13px;
                                 wrap: word-wrap;
                             }
                         }
-                    }
-                }
 
-                // 1: Provider
-                if (root.step-index == 1): VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text {
-                        text: "Choose a provider";
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 19px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: "Pick a fast cloud model or keep everything running locally on your PC. You can also connect ChatGPT inside Models later.";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle;
-                        border-width: 1px;
-                        border-color: Theme.accent;
                         HorizontalLayout {
-                            padding: 14px;
-                            spacing: 14px;
-                            VerticalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            WizChip { label: "Ask-first safety"; bg: Theme.ok-bg; fg: Theme.ok-fg; }
+                            WizChip { label: "Local or Cloud"; bg: Theme.info-bg; fg: Theme.info-fg; }
+                            WizChip { label: "Encrypted keys"; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            for pillar in [
+                                { title: "Your choice", desc: "Use ChatGPT, Google Gemini, another API, or local Ollama." },
+                                { title: "Instant stop", desc: "Press Alt+S or Esc anytime to abort immediately." },
+                                { title: "Private by default", desc: "Keys stay in Windows Credential Manager, never in logs." },
+                            ]: Rectangle {
                                 horizontal-stretch: 1;
-                                spacing: 4px;
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border-subtle;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 4px;
+                                    Text { text: pillar.title; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                    Text { text: pillar.desc; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                    }
+
+                    // ===== STEP 1: CONNECT AI (ChatGPT Account vs API Key / Local) =====
+                    if (root.step-index == 1): VerticalLayout {
+                        alignment: center;
+                        spacing: 14px;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "How would you like to connect?";
+                                color: Theme.text-primary;
+                                font-family: Theme.font-display;
+                                font-size: 20px;
+                                font-weight: 700;
+                            }
+                            Text {
+                                text: "Sign in with your ChatGPT account, or pick an API provider or local model. Nothing is locked in.";
+                                color: Theme.text-secondary;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        // Option A: Sign in with ChatGPT (SIWC + Codex CLI fallback)
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: root.siwc-connected
+                                ? (Theme.dark ? #30d15814 : #1373330f)
+                                : (root.siwc-is-error ? Theme.danger-bg : Theme.surface-subtle);
+                            border-width: 1.5px;
+                            border-color: root.siwc-connected
+                                ? Theme.ok-fg
+                                : (root.siwc-is-error ? Theme.danger-fg : (root.siwc-busy ? Theme.accent : Theme.border-strong));
+                            animate border-color { duration: Theme.anim-fast; }
+                            animate background { duration: Theme.anim-fast; }
+
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 10px;
+
                                 HorizontalLayout {
                                     spacing: 8px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            Text { text: "Sign in with ChatGPT"; color: Theme.text-primary; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                                            WizChip {
+                                                label: root.siwc-busy ? "Waiting…" : (root.siwc-connected ? "Connected" : "No API key");
+                                                bg: root.siwc-busy ? Theme.info-bg : (root.siwc-connected ? Theme.ok-bg : Theme.surface-elevated);
+                                                fg: root.siwc-busy ? Theme.info-fg : (root.siwc-connected ? Theme.ok-fg : Theme.text-secondary);
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
+                                        Text {
+                                            text: root.siwc-connected
+                                                ? ("Signed in as " + root.siwc-account-label + ". Ready to continue.")
+                                                : root.siwc-status-text;
+                                            color: root.siwc-is-error
+                                                ? Theme.danger-fg
+                                                : (root.siwc-connected ? Theme.ok-fg : Theme.text-secondary);
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                // Busy state: pulsing dot + Cancel
+                                if (root.siwc-busy): HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: space-between;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 8px;
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                background: Theme.accent;
+                                                opacity: 0.35 + 0.65 * abs(sin(animation-tick() / 650ms * 180deg));
+                                            }
+                                        }
+                                        Text {
+                                            text: "Complete sign-in in your browser, or cancel to switch options.";
+                                            color: Theme.info-fg;
+                                            font-size: 11.5px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    WizBtn {
+                                        label: "Cancel";
+                                        btn-height: 28px;
+                                        clicked => { root.siwc-cancel-sign-in(); }
+                                    }
+                                }
+
+                                // Error recovery row
+                                if (!root.siwc-busy && root.siwc-is-error): HorizontalLayout {
+                                    spacing: 8px;
                                     alignment: start;
-                                    Text { text: "Google Gemini"; color: Theme.text-primary; font-size: 13.5px; font-weight: 600; vertical-alignment: center; }
-                                    WizChip { label: "Recommended · Free tier"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
-                                    Rectangle { horizontal-stretch: 1; }
+                                    WizBtn {
+                                        label: "Retry sign-in";
+                                        primary: true;
+                                        btn-height: 30px;
+                                        clicked => { root.siwc-sign-in(); }
+                                    }
+                                    WizBtn {
+                                        label: "New account";
+                                        btn-height: 30px;
+                                        clicked => { root.siwc-reset-registration(); }
+                                    }
+                                    WizBtn {
+                                        label: "Use API key instead";
+                                        btn-height: 30px;
+                                        clicked => {
+                                            root.siwc-dismiss-error();
+                                            root.used-chatgpt-path = false;
+                                            root.go-to(2);
+                                        }
+                                    }
+                                    WizBtn {
+                                        label: "Dismiss";
+                                        subtle: true;
+                                        btn-height: 30px;
+                                        clicked => { root.siwc-dismiss-error(); }
+                                    }
+                                }
+
+                                // Idle / Connected CTA
+                                if (!root.siwc-busy && !root.siwc-is-error && !root.siwc-connected): HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    WizBtn {
+                                        label: "Continue with ChatGPT";
+                                        primary: true;
+                                        btn-height: 32px;
+                                        clicked => { root.siwc-sign-in(); }
+                                    }
+                                }
+
+                                if (root.siwc-connected): HorizontalLayout {
+                                    spacing: 10px;
+                                    alignment: start;
+                                    WizBtn {
+                                        label: "Continue to Essentials";
+                                        primary: true;
+                                        btn-height: 32px;
+                                        clicked => {
+                                            root.used-chatgpt-path = true;
+                                            root.go-to(3);
+                                        }
+                                    }
+                                }
+
+                                // Codex CLI auto-detected fallback row
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        horizontal-stretch: 1;
+                                        text: "Codex CLI: " + root.codex-status-text;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                    if (root.codex-usable): WizBtn {
+                                        label: "Use Codex plan";
+                                        btn-height: 26px;
+                                        clicked => {
+                                            root.used-chatgpt-path = true;
+                                            root.use-codex-plan();
+                                            root.go-to(3);
+                                        }
+                                    }
+                                    if (!root.codex-usable): WizBtn {
+                                        label: "Check again";
+                                        subtle: true;
+                                        btn-height: 24px;
+                                        clicked => { root.check-codex-plan(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Option B: No, use an API key or local model
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.surface-subtle;
+                            border-width: 1px;
+                            border-color: bta.has-hover ? Theme.accent : Theme.border;
+                            animate border-color { duration: Theme.anim-fast; }
+
+                            bta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.used-chatgpt-path = false;
+                                    root.go-to(2);
+                                }
+                            }
+
+                            HorizontalLayout {
+                                padding: 16px;
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text { text: "No — use an API key or local model"; color: Theme.text-primary; font-size: 13.5px; font-weight: 600; vertical-alignment: center; }
+                                        WizChip { label: "Recommended: Google Gemini"; bg: Theme.ok-bg; fg: Theme.ok-fg; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    Text {
+                                        text: "Pick Google Gemini (free tier), Ollama / LM Studio (local), OpenRouter, Groq, Anthropic, OpenAI, and more.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    WizBtn {
+                                        label: "Choose provider";
+                                        btn-height: 30px;
+                                        clicked => {
+                                            root.used-chatgpt-path = false;
+                                            root.go-to(2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ===== STEP 2: PROVIDER -> API KEY -> MODEL (Progressive Disclosure!) =====
+                    if (root.step-index == 2): ScrollView {
+                        VerticalLayout {
+                            spacing: 14px;
+                            padding-right: 6px;
+                            alignment: start;
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                Text {
+                                    text: "Pick a provider, key, and model";
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-display;
+                                    font-size: 19px;
+                                    font-weight: 700;
                                 }
                                 Text {
-                                    text: "Free-tier inputs and screenshots may be reviewed by Google. Paid tiers exclude training use.";
+                                    text: "Choose any provider below. The API key field and recommended model selector unlock right underneath.";
                                     color: Theme.text-secondary;
                                     font-size: 11.5px;
                                     wrap: word-wrap;
                                 }
                             }
+
+                            // 1. Provider picker (grouped, unforced)
                             VerticalLayout {
-                                alignment: center;
-                                WizBtn { label: "Select"; primary: true; clicked => { root.pick-provider("gemini", false); } }
+                                spacing: 0px;
+                                Text { text: "1 · PROVIDER"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; letter-spacing: 0.4px; }
+                                Rectangle { height: 6px; }
+
+                                for p in root.providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (p.group == "recommended"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        ProviderPickCard {
+                                            provider: p;
+                                            selected: root.selected-provider-id == p.id;
+                                            picked => { root.pick-provider(p.id, p.is-local); }
+                                        }
+                                    }
+                                }
+
+                                for p in root.providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (p.group == "local"): VerticalLayout {
+                                        padding-bottom: 6px;
+                                        ProviderPickCard {
+                                            provider: p;
+                                            selected: root.selected-provider-id == p.id;
+                                            picked => { root.pick-provider(p.id, p.is-local); }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    WizBtn {
+                                        label: root.show-more-providers ? "Hide other cloud providers" : "Show more cloud providers (OpenRouter, Groq, OpenAI, Claude…)";
+                                        btn-height: 28px;
+                                        clicked => { root.show-more-providers = !root.show-more-providers; }
+                                    }
+                                }
+
+                                if (root.show-more-providers): VerticalLayout {
+                                    padding-top: 6px;
+                                    spacing: 0px;
+                                    for p in root.providers: VerticalLayout {
+                                        spacing: 0px;
+                                        if (p.group == "other"): VerticalLayout {
+                                            padding-bottom: 6px;
+                                            ProviderPickCard {
+                                                provider: p;
+                                                selected: root.selected-provider-id == p.id;
+                                                picked => { root.pick-provider(p.id, p.is-local); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. API Key (smoothly unlocks below when a provider is selected!)
+                            if (root.selected-provider-id != ""): Rectangle {
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: root.selected-provider-key-saved || root.selected-provider-is-local ? Theme.ok-fg : Theme.accent;
+                                animate border-color { duration: 220ms; easing: ease-out; }
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: root.selected-provider-is-local
+                                                ? ("2 · LOCAL ENDPOINT (" + root.selected-provider + ")")
+                                                : ("2 · API KEY FOR " + root.selected-provider);
+                                            color: Theme.text-muted;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.4px;
+                                            vertical-alignment: center;
+                                        }
+                                        if (root.selected-provider-key-saved && !root.selected-provider-is-local): WizChip {
+                                            label: "Saved";
+                                            bg: Theme.ok-bg;
+                                            fg: Theme.ok-fg;
+                                        }
+                                    }
+
+                                    if (root.selected-provider-is-local): VerticalLayout {
+                                        spacing: 8px;
+                                        Text { text: root.local-detected; color: Theme.text-secondary; font-size: 11.5px; wrap: word-wrap; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            WizBtn {
+                                                label: root.test-busy ? "Testing…" : "Test local server";
+                                                enabled-btn: !root.test-busy;
+                                                btn-height: 28px;
+                                                clicked => { root.test-connection(); }
+                                            }
+                                            if (root.test-result != ""): Text {
+                                                text: root.test-result;
+                                                color: root.test-ok ? Theme.ok-fg : Theme.warn-fg;
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+
+                                    if (!root.selected-provider-is-local): VerticalLayout {
+                                        spacing: 8px;
+                                        if (root.selected-provider-key-note != ""): Text {
+                                            text: root.selected-provider-key-note;
+                                            color: Theme.text-secondary;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                height: 36px;
+                                                border-radius: Theme.radius-sm;
+                                                background: Theme.surface-bg;
+                                                border-width: key-inp.has-focus ? 1.5px : 1px;
+                                                border-color: key-inp.has-focus ? Theme.accent : Theme.border-strong;
+
+                                                if (root.api-key-input == ""): Text {
+                                                    x: 12px;
+                                                    height: parent.height;
+                                                    text: root.selected-provider-key-saved
+                                                        ? "Key already saved — paste to replace"
+                                                        : ("Paste API key for " + root.selected-provider);
+                                                    color: Theme.text-muted;
+                                                    font-size: 11.5px;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                key-inp := TextInput {
+                                                    x: 12px;
+                                                    width: parent.width - 24px;
+                                                    height: parent.height;
+                                                    text <=> root.api-key-input;
+                                                    input-type: password;
+                                                    single-line: true;
+                                                    color: Theme.text-primary;
+                                                    selection-background-color: Theme.accent;
+                                                    selection-foreground-color: #ffffff;
+                                                    font-family: Theme.font-family;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    accessible-label: "API key for " + root.selected-provider;
+                                                    accepted => {
+                                                        if (root.api-key-input != "") {
+                                                            root.save-key(root.api-key-input);
+                                                            root.api-key-input = "";
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            WizBtn {
+                                                label: "Save key";
+                                                primary: !root.selected-provider-key-saved;
+                                                btn-height: 36px;
+                                                clicked => {
+                                                    root.save-key(root.api-key-input);
+                                                    root.api-key-input = "";
+                                                }
+                                            }
+                                            WizBtn {
+                                                label: root.test-busy ? "Testing…" : "Test";
+                                                enabled-btn: !root.test-busy;
+                                                btn-height: 36px;
+                                                clicked => { root.test-connection(); }
+                                            }
+                                        }
+                                        Text {
+                                            text: root.test-result != "" ? root.test-result : root.key-status;
+                                            color: root.test-result != ""
+                                                ? (root.test-ok ? Theme.ok-fg : Theme.danger-fg)
+                                                : (root.key-status-is-error ? Theme.danger-fg : (root.key-status-is-ok ? Theme.ok-fg : Theme.text-muted));
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. Model Selector (unlocks below once provider is chosen!)
+                            if (root.selected-provider-id != "" && root.provider-models.length > 0): Rectangle {
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "3 · SELECT MODEL (ANY MODEL WORKS — DEFAULT MARKED RECOMMENDED)";
+                                        color: Theme.text-muted;
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        letter-spacing: 0.4px;
+                                    }
+
+                                    for m in root.provider-models: Rectangle {
+                                        min-height: 44px;
+                                        border-radius: Theme.radius-sm;
+                                        background: m.selected
+                                            ? (Theme.dark ? #0f74f51a : #0f6cbd12)
+                                            : (mta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+                                        border-width: m.selected ? 1.5px : 1px;
+                                        border-color: m.selected ? Theme.accent : Theme.border-subtle;
+                                        animate background { duration: Theme.anim-fast; }
+                                        animate border-color { duration: Theme.anim-fast; }
+
+                                        mta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.pick-model(m.id); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            padding-top: 8px;
+                                            padding-bottom: 8px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 2px;
+                                                alignment: center;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    alignment: start;
+                                                    Text { text: m.id; color: Theme.text-primary; font-size: 12px; font-weight: 600; vertical-alignment: center; }
+                                                    if (m.recommended): WizChip { label: "Recommended"; bg: Theme.ok-bg; fg: Theme.ok-fg; }
+                                                    if (m.vision): WizChip { label: "Vision"; bg: Theme.info-bg; fg: Theme.info-fg; }
+                                                    if (m.free): WizChip { label: "Free"; }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                }
+                                                if (m.note != ""): Text { text: m.note; color: Theme.text-muted; font-size: 10.5px; wrap: word-wrap; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Text {
+                                                    text: m.selected ? "Selected" : "Choose";
+                                                    color: m.selected ? Theme.accent : Theme.text-muted;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        HorizontalLayout {
-                            padding: 14px;
-                            spacing: 14px;
+
+                    // ===== STEP 3: ESSENTIALS & OPTIONAL DECISION MODEL =====
+                    if (root.step-index == 3): ScrollView {
+                        VerticalLayout {
+                            spacing: 10px;
+                            padding-right: 6px;
+                            alignment: start;
+
                             VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: start;
-                                    Text { text: "Local models (Ollama / LM Studio)"; color: Theme.text-primary; font-size: 13.5px; font-weight: 600; vertical-alignment: center; }
-                                    WizChip { label: "Local · Private"; bg: Theme.info-bg; fg: Theme.info-fg; outline: transparent; }
-                                    Rectangle { horizontal-stretch: 1; }
+                                spacing: 3px;
+                                Text {
+                                    text: "Essentials & optional helper";
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-display;
+                                    font-size: 19px;
+                                    font-weight: 700;
                                 }
                                 Text {
-                                    text: root.local-detected;
+                                    text: "Confirm screen privacy, startup behavior, and an optional decision model.";
                                     color: Theme.text-secondary;
-                                    font-size: 11.5px;
+                                    font-size: 12px;
                                     wrap: word-wrap;
                                 }
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                WizBtn { label: "Use local"; clicked => { root.pick-provider("ollama", true); } }
-                            }
-                        }
-                    }
-                }
 
-                // 2: API key
-                if (root.step-index == 2): VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text {
-                        text: "Enter API key for " + root.selected-provider;
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 19px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: "Your key is masked here, never logged, and stored encrypted in Windows Credential Manager.";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    Rectangle {
-                        height: 42px;
-                        border-radius: Theme.radius-sm;
-                        background: Theme.surface-subtle;
-                        border-width: key-inp.has-focus ? 1.5px : 1px;
-                        border-color: key-inp.has-focus ? Theme.accent : Theme.border-strong;
-
-                        if (root.api-key-input == ""): Text {
-                            x: 12px;
-                            height: parent.height;
-                            text: "Paste API key (stored encrypted locally)";
-                            color: Theme.text-muted;
-                            font-family: Theme.font-family;
-                            font-size: 12.5px;
-                            vertical-alignment: center;
-                        }
-
-                        key-inp := TextInput {
-                            x: 12px;
-                            width: parent.width - 24px;
-                            height: parent.height;
-                            text <=> root.api-key-input;
-                            input-type: password;
-                            color: Theme.text-primary;
-                            selection-background-color: Theme.accent;
-                            selection-foreground-color: #ffffff;
-                            font-family: Theme.font-family;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                            accessible-label: "API key";
-                        }
-                    }
-                    Text { text: root.key-status; color: Theme.text-muted; font-size: 11.5px; wrap: word-wrap; }
-                    HorizontalLayout {
-                        alignment: start;
-                        WizBtn { label: "Save key securely"; primary: true; clicked => { root.save-key(root.api-key-input); root.api-key-input = ""; } }
-                    }
-                }
-
-                // 3: Test connection
-                if (root.step-index == 3): VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text {
-                        text: "Test connection";
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 19px;
-                        font-weight: 700;
-                    }
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: "Provider: " + root.selected-provider; color: Theme.text-muted; font-size: 11px; font-weight: 600; }
-                            Text { text: root.test-result; color: Theme.text-primary; font-size: 13px; wrap: word-wrap; }
-                        }
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        WizBtn { label: "Run connection test"; primary: true; clicked => { root.test-connection(); } }
-                    }
-                }
-
-                // 4: Safe Preview (zero input sent!)
-                if (root.step-index == 4): VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text {
-                        text: "Try a safe preview";
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 19px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: "Preview observes and plans what Aries would do — zero mouse clicks or keystrokes are sent.";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 6px;
-                            Text { text: root.dry-run-action; color: Theme.text-primary; font-size: 13px; font-weight: 600; wrap: word-wrap; }
-                            Text { text: "Target: " + root.dry-run-target; color: Theme.text-secondary; font-size: 11.5px; wrap: word-wrap; }
-                            HorizontalLayout {
-                                alignment: start;
-                                WizChip { label: "Inputs sent: 0 (verified)"; bg: Theme.ok-bg; fg: Theme.ok-fg; outline: transparent; }
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        WizBtn { label: "Run preview"; primary: true; clicked => { root.run-dry-run(); } }
-                    }
-                }
-
-                // 5: Hosted screenshot consent
-                if (root.step-index == 5): VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text {
-                        text: "Allow screenshots to " + root.selected-provider + "?";
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 19px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: "Before Aries sends its first screenshot to a hosted provider, confirm your choice. Declining keeps UI Automation text-only mode (canvas apps and image-only dialogs will not work).";
-                        color: Theme.text-secondary;
-                        font-size: 12.5px;
-                        wrap: word-wrap;
-                    }
-                    if (root.consent-notice != ""): Rectangle {
-                        border-radius: Theme.radius-sm;
-                        background: Theme.warn-bg;
-                        border-width: 1px;
-                        border-color: Theme.warn-fg;
-                        HorizontalLayout {
-                            padding: 10px;
-                            Text { text: root.consent-notice; color: Theme.warn-fg; font-size: 11.5px; wrap: word-wrap; }
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 10px;
-                        alignment: start;
-                        WizBtn { label: "Allow screenshots"; primary: true; clicked => { root.set-screenshot-consent(true); } }
-                        WizBtn { label: "Decline (text-only)"; clicked => { root.set-screenshot-consent(false); } }
-                    }
-                }
-
-                // 6: Hotkeys summary
-                if (root.step-index == 6): VerticalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    Text {
-                        text: "You're ready";
-                        color: Theme.text-primary;
-                        font-family: Theme.font-display;
-                        font-size: 19px;
-                        font-weight: 700;
-                    }
-                    Rectangle {
-                        border-radius: Theme.radius-md;
-                        background: Theme.surface-subtle;
-                        border-width: 1px;
-                        border-color: Theme.border;
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 12px;
-                            HorizontalLayout {
-                                spacing: 10px;
-                                alignment: space-between;
-                                Text { text: "Open command bar"; color: Theme.text-primary; font-size: 12.5px; vertical-alignment: center; }
-                                WizKeycap { label: "Ctrl + Alt + Space"; }
-                            }
-                            Rectangle { height: 1px; background: Theme.border-subtle; }
-                            HorizontalLayout {
-                                spacing: 10px;
-                                alignment: space-between;
-                                Text { text: "Stop immediately"; color: Theme.text-primary; font-size: 12.5px; vertical-alignment: center; }
-                                HorizontalLayout {
+                            // Hosted screenshot consent (or local privacy reassurance)
+                            Rectangle {
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: root.selected-provider-is-local ? Theme.ok-fg : Theme.border;
+                                VerticalLayout {
+                                    padding: 12px;
                                     spacing: 6px;
-                                    WizKeycap { label: "Ctrl + Alt + S"; }
-                                    WizKeycap { label: "Esc"; }
+                                    Text { text: "SCREENSHOTS & PRIVACY"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; letter-spacing: 0.4px; }
+                                    if (root.selected-provider-is-local): Text {
+                                        text: "Local model selected — screenshots stay entirely on this PC and are never uploaded.";
+                                        color: Theme.ok-fg;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if (!root.selected-provider-is-local): VerticalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "Allow Aries to send screenshots to " + (root.selected-provider != "" ? root.selected-provider : "your hosted provider") + "? Declining keeps UI Automation text-only mode.";
+                                            color: Theme.text-secondary;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            WizBtn {
+                                                label: "Allow screenshots";
+                                                primary: root.screenshot-decided && root.screenshot-allowed;
+                                                btn-height: 30px;
+                                                clicked => { root.set-screenshot-consent(true); }
+                                            }
+                                            WizBtn {
+                                                label: "Decline (text-only)";
+                                                primary: root.screenshot-decided && !root.screenshot-allowed;
+                                                btn-height: 30px;
+                                                clicked => { root.set-screenshot-consent(false); }
+                                            }
+                                        }
+                                        if (root.consent-notice != ""): Text {
+                                            text: root.consent-notice;
+                                            color: root.screenshot-allowed ? Theme.ok-fg : Theme.warn-fg;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Safety & Launch at Login
+                            Rectangle {
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 2px;
+                                            Text { text: "Default safety mode: Ask first"; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; }
+                                            Text { text: "Confirms risky actions, blocks password typing, and stops instantly on Alt+S or Esc."; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            WizChip { label: "Recommended"; bg: Theme.ok-bg; fg: Theme.ok-fg; }
+                                        }
+                                    }
+                                    Rectangle { height: 1px; background: Theme.border-subtle; }
+                                    WizSwitch {
+                                        title: "Start Aries when I sign in to Windows";
+                                        subtitle: "Uses your user Run key — no administrator rights required.";
+                                        checked <=> root.launch-at-login;
+                                        toggled(v) => { root.toggle-launch-at-login(v); }
+                                    }
+                                }
+                            }
+
+                            // Optional Decision / Helper model selector
+                            Rectangle {
+                                border-radius: Theme.radius-md;
+                                background: Theme.surface-subtle;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: "DECISION / HELPER MODEL (OPTIONAL)";
+                                            color: Theme.text-muted;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                            letter-spacing: 0.4px;
+                                            vertical-alignment: center;
+                                        }
+                                        WizChip { label: "Optional"; }
+                                    }
+                                    Text {
+                                        text: "Fast yes/no safety checks, step verification, and wake filtering. Defaults to Built-in Local (offline), or choose Google Gemini Decision / another provider.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        for d in root.decider-options: Rectangle {
+                                            height: 36px;
+                                            border-radius: Theme.radius-sm;
+                                            background: d.selected
+                                                ? (Theme.dark ? #0f74f51a : #0f6cbd12)
+                                                : (dta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+                                            border-width: d.selected ? 1.5px : 1px;
+                                            border-color: d.selected ? Theme.accent : Theme.border-subtle;
+                                            animate background { duration: Theme.anim-fast; }
+                                            animate border-color { duration: Theme.anim-fast; }
+
+                                            dta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.pick-decider(d.id); }
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 8px;
+                                                Text {
+                                                    text: d.name;
+                                                    color: Theme.text-primary;
+                                                    font-size: 12px;
+                                                    font-weight: d.selected ? 600 : 500;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    if (d.badge != ""): WizChip {
+                                                        label: d.badge;
+                                                        bg: d.id == "local" ? Theme.ok-bg : Theme.info-bg;
+                                                        fg: d.id == "local" ? Theme.ok-fg : Theme.info-fg;
+                                                    }
+                                                }
+                                                Text {
+                                                    text: d.selected ? "Active" : "Select";
+                                                    color: d.selected ? Theme.accent : Theme.text-muted;
+                                                    font-size: 11px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    Text {
-                        text: "Aries pauses safely whenever you switch windows or start typing — your keyboard and mouse always stay yours.";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
-                        wrap: word-wrap;
+
+                    // ===== STEP 4: READY =====
+                    if (root.step-index == 4): VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Rectangle {
+                                width: 42px;
+                                height: 42px;
+                                border-radius: 21px;
+                                background: Theme.ok-bg;
+                                border-width: 1px;
+                                border-color: Theme.ok-fg;
+                                Text {
+                                    text: "✓";
+                                    color: Theme.ok-fg;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "You're ready to use Aries";
+                                    color: Theme.text-primary;
+                                    font-family: Theme.font-display;
+                                    font-size: 20px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: "Every option below can be updated anytime in Settings.";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                }
+                            }
+                        }
+
+                        // Summary card
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.surface-subtle;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 8px;
+                                Text { text: "CONFIGURATION SUMMARY"; color: Theme.text-muted; font-size: 10.5px; font-weight: 700; letter-spacing: 0.4px; }
+                                HorizontalLayout {
+                                    Text { text: "Primary provider"; color: Theme.text-secondary; font-size: 12px; horizontal-stretch: 1; }
+                                    Text { text: root.selected-provider != "" ? root.selected-provider : "Not selected yet"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "Model"; color: Theme.text-secondary; font-size: 12px; horizontal-stretch: 1; }
+                                    Text { text: root.selected-model != "" ? root.selected-model : "Provider default"; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "Helper / Decision"; color: Theme.text-secondary; font-size: 12px; horizontal-stretch: 1; }
+                                    Text { text: root.selected-decider-name; color: Theme.text-primary; font-size: 12px; font-weight: 600; }
+                                }
+                                HorizontalLayout {
+                                    Text { text: "Screenshots"; color: Theme.text-secondary; font-size: 12px; horizontal-stretch: 1; }
+                                    Text {
+                                        text: root.selected-provider-is-local
+                                            ? "Local only"
+                                            : (root.screenshot-decided
+                                                ? (root.screenshot-allowed ? "Allowed for hosted provider" : "Text-only mode")
+                                                : "Text-only until allowed");
+                                        color: Theme.text-primary;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Hotkeys card
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.surface-subtle;
+                            border-width: 1px;
+                            border-color: Theme.border;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Open command bar"; color: Theme.text-primary; font-size: 12.5px; vertical-alignment: center; }
+                                    WizKeycap { label: "Ctrl + Alt + Space"; }
+                                }
+                                Rectangle { height: 1px; background: Theme.border-subtle; }
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Stop immediately"; color: Theme.text-primary; font-size: 12.5px; vertical-alignment: center; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        WizKeycap { label: "Ctrl + Alt + S"; }
+                                        WizKeycap { label: "Esc"; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Optional safe preview
+                        Rectangle {
+                            border-radius: Theme.radius-md;
+                            background: Theme.surface-subtle;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    Text {
+                                        text: root.dry-run-action != "" ? root.dry-run-action : "Optional: run a zero-input safety preview";
+                                        color: root.dry-run-action != "" ? Theme.ok-fg : Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                    if (root.dry-run-target != ""): Text {
+                                        text: "Target: " + root.dry-run-target + " · Inputs sent: 0";
+                                        color: Theme.text-muted;
+                                        font-size: 10.5px;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    WizBtn {
+                                        label: root.dry-run-action != "" ? "Run again" : "Try preview";
+                                        btn-height: 28px;
+                                        clicked => { root.run-dry-run(); }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // Divider + Footer navigation
             Rectangle { height: 1px; background: Theme.border-subtle; }
+
+            // Footer navigation (clear Skip/Exit on left, Back + primary action on right)
             HorizontalLayout {
                 alignment: space-between;
-                WizBtn { label: "Skip for now"; subtle: true; clicked => { root.skip-setup(); } }
+                WizBtn {
+                    label: root.step-index == 0 ? "Skip for now" : "Close setup";
+                    subtle: true;
+                    clicked => { root.skip-setup(); }
+                }
                 HorizontalLayout {
                     spacing: 8px;
-                    if (root.step-index > 0): WizBtn { label: "Back"; clicked => { root.step-index -= 1; } }
-                    if (root.step-index < 6): WizBtn { label: "Next"; primary: true; clicked => { root.step-index += 1; } }
-                    if (root.step-index == 6): WizBtn { label: "Finish"; primary: true; clicked => { root.finish-setup(); } }
+                    if (root.step-index > 0): WizBtn {
+                        label: "Back";
+                        clicked => {
+                            if (root.step-index == 3 && root.used-chatgpt-path) {
+                                root.go-to(1);
+                            } else {
+                                root.go-to(root.step-index - 1);
+                            }
+                        }
+                    }
+                    if (root.step-index == 0): WizBtn {
+                        label: "Get started";
+                        primary: true;
+                        clicked => { root.go-to(1); }
+                    }
+                    if (root.step-index == 1 && root.siwc-connected): WizBtn {
+                        label: "Next";
+                        primary: true;
+                        clicked => {
+                            root.used-chatgpt-path = true;
+                            root.go-to(3);
+                        }
+                    }
+                    if (root.step-index == 2): WizBtn {
+                        label: "Continue";
+                        primary: true;
+                        enabled-btn: root.selected-provider-id != "";
+                        clicked => { root.go-to(3); }
+                    }
+                    if (root.step-index == 3): WizBtn {
+                        label: "Next";
+                        primary: true;
+                        clicked => { root.go-to(4); }
+                    }
+                    if (root.step-index == 4): WizBtn {
+                        label: "Open Aries";
+                        primary: true;
+                        clicked => { root.finish-setup(); }
+                    }
                 }
             }
         }

@@ -526,6 +526,7 @@ pub(in crate::models) fn checked(
             Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
         };
         let mut normalized = args.clone();
+        repair_tool_args(name, &mut normalized);
         normalize_action_targets(name, &mut normalized, true)?;
         let update = parse(name, &normalized).and_then(validated)?;
         check_fields(name, &args, chat)?;
@@ -692,6 +693,54 @@ fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
 // so convert both axes only when neither is already a valid [0,1] fraction and
 // both are finite thousandths; mixed, negative, or out-of-range values remain
 // untouched for strict validation to reject.
+/// Locally repair unambiguous formatting slips from fast/cheap models without
+/// inventing missing actions, fabricating coordinates, or widening risky ops.
+pub(in crate::models) fn repair_tool_args(name: &str, args: &mut Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let coerce_int = |val: &mut Value| {
+        if let Some(s) = val.as_str()
+            && let Ok(n) = s.trim().parse::<i64>()
+        {
+            *val = json!(n);
+        }
+    };
+    match name {
+        "key" => {
+            if let Some(chord) = obj.get("chord").and_then(Value::as_str) {
+                let parts: Vec<String> = chord
+                    .split('+')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if !parts.is_empty() {
+                    obj.insert("chord".into(), json!(parts));
+                }
+            }
+        }
+        "scroll" => {
+            if let Some(d) = obj.get_mut("delta") {
+                coerce_int(d);
+            }
+        }
+        "click" => {
+            if let Some(c) = obj.get_mut("count") {
+                coerce_int(c);
+            }
+            if let Some(b) = obj.get("button").and_then(Value::as_str) {
+                obj.insert("button".into(), json!(b.trim().to_ascii_lowercase()));
+            }
+        }
+        "wait" => {
+            if let Some(ms) = obj.get_mut("ms") {
+                coerce_int(ms);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn normalize_action_targets(
     name: &str,
     args: &mut Value,
@@ -732,8 +781,9 @@ fn normalize_point_scale(point: &mut Value) {
         return;
     }
     let fractions = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
-    let thousandths = (1.0..=1000.0).contains(&x) && (1.0..=1000.0).contains(&y);
-    if !fractions && thousandths {
+    let integer_like = (x == 0.0 || x >= 1.0) && (y == 0.0 || y >= 1.0);
+    let thousandths = (0.0..=1000.0).contains(&x) && (0.0..=1000.0).contains(&y) && integer_like;
+    if !fractions && thousandths && (x > 1.0 || y > 1.0) {
         fields.insert("x".into(), json!(x / 1000.0));
         fields.insert("y".into(), json!(y / 1000.0));
     }
@@ -1279,5 +1329,29 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn repairs_unambiguous_cheap_model_slips_safely() {
+        let mut key_args = json!({"chord": "Ctrl+L"});
+        repair_tool_args("key", &mut key_args);
+        assert_eq!(key_args["chord"], json!(["Ctrl", "L"]));
+
+        let mut scroll_args = json!({"target": {"x": 0.5, "y": 0.4}, "delta": "-8"});
+        repair_tool_args("scroll", &mut scroll_args);
+        assert_eq!(scroll_args["delta"], json!(-8));
+        assert_eq!(scroll_args["target"]["x"], json!(0.5));
+
+        // Coordinates stay strictly typed (stringified coordinates must still be rejected).
+        let mut click_args = json!({"target": {"point": {"x": "0.2", "y": 0.3}}, "button": "LEFT", "count": "2"});
+        repair_tool_args("click", &mut click_args);
+        assert_eq!(click_args["button"], json!("left"));
+        assert_eq!(click_args["count"], json!(2));
+        assert_eq!(click_args["target"]["point"]["x"], json!("0.2"));
+
+        // Unknown/shell ops are left untouched.
+        let mut shell_args = json!({"chord": "rm -rf /"});
+        repair_tool_args("shell", &mut shell_args);
+        assert_eq!(shell_args["chord"], json!("rm -rf /"));
     }
 }

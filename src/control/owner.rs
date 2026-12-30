@@ -146,6 +146,8 @@ pub(super) struct Owner {
     turn_saved_memory_id: Option<String>,
     session_journal: crate::memory::SessionJournal,
     replan_guard: dialogue::ReplanGuard,
+    loop_tracker: autonomy::LoopTracker,
+    last_admitted_step: Option<(autonomy::StateFingerprint, Update)>,
     last: Option<Observation>,
     client_observation: Option<Observation>,
     capture_request: CaptureRequest,
@@ -359,6 +361,8 @@ impl Owner {
             turn_saved_memory_id: None,
             session_journal: crate::memory::SessionJournal::new(),
             replan_guard: dialogue::ReplanGuard::default(),
+            loop_tracker: autonomy::LoopTracker::default(),
+            last_admitted_step: None,
             last: None,
             client_observation: None,
             capture_request: config.capture.clone(),
@@ -1119,7 +1123,7 @@ impl Owner {
                 self.local_skin = skin.clone();
                 self.overlay.set_skin(skin);
             }
-            ResetSession => {
+            ResetSession | NewSession | SwitchSession(_) => {
                 let _ = self.reset_session(SessionResetReason::UserRequested).await;
             }
             ReplayHistory { .. } | OpenConsole => return,
@@ -1369,7 +1373,18 @@ impl Owner {
                         self.pause_with_error(reason).await;
                         return;
                     }
-                    self.finalize_active_step(&result);
+                    if let Some((fp, upd)) = self.last_admitted_step.take() {
+            let (failed, changed) = match &result {
+                Ok(ResultMsg::Verified { .. }) => (false, true),
+                Ok(ResultMsg::Executed { .. } | ResultMsg::AppliedUnverified { .. }) => {
+                    (false, false)
+                }
+                Ok(ResultMsg::Failed(_) | ResultMsg::Nack { .. }) | Err(_) => (true, false),
+                _ => (false, false),
+            };
+            self.loop_tracker.record_step(fp, &upd, failed, changed);
+        }
+        self.finalize_active_step(&result);
                     self.pause_with_error(reason).await;
                 } else if result.is_err() && self.holding.is_none() {
                     let cleanup = hold::release(&self.desktop).await;
@@ -1822,6 +1837,17 @@ impl Owner {
             }
             self.settle_attempt(&result);
         }
+        if let Some((fp, upd)) = self.last_admitted_step.take() {
+            let (failed, changed) = match &result {
+                Ok(ResultMsg::Verified { .. }) => (false, true),
+                Ok(ResultMsg::Executed { .. } | ResultMsg::AppliedUnverified { .. }) => {
+                    (false, false)
+                }
+                Ok(ResultMsg::Failed(_) | ResultMsg::Nack { .. }) | Err(_) => (true, false),
+                _ => (false, false),
+            };
+            self.loop_tracker.record_step(fp, &upd, failed, changed);
+        }
         self.finalize_active_step(&result);
         if self.block.is_none() {
             self.flush_dry_run_steps(&result);
@@ -1880,6 +1906,29 @@ impl Owner {
             return;
         }
         ControlValidation::normalize(&mut update);
+        if reply.tool.is_some() && effect(&update).is_actuation() {
+            let active_win = self.last.as_ref().and_then(|o| o.active_window.as_ref());
+            let obs_id = self.last.as_ref().map_or(0, |o| o.observation_id);
+            let fp = autonomy::StateFingerprint::new(
+                active_win.and_then(|w| w.app.as_deref()),
+                active_win.map(|w| w.title.as_str()),
+                obs_id,
+            );
+            match self.loop_tracker.check_before_step(&fp, &update) {
+                autonomy::LoopDecision::Proceed => {
+                    self.last_admitted_step = Some((fp, update.clone()));
+                }
+                autonomy::LoopDecision::RetryWithHint(hint) => {
+                    self.finish_step(reply, None, Ok(self.nack(&hint)));
+                    return;
+                }
+                autonomy::LoopDecision::HaltAndExplain(reason) => {
+                    self.loop_tracker.reset_for_command();
+                    self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
+                    return;
+                }
+            }
+        }
         self.active_command = reply.active_tool();
         let admission = admission::SafetyAdmission {
             review_id: self.status.next_seq - 1,

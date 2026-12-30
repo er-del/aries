@@ -2,12 +2,14 @@
 use super::{
     ModelError, ProfileConfig, anthropic, deepseek,
     history::HttpEpoch,
-    media, ollama, openai_compat, trace,
+    media, ollama, openai_compat,
+    streaming::{StreamingActionScanner, StreamingSayScanner},
+    trace,
     transport::{AttemptError, Transport, disable_thinking, invalid_response},
 };
 use crate::models::exchange::bounded::{Assistant, Client, Codec, Settings};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 pub(in crate::models) type Chat = Client<Protocol>;
 
@@ -26,6 +28,34 @@ pub(in crate::models) enum Protocol {
     },
 }
 
+struct CallStreamState {
+    scanned_bytes: usize,
+    started_at: Instant,
+    actions: StreamingActionScanner,
+    say: StreamingSayScanner,
+    say_chars: usize,
+    logged_halt: bool,
+    logged_say_end: bool,
+}
+
+impl CallStreamState {
+    fn new() -> Self {
+        Self {
+            scanned_bytes: 0,
+            started_at: Instant::now(),
+            actions: StreamingActionScanner::new(),
+            say: StreamingSayScanner::new(),
+            say_chars: 0,
+            logged_halt: false,
+            logged_say_end: false,
+        }
+    }
+}
+
+fn is_batch_tool(name: &str) -> bool {
+    matches!(name, "action_block" | "execute_batch")
+}
+
 #[derive(Default)]
 pub(in crate::models) struct Reply {
     pub text: String,
@@ -34,6 +64,74 @@ pub(in crate::models) struct Reply {
     pub blocks: BTreeMap<u64, anthropic::Block>,
     pub truncated: bool,
     pub protocol_error: Option<String>,
+    stream_scans: BTreeMap<u64, CallStreamState>,
+}
+
+impl Reply {
+    /// Incrementally inspects new tool-call argument fragments for metrics and debug logging.
+    /// Never executes desktop actions; control's owner gate validates the completed batch.
+    fn scan_stream_deltas(&mut self) {
+        for (&index, call) in &self.calls {
+            if !is_batch_tool(&call.name) {
+                continue;
+            }
+            let state = self
+                .stream_scans
+                .entry(index)
+                .or_insert_with(CallStreamState::new);
+            if call.arguments.len() < state.scanned_bytes
+                || !call.arguments.is_char_boundary(state.scanned_bytes)
+            {
+                *state = CallStreamState::new();
+            }
+            let delta = &call.arguments[state.scanned_bytes..];
+            if delta.is_empty() {
+                continue;
+            }
+            state.scanned_bytes = call.arguments.len();
+            let elapsed_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let mut emitted_now = 0usize;
+            state.actions.feed(delta, |_step| {
+                emitted_now += 1;
+            });
+            if emitted_now > 0 {
+                tracing::debug!(
+                    target: "aries::models",
+                    tool = %call.name,
+                    call_index = index,
+                    emitted_steps = state.actions.emitted_count(),
+                    elapsed_ms,
+                    "streamed_action_step_ready"
+                );
+            }
+            if state.actions.halted() && !state.logged_halt {
+                state.logged_halt = true;
+                tracing::debug!(
+                    target: "aries::models",
+                    tool = %call.name,
+                    call_index = index,
+                    emitted_steps = state.actions.emitted_count(),
+                    elapsed_ms,
+                    "streamed_action_scan_halted"
+                );
+            }
+            let say_chars = &mut state.say_chars;
+            state.say.feed(delta, |chunk| {
+                *say_chars = say_chars.saturating_add(chunk.chars().count());
+            });
+            if state.say.is_finished() && !state.logged_say_end && state.say_chars > 0 {
+                state.logged_say_end = true;
+                tracing::debug!(
+                    target: "aries::models",
+                    tool = %call.name,
+                    call_index = index,
+                    say_chars = state.say_chars,
+                    elapsed_ms,
+                    "streamed_action_say_ready"
+                );
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -235,6 +333,8 @@ impl Codec for Protocol {
         };
         if reply.truncated {
             reply.text.truncate(offset);
+        } else {
+            reply.scan_stream_deltas();
         }
         Ok(done)
     }
@@ -267,5 +367,64 @@ impl Codec for Protocol {
             calls: reply.calls.into_values().collect(),
             items: vec![assistant],
         })
+    }
+}
+
+#[cfg(test)]
+mod stream_scan_tests {
+    use super::*;
+
+    #[test]
+    fn openai_absorb_scans_action_block_deltas_without_mutating_arguments() {
+        let protocol = Protocol::OpenAI {
+            effort: None,
+            disable_thinking: false,
+        };
+        let mut reply = Reply::default();
+        let fragments = [
+            r#"{"say":"hi","steps":[{"#,
+            r#""wait":{"ms":10}},"#,
+            r#"{"wait":{"ms":20}}]}"#,
+        ];
+        for (i, frag) in fragments.iter().enumerate() {
+            let chunk = if i == 0 {
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"action_block","arguments":frag}}]}}]})
+            } else {
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":frag}}]}}]})
+            };
+            assert!(matches!(protocol.absorb(&mut reply, chunk), Ok(false)));
+        }
+        let scan = reply.stream_scans.get(&0).unwrap();
+        assert_eq!(scan.actions.emitted_count(), 2);
+        assert!(!scan.actions.halted());
+        assert_eq!(scan.say_chars, 2);
+        assert_eq!(reply.calls[&0].arguments, fragments.concat());
+    }
+
+    #[test]
+    fn anthropic_absorb_halts_scan_on_bad_step_but_preserves_raw_arguments() {
+        let protocol = Protocol::Anthropic {
+            thinking_budget: None,
+        };
+        let mut reply = Reply::default();
+        assert!(matches!(
+            protocol.absorb(
+                &mut reply,
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"execute_batch","input":{}}}),
+            ),
+            Ok(false)
+        ));
+        let raw = r#"{"actions":[{"ok":1},{bad},{"after":2}]}"#;
+        assert!(matches!(
+            protocol.absorb(
+                &mut reply,
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":raw}}),
+            ),
+            Ok(false)
+        ));
+        let scan = reply.stream_scans.get(&0).unwrap();
+        assert_eq!(scan.actions.emitted_count(), 1);
+        assert!(scan.actions.halted());
+        assert_eq!(reply.calls[&0].arguments, raw);
     }
 }

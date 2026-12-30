@@ -28,9 +28,11 @@ pub mod main_vm;
 pub mod mark;
 pub mod memory_vm;
 pub mod model_picker;
+pub mod quota_vm;
 pub mod render;
 pub mod reply_card;
 pub mod schedule;
+pub mod sessions;
 pub mod setup;
 pub mod state;
 pub mod status_bar;
@@ -69,9 +71,10 @@ pub struct RecentRequestItem {
     pub zero_calls: bool,
 }
 
-/// Default configurable global hotkeys.
-pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Ctrl+Alt+Space";
-pub const DEFAULT_STOP_HOTKEY: &str = "Ctrl+Alt+S";
+/// Default configurable global hotkeys (all simple two-key combinations).
+pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Alt+A";
+pub const DEFAULT_STOP_HOTKEY: &str = "Alt+S";
+pub const DEFAULT_MIC_HOTKEY: &str = "Alt+Space";
 
 /// Who attempted to fill or submit the command bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,8 +100,11 @@ pub fn is_own_hotkey_chord(chord: &str, command_bar_hotkey: &str, stop_hotkey: &
     }
     norm == normalize_chord(command_bar_hotkey)
         || norm == normalize_chord(stop_hotkey)
-        || norm == "ctrl+alt+s"
-        || norm == "ctrl+alt+space"
+        || norm == "a+alt"
+        || norm == "alt+s"
+        || norm == "alt+space"
+        || norm == "alt+ctrl+s"
+        || norm == "alt+ctrl+space"
 }
 
 fn normalize_chord(chord: &str) -> String {
@@ -201,6 +207,21 @@ mod tests {
     #[test]
     fn own_hotkey_detection_blocks_variants_and_reordering() {
         assert!(is_own_hotkey_chord(
+            "Alt+A",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
+            "space+alt",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
+            "s+alt",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
             "Alt+Ctrl+Space",
             DEFAULT_COMMAND_BAR_HOTKEY,
             DEFAULT_STOP_HOTKEY
@@ -224,8 +245,8 @@ mod tests {
 
     #[test]
     fn hotkey_conflict_message_is_plain_english() {
-        let msg = explain_hotkey_conflict("Ctrl+Alt+Space");
-        assert!(msg.contains("Ctrl+Alt+Space"));
+        let msg = explain_hotkey_conflict("Alt+A");
+        assert!(msg.contains("Alt+A"));
         assert!(msg.contains("Settings"));
     }
 

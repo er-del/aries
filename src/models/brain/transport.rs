@@ -1,5 +1,12 @@
 //! Shared transport for model streams. Dropping a stream drops its producer and socket.
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures::{
     FutureExt, SinkExt, StreamExt, TryStreamExt,
@@ -29,6 +36,63 @@ use crate::models::{Ctx, ModelError, Output};
 mod proxy;
 
 pub(in crate::models) const RETRY_LIMIT: usize = super::MAX_RETRIES;
+#[allow(dead_code)]
+pub(in crate::models) const PREWARM_MIN_INTERVAL: Duration = Duration::from_secs(25);
+#[allow(dead_code)]
+pub(in crate::models) const PREWARM_TIMEOUT: Duration = Duration::from_secs(3);
+pub(in crate::models) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub(in crate::models) const POOL_MAX_IDLE_PER_HOST: usize = 4;
+
+type PrewarmKey = (String, String, Option<u16>);
+type PrewarmTable = Arc<Mutex<HashMap<PrewarmKey, std::time::Instant>>>;
+
+#[allow(dead_code)]
+fn prewarm_key(url: &Url) -> Option<PrewarmKey> {
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), host, url.port_or_known_default()))
+}
+
+#[allow(dead_code)]
+fn claim_prewarm(table: &PrewarmTable, key: PrewarmKey, now: std::time::Instant) -> bool {
+    let Ok(mut map) = table.lock() else {
+        return false;
+    };
+    if let Some(last) = map.get(&key)
+        && now.saturating_duration_since(*last) < PREWARM_MIN_INTERVAL
+    {
+        return false;
+    }
+    map.insert(key, now);
+    true
+}
+
+#[allow(dead_code)]
+async fn send_prewarm(client: Client, mut uri: Url) {
+    uri.set_query(None);
+    uri.set_fragment(None);
+    match client.head(uri).timeout(PREWARM_TIMEOUT).send().await {
+        Ok(response) => {
+            tracing::trace!(
+                status = response.status().as_u16(),
+                "Prewarm HEAD completed"
+            );
+        }
+        Err(error) => {
+            tracing::trace!(
+                is_timeout = error.is_timeout(),
+                is_connect = error.is_connect(),
+                "Prewarm HEAD failed"
+            );
+        }
+    }
+}
 
 pub(in crate::models) fn ollama_endpoint(base: &str) -> String {
     let base = base.trim_end_matches('/');
@@ -190,6 +254,7 @@ pub struct Transport {
     client: Client,
     base: Url,
     headers: HeaderMap,
+    prewarm: PrewarmTable,
     pub(in crate::models) public_http_headers: PublicHttpHeaders,
 }
 
@@ -237,6 +302,10 @@ impl Transport {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(120))
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .tcp_nodelay(true)
+            .min_tls_version(reqwest::tls::Version::TLS_1_2)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| ModelError::Transport("Cannot initialize HTTP client".into()))?;
@@ -244,6 +313,7 @@ impl Transport {
             client,
             base,
             headers,
+            prewarm: Arc::new(Mutex::new(HashMap::new())),
             public_http_headers: PublicHttpHeaders::default(),
         })
     }
@@ -280,6 +350,40 @@ impl Transport {
             request = request.header(name, value);
         }
         request
+    }
+
+    /// Fires a throttled (once per 25s per origin on this client pool)
+    /// background HEAD request (3s timeout) to warm TCP + TLS connections.
+    ///
+    /// Strictly best-effort: ignores non-HTTP(S) schemes, omits auth and
+    /// public headers, strips query/fragment, refuses redirects via the
+    /// client's policy, and swallows errors.
+    #[allow(dead_code)]
+    pub fn prewarm(&self, path: &str) {
+        let Ok(uri) = Url::parse(&self.url(path)) else {
+            return;
+        };
+        self.prewarm_uri(&uri);
+    }
+
+    /// Throttled background HEAD pre-warm for an explicit HTTP(S) URL using
+    /// this transport's connection pool and security policy.
+    #[allow(dead_code)]
+    pub(in crate::models) fn prewarm_uri(&self, uri: &Url) {
+        let Some(key) = prewarm_key(uri) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if !claim_prewarm(&self.prewarm, key, std::time::Instant::now()) {
+            return;
+        }
+        let client = self.client.clone();
+        let target = uri.clone();
+        handle.spawn(async move {
+            send_prewarm(client, target).await;
+        });
     }
 
     pub async fn connect(&self, path: &str) -> Result<Socket, ModelError> {
@@ -531,9 +635,9 @@ async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError
     while let Some(message) = socket.next().await {
         match message.map_err(ws_error)? {
             Message::Close(Some(frame)) if frame.code != CloseCode::Normal => {
-                let code = u16::from(frame.code);
-                return Err(ModelError::Transport(format!(
-                    "WebSocket closed with code {code}"
+                return Err(ModelError::Transport(format_close_error(
+                    u16::from(frame.code),
+                    &frame.reason,
                 )));
             }
             Message::Close(_) => return Ok(None),
@@ -550,6 +654,20 @@ async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError
         }
     }
     Ok(None)
+}
+
+fn format_close_error(code: u16, reason: &str) -> String {
+    let cleaned: String = reason
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(160)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        format!("WebSocket closed with code {code}")
+    } else {
+        format!("WebSocket closed with code {code}: {cleaned}")
+    }
 }
 
 /// SSE data records, newline-delimited JSON or a single JSON response. The UTF-8
@@ -860,5 +978,161 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn format_close_error_preserves_sanitized_reason() {
+        assert_eq!(
+            format_close_error(1011, ""),
+            "WebSocket closed with code 1011"
+        );
+        assert_eq!(
+            format_close_error(1011, "  Internal\nerror\tencountered  "),
+            "WebSocket closed with code 1011: Internal error encountered"
+        );
+        let long = "x".repeat(250);
+        let msg = format_close_error(1011, &long);
+        assert_eq!(msg.len(), "WebSocket closed with code 1011: ".len() + 160);
+    }
+
+    #[test]
+    fn prewarm_throttles_per_origin_and_filters_schemes() {
+        assert_eq!(
+            prewarm_key(&Url::parse("HTTPS://API.EXAMPLE.TEST/v1/messages").unwrap()),
+            Some(("https".into(), "api.example.test".into(), Some(443)))
+        );
+        assert_eq!(
+            prewarm_key(&Url::parse("http://localhost:8080/health").unwrap()),
+            Some(("http".into(), "localhost".into(), Some(8080)))
+        );
+        for non_http in [
+            "ws://example.test/stream",
+            "wss://example.test/realtime",
+            "ftp://example.test/file",
+            "file:///tmp/test",
+        ] {
+            assert_eq!(prewarm_key(&Url::parse(non_http).unwrap()), None, "{non_http}");
+        }
+
+        let table: PrewarmTable = Arc::new(Mutex::new(HashMap::new()));
+        let t0 = std::time::Instant::now();
+        let host_a = prewarm_key(&Url::parse("https://api.example.test/a").unwrap()).unwrap();
+        let host_a_other_path =
+            prewarm_key(&Url::parse("https://API.EXAMPLE.TEST:443/b").unwrap()).unwrap();
+        let host_b = prewarm_key(&Url::parse("https://other.example.test/a").unwrap()).unwrap();
+
+        assert!(claim_prewarm(&table, host_a.clone(), t0));
+        assert!(!claim_prewarm(
+            &table,
+            host_a_other_path,
+            t0 + PREWARM_MIN_INTERVAL - Duration::from_secs(1)
+        ));
+        assert!(claim_prewarm(&table, host_b, t0 + Duration::from_secs(1)));
+        assert!(claim_prewarm(&table, host_a, t0 + PREWARM_MIN_INTERVAL));
+    }
+
+    #[tokio::test]
+    async fn prewarm_sends_throttled_unauthenticated_head_without_redirect() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::timeout,
+        };
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other.local_addr().unwrap();
+        let redirect_target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_target.local_addr().unwrap();
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let mut transport = Transport::new(
+            &format!("http://{origin_addr}"),
+            Some("not-a-real-secret-key"),
+            "authorization",
+        )
+        .unwrap();
+        transport.public_http_headers = toml::from_str("x-project = 'http-only'").unwrap();
+
+        // First call fires HEAD; duplicate call within 25s must be skipped.
+        transport.prewarm("/messages");
+        transport.prewarm("/messages");
+        transport.prewarm("/other-path");
+
+        let (mut socket, _) = timeout(Duration::from_secs(2), origin.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let head = test_support::request_head(&mut socket).await;
+        let head_lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("HEAD /messages HTTP/1.1\r\n"), "{head}");
+        assert!(!head_lower.contains("authorization"), "{head}");
+        assert!(!head_lower.contains("x-api-key"), "{head}");
+        assert!(!head_lower.contains("x-goog-api-key"), "{head}");
+        assert!(!head_lower.contains("x-project"), "{head}");
+        assert!(!head.contains("not-a-real-secret-key"), "{head}");
+
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{redirect_addr}/leaked\r\nContent-Length: 0\r\n\r\n"
+        );
+        socket.write_all(redirect.as_bytes()).await.unwrap();
+
+        let mut extra = [0u8; 64];
+        assert!(
+            timeout(Duration::from_millis(150), origin.accept())
+                .await
+                .is_err(),
+            "duplicate prewarm should not open a second connection"
+        );
+        assert!(
+            !matches!(
+                timeout(Duration::from_millis(150), socket.read(&mut extra)).await,
+                Ok(Ok(n)) if n > 0
+            ),
+            "duplicate prewarm should not send a second HEAD on the kept-alive socket"
+        );
+        assert!(
+            timeout(Duration::from_millis(150), redirect_target.accept())
+                .await
+                .is_err(),
+            "prewarm must not follow redirects"
+        );
+
+        // A different origin (different port/host) is allowed and strips query/fragment.
+        let other_url =
+            Url::parse(&format!("http://{other_addr}/probe?token=query-secret#frag")).unwrap();
+        transport.prewarm_uri(&other_url);
+        let (mut other_socket, _) = timeout(Duration::from_secs(2), other.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let other_head = test_support::request_head(&mut other_socket).await;
+        assert!(
+            other_head.starts_with("HEAD /probe HTTP/1.1\r\n"),
+            "{other_head}"
+        );
+        assert!(!other_head.contains("query-secret"), "{other_head}");
+        assert!(!other_head.contains("not-a-real-secret-key"), "{other_head}");
+        other_socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        // Non-HTTP(S) schemes must be ignored.
+        let ws_transport = Transport::new(
+            &format!("ws://{ws_addr}"),
+            Some("ws-secret"),
+            "authorization",
+        )
+        .unwrap();
+        ws_transport.prewarm("/stream");
+        assert!(
+            timeout(Duration::from_millis(150), ws_listener.accept())
+                .await
+                .is_err(),
+            "prewarm must ignore ws/wss schemes"
+        );
     }
 }

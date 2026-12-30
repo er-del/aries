@@ -68,16 +68,23 @@ struct RawModel {
     display_name: Option<String>,
     #[serde(default)]
     visibility: Option<String>,
+    #[serde(default)]
+    supported_in_api: Option<bool>,
 }
 
-/// Filter `GET /v1/models` keeping only items with `visibility == "list"` in server order.
+/// Filter `GET /v1/models` keeping only items with `visibility == "list"` and
+/// `supported_in_api != false` in server order.
 pub fn parse_listed_models(json_text: &str) -> Result<Vec<SiwcModelOption>, ModelError> {
     let env: ModelsEnvelope = serde_json::from_str(json_text)
         .map_err(|e| ModelError::Protocol(format!("Invalid models response: {e}")))?;
     Ok(env
         .models
         .into_iter()
-        .filter(|m| m.visibility.as_deref() == Some("list") && !m.slug.trim().is_empty())
+        .filter(|m| {
+            m.visibility.as_deref() == Some("list")
+                && m.supported_in_api != Some(false)
+                && !m.slug.trim().is_empty()
+        })
         .map(|m| SiwcModelOption {
             display_name: m.display_name.unwrap_or_else(|| m.slug.clone()),
             slug: m.slug,
@@ -137,7 +144,8 @@ pub fn explain_siwc_http_error(status: u16, body: &str) -> String {
 
 pub fn format_siwc_error_code(status: u16, code: &str, detail: &str) -> String {
     match code {
-        "subscription_sharing_usage_limit_exceeded" => format!(
+        "subscription_sharing_usage_limit_exceeded"
+        | "subscription_sharing_workplace_individual_usage_limit_exceeded" => format!(
             "ChatGPT plan usage limit reached. Check usage at {USAGE_SETTINGS_URL}. Aries did not retry or switch to paid billing."
         ),
         "subscription_sharing_user_not_eligible" => {
@@ -173,12 +181,21 @@ pub fn format_siwc_error_code(status: u16, code: &str, detail: &str) -> String {
     }
 }
 
-/// Parse an SSE event stream buffer incrementally; only `response.completed` succeeds.
-pub fn consume_sse_chunk(state: &mut SseParser, chunk: &str, on_delta: &mut impl FnMut(&str)) -> Option<StreamOutcome> {
-    state.buf.push_str(chunk);
-    while let Some(pos) = state.buf.find('\n') {
-        let line = state.buf[..pos].trim_end_matches('\r').to_string();
-        state.buf.drain(..=pos);
+/// Parse an SSE event stream buffer incrementally from raw bytes so multibyte UTF-8
+/// characters split across TCP chunks are never corrupted.
+pub fn consume_sse_bytes(
+    state: &mut SseParser,
+    chunk: &[u8],
+    on_delta: &mut impl FnMut(&str),
+) -> Option<StreamOutcome> {
+    state.raw_buf.extend_from_slice(chunk);
+    while let Some(pos) = state.raw_buf.iter().position(|&b| b == b'\n') {
+        let mut raw_line = state.raw_buf.drain(..=pos).collect::<Vec<u8>>();
+        raw_line.pop(); // '\n'
+        if raw_line.last() == Some(&b'\r') {
+            raw_line.pop();
+        }
+        let line = String::from_utf8_lossy(&raw_line);
         if let Some(data) = line.strip_prefix("data:") {
             let payload = data.trim();
             if payload.is_empty() || payload == "[DONE]" {
@@ -208,9 +225,14 @@ pub fn consume_sse_chunk(state: &mut SseParser, chunk: &str, on_delta: &mut impl
                         .pointer("/response/error/message")
                         .and_then(Value::as_str)
                         .unwrap_or("Response failed");
+                    let status = ev
+                        .pointer("/response/error/status")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u16)
+                        .unwrap_or(500);
                     return Some(StreamOutcome::Failed {
                         code: code.into(),
-                        message: format_siwc_error_code(429, code, msg),
+                        message: format_siwc_error_code(status, code, msg),
                     });
                 }
                 Some("response.incomplete") => {
@@ -233,9 +255,15 @@ pub fn consume_sse_chunk(state: &mut SseParser, chunk: &str, on_delta: &mut impl
                         .or_else(|| ev.get("message"))
                         .and_then(Value::as_str)
                         .unwrap_or("Stream error");
+                    let status = ev
+                        .pointer("/error/status")
+                        .or_else(|| ev.get("status"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u16)
+                        .unwrap_or(500);
                     return Some(StreamOutcome::Failed {
                         code: code.into(),
-                        message: format_siwc_error_code(400, code, msg),
+                        message: format_siwc_error_code(status, code, msg),
                     });
                 }
                 _ => {}
@@ -245,9 +273,19 @@ pub fn consume_sse_chunk(state: &mut SseParser, chunk: &str, on_delta: &mut impl
     None
 }
 
+/// Parse an SSE event stream buffer incrementally; only `response.completed` succeeds.
+#[cfg(test)]
+pub fn consume_sse_chunk(
+    state: &mut SseParser,
+    chunk: &str,
+    on_delta: &mut impl FnMut(&str),
+) -> Option<StreamOutcome> {
+    consume_sse_bytes(state, chunk.as_bytes(), on_delta)
+}
+
 #[derive(Default)]
 pub struct SseParser {
-    buf: String,
+    raw_buf: Vec<u8>,
     text: String,
 }
 
@@ -276,30 +314,41 @@ impl SiwcResponsesClient {
     }
 
     pub async fn list_models(&self) -> Result<Vec<SiwcModelOption>, ModelError> {
-        let token = self
-            .auth
-            .valid_access_token()
-            .await
+        let mut refreshed = false;
+        loop {
+            let token = if refreshed {
+                self.auth.force_refresh_access_token().await
+            } else {
+                self.auth.valid_access_token().await
+            }
             .map_err(|e| ModelError::Config(e.to_string()))?;
-        let resp = self
-            .http
-            .get(format!("{}/models", self.base_url))
-            .bearer_auth(token.expose())
-            .send()
-            .await
-            .map_err(|e| ModelError::Unavailable(format!("Could not fetch ChatGPT models: {e}")))?;
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(ModelError::Protocol(explain_siwc_http_error(
-                status.as_u16(),
-                &body,
-            )));
+            let resp = self
+                .http
+                .get(format!("{}/models", self.base_url))
+                .bearer_auth(token.expose())
+                .send()
+                .await
+                .map_err(|e| {
+                    ModelError::Unavailable(format!("Could not fetch ChatGPT models: {e}"))
+                })?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 401 && !refreshed {
+                refreshed = true;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(ModelError::Protocol(explain_siwc_http_error(
+                    status.as_u16(),
+                    &body,
+                )));
+            }
+            return parse_listed_models(&body);
         }
-        parse_listed_models(&body)
     }
 
-    /// Stream a turn against `POST /v1/responses` with zero retries (`maxRetries = 0`).
+    /// Stream a turn against `POST /v1/responses` with zero generic retries (`maxRetries = 0`),
+    /// except at most 1 forced token refresh + retry on HTTP `401`.
     /// Caller supplies the needed conversation history inside `input`.
     pub async fn stream_responses(
         &self,
@@ -308,29 +357,38 @@ impl SiwcResponsesClient {
         input: Vec<Value>,
         mut on_delta: impl FnMut(&str),
     ) -> Result<StreamOutcome, ModelError> {
-        let token = self
-            .auth
-            .valid_access_token()
-            .await
-            .map_err(|e| ModelError::Config(e.to_string()))?;
         let body = build_responses_body(model_slug, instructions, input);
-        let resp = self
-            .http
-            .post(format!("{}/responses", self.base_url))
-            .bearer_auth(token.expose())
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| ModelError::Unavailable(format!("ChatGPT request failed: {e}")))?;
+        let mut refreshed = false;
+        let resp = loop {
+            let token = if refreshed {
+                self.auth.force_refresh_access_token().await
+            } else {
+                self.auth.valid_access_token().await
+            }
+            .map_err(|e| ModelError::Config(e.to_string()))?;
+            let resp = self
+                .http
+                .post(format!("{}/responses", self.base_url))
+                .bearer_auth(token.expose())
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| ModelError::Unavailable(format!("ChatGPT request failed: {e}")))?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            let err_body = resp.text().await.unwrap_or_default();
-            return Err(ModelError::Protocol(explain_siwc_http_error(
-                status.as_u16(),
-                &err_body,
-            )));
-        }
+            let status = resp.status();
+            if status.as_u16() == 401 && !refreshed {
+                refreshed = true;
+                continue;
+            }
+            if !status.is_success() {
+                let err_body = resp.text().await.unwrap_or_default();
+                return Err(ModelError::Protocol(explain_siwc_http_error(
+                    status.as_u16(),
+                    &err_body,
+                )));
+            }
+            break resp;
+        };
 
         let mut parser = SseParser::default();
         let mut stream = resp.bytes_stream();
@@ -343,8 +401,7 @@ impl SiwcResponsesClient {
                     });
                 }
             };
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(outcome) = consume_sse_chunk(&mut parser, &text, &mut on_delta) {
+            if let Some(outcome) = consume_sse_bytes(&mut parser, &bytes, &mut on_delta) {
                 return Ok(outcome);
             }
         }
@@ -521,5 +578,203 @@ mod tests {
         )
         .unwrap();
         assert_eq!(inc, StreamOutcome::Incomplete { reason: "max_tokens".into() });
+    }
+
+    #[test]
+    fn buffers_split_multibyte_utf8_sse_chunks_and_filters_unsupported_api() {
+        let raw = r#"{"models":[
+            {"slug":"m1","display_name":"M1","visibility":"list","supported_in_api":true},
+            {"slug":"m2","display_name":"M2","visibility":"list","supported_in_api":false}
+        ]}"#;
+        let models = parse_listed_models(raw).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].slug, "m1");
+
+        let full = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"café 🚀\"}\n\ndata: {\"type\":\"response.completed\"}\n\n".as_bytes();
+        // Split right inside the 4-byte rocket emoji UTF-8 sequence.
+        let split_idx = full.windows(2).position(|w| w == [0xF0, 0x9F]).unwrap() + 2;
+        let mut parser = SseParser::default();
+        let mut deltas = String::new();
+        assert!(consume_sse_bytes(&mut parser, &full[..split_idx], &mut |d| deltas.push_str(d)).is_none());
+        let done = consume_sse_bytes(&mut parser, &full[split_idx..], &mut |d| deltas.push_str(d)).unwrap();
+        assert_eq!(done, StreamOutcome::Completed { text: "café 🚀".into() });
+        assert_eq!(deltas, "café 🚀");
+
+        let msg = format_siwc_error_code(
+            429,
+            "subscription_sharing_workplace_individual_usage_limit_exceeded",
+            "limit",
+        );
+        assert!(msg.contains("chatgpt.com/settings/usage"));
+    }
+
+    #[tokio::test]
+    async fn sse_error_preserves_status_and_non_429_default() {
+        let mut p = SseParser::default();
+        let fail = consume_sse_chunk(
+            &mut p,
+            "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"boom\"}\n\n",
+            &mut |_| {},
+        )
+        .unwrap();
+        match fail {
+            StreamOutcome::Failed { message, .. } => {
+                assert!(message.contains("HTTP 500"), "got: {message}");
+            }
+            _ => panic!("expected Failed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_refreshes_once_on_401_and_retries_with_new_token() {
+        use std::sync::{
+            Arc, Mutex as StdMutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use crate::models::siwc_auth::{
+            REQUIRED_DIRECT_SCOPE, SiwcAccountRecord, SiwcEndpoints, SiwcError, SiwcRegistry,
+            SiwcSecretStore, SiwcTokenSet, now_unix,
+        };
+
+        #[derive(Default)]
+        struct MemStore(StdMutex<std::collections::HashMap<String, SiwcTokenSet>>);
+        impl SiwcSecretStore for MemStore {
+            fn load_tokens(&self, id: &str) -> Result<Option<SiwcTokenSet>, SiwcError> {
+                Ok(self.0.lock().unwrap().get(id).cloned())
+            }
+            fn save_tokens(&self, id: &str, t: &SiwcTokenSet) -> Result<(), SiwcError> {
+                self.0.lock().unwrap().insert(id.to_string(), t.clone());
+                Ok(())
+            }
+            fn delete_tokens(&self, id: &str) -> Result<(), SiwcError> {
+                self.0.lock().unwrap().remove(id);
+                Ok(())
+            }
+        }
+
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let resp_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let seen_auths = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let rh = resp_hits.clone();
+        let th = token_hits.clone();
+        let sa = seen_auths.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = server.accept().await else { break };
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = s.read(&mut buf).await else { break };
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                let resp = if path == "/token" {
+                    th.fetch_add(1, Ordering::AcqRel);
+                    let body = serde_json::json!({
+                        "access_token": "tok_new",
+                        "refresh_token": "ref_new",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": format!("openid {REQUIRED_DIRECT_SCOPE}"),
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if path == "/v1/responses" {
+                    if let Some(auth_val) = req.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                    }) {
+                        sa.lock().unwrap().push(auth_val);
+                    }
+                    let hit = rh.fetch_add(1, Ordering::AcqRel) + 1;
+                    if hit == 1 {
+                        let body = r#"{"error":{"code":"invalid_token","message":"expired"}}"#;
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}\n\n";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("siwc_registry.json");
+        let mut reg = SiwcRegistry::new_with_uuid_host();
+        reg.active_account_id = Some("acct_1".into());
+        reg.accounts.push(SiwcAccountRecord {
+            account_id: "acct_1".into(),
+            client_id: "oaiapp_1".into(),
+            subject: "sub_1".into(),
+            email: "u@example.com".into(),
+            label: "u@example.com".into(),
+            selected_model_slug: None,
+        });
+        reg.save(&reg_path).unwrap();
+
+        let store = Arc::new(MemStore::default());
+        store
+            .save_tokens(
+                "acct_1",
+                &SiwcTokenSet {
+                    access_token: "tok_old".into(),
+                    refresh_token: "ref_old".into(),
+                    id_token: "id_old".into(),
+                    token_type: "Bearer".into(),
+                    expires_at: now_unix() + 3600,
+                    earliest_refresh_at: None,
+                    scopes: vec!["openid".into(), REQUIRED_DIRECT_SCOPE.into()],
+                    saved_at: now_unix(),
+                },
+            )
+            .unwrap();
+
+        let auth = Arc::new(SiwcAuthManager::new(
+            SiwcEndpoints {
+                token_url: format!("{base}/token"),
+                ..SiwcEndpoints::default()
+            },
+            reg_path,
+            store,
+        ));
+        let client = SiwcResponsesClient::new(format!("{base}/v1"), auth);
+        let mut deltas = String::new();
+        let out = client
+            .stream_responses("gpt-6-luna", None, vec![json!({"role":"user","content":"hi"})], |d| {
+                deltas.push_str(d)
+            })
+            .await
+            .unwrap();
+        assert_eq!(out, StreamOutcome::Completed { text: "ok".into() });
+        assert_eq!(deltas, "ok");
+        assert_eq!(token_hits.load(Ordering::Acquire), 1);
+        assert_eq!(resp_hits.load(Ordering::Acquire), 2);
+        assert_eq!(
+            *seen_auths.lock().unwrap(),
+            vec!["Bearer tok_old".to_string(), "Bearer tok_new".to_string()]
+        );
     }
 }
