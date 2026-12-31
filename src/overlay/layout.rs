@@ -608,6 +608,7 @@ impl PillLayout {
                 HudPresentation::Trusted(TrustedPresentation::DesktopReview {
                     prompt,
                     preview,
+                    ..
                 }) => (prompt, preview.as_ref()),
                 _ => {
                     let PillState::Reviewing(prompt) = state else {

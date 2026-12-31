@@ -452,6 +452,94 @@ async fn every_risky_category_waits_in_ask_mode_and_redacts_credentials() {
 }
 
 #[tokio::test]
+async fn plain_enter_uses_ask_action_for_chat_and_search() {
+    let (handle, inner, desktop, overlay, _) = start_with_mode(false).await;
+    inner.set_active_window(Some(WindowInfo {
+        id: "0xchat".into(),
+        title: "Slack".into(),
+        app: Some("slack.exe".into()),
+        editable: Some(true),
+        bounds: None,
+    }));
+    desktop.set_entry(TextEntryEvidence::Clear);
+    let _obs = handle.observe(Default::default()).await.unwrap();
+    let handle_for_task = handle.clone();
+    let chat_task = tokio::spawn(async move {
+        handle_for_task
+            .submit(
+                env_for(&handle_for_task).await,
+                Update::Ready(Action::Key {
+                    chord: vec!["Enter".into()],
+                }),
+            )
+            .await
+    });
+    for _ in 0..40 {
+        if handle.status().await.unwrap().state == SessionState::Reviewing {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        handle.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+    assert!(
+        inner.recorded().is_empty(),
+        "chat Enter must wait for review"
+    );
+    let card = aries::overlay::Overlay::active_trusted(overlay.as_ref())
+        .expect("chat Enter should present a trusted review card");
+    assert!(matches!(
+        card,
+        aries::overlay::TrustedPresentation::DesktopReview {
+            ask_action: aries::control::AskAction::WaitTwoSeconds(
+                aries::control::RiskCategory::Sending
+            ),
+            ..
+        }
+    ));
+    handle.stop().await.unwrap();
+    chat_task.abort();
+
+    let (handle, inner, desktop, _, _) = start_with_mode(false).await;
+    inner.set_active_window(Some(WindowInfo {
+        id: "0xsearch".into(),
+        title: "Search".into(),
+        app: Some("SearchHost.exe".into()),
+        editable: Some(true),
+        bounds: None,
+    }));
+    desktop.set_entry(TextEntryEvidence::Clear);
+    let _obs = handle.observe(Default::default()).await.unwrap();
+    let result = handle
+        .submit(
+            env_for(&handle).await,
+            Update::Ready(Action::Key {
+                chord: vec!["Enter".into()],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !matches!(result, ResultMsg::Failed(_)),
+        "verified OS search Enter should be allowed: {result:?}"
+    );
+    assert!(
+        inner.recorded().iter().any(|primitive| matches!(
+            primitive,
+            Primitive::Key { chord } if chord.iter().any(|key| key.eq_ignore_ascii_case("enter"))
+        )),
+        "verified OS search Enter should reach FakeDesktop"
+    );
+    assert_ne!(
+        handle.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
+    handle.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn every_risky_category_runs_unprompted_in_full_mode() {
     // Check permission gate directly for all 7 categories (Full mode never prompts)
     // and execute live through ControlHandle on FakeDesktop for text/input categories.

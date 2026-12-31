@@ -243,6 +243,21 @@ models = []
 
 # --- Additional hosted providers ---
 
+[providers.chatgpt]
+display_name = "CodexOAuth (Codex CLI)"
+adapter = "codex-oauth"
+base_url = "https://chatgpt.com/backend-api/codex"
+hosting = "hosted"
+free_tier = true
+default_model = "gpt-6-luna"
+data_use_note = "Uses your personal CodexOAuth login (store: false, stream: true). No API key needed."
+docs_url = "https://chatgpt.com/codex"
+docs_verified = "2026-12-30"
+models = [
+  { id = "gpt-6-luna", vision = true, context_tokens = 128000, free = true, note = "Default model; live list comes from backend-api/codex/models" },
+  { id = "gpt-5.6-luna", vision = true, context_tokens = 128000, free = true, note = "Available when listed by backend-api/codex/models" },
+]
+
 [providers.chatgpt_siwc]
 display_name = "ChatGPT Plan (SIWC)"
 adapter = "chatgpt-siwc"

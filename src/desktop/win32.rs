@@ -31,10 +31,7 @@ use super::*;
 pub(super) use focus::excluded_class;
 pub(crate) use focus::foreground_identity;
 use gdi::{Dib, PhysicalPixels};
-pub(crate) use input::{
-    MARKER as INPUT_MARKER, ReviewScrollHit, release_all_modifiers, send_vk_chord, type_char,
-    wheel,
-};
+pub(crate) use input::{MARKER as INPUT_MARKER, ReviewScrollHit};
 #[cfg(test)]
 pub(crate) use input::{is_own_input, take_overlay_press, take_overlay_wheel};
 
@@ -145,6 +142,24 @@ impl Win32Desktop {
     pub fn is_own_point(x: i32, y: i32) -> bool {
         focus::is_own_point(x, y)
     }
+
+    fn background_target_process_id(&self, x: i32, y: i32) -> Option<u32> {
+        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
+            return None;
+        }
+        let (_, window) = foreground_identity()?;
+        if focus::is_own_window_id(&window.id) {
+            return None;
+        }
+        let process_id = window.process_id?;
+        // Refuse cross-process targets when the window under (x, y) belongs to
+        // a different process or Aries itself.
+        let hit = Driver::hit_test(self, (x, y), &window)?;
+        if focus::is_own_window_id(&hit.id) || hit.process_id != Some(process_id) {
+            return None;
+        }
+        Some(process_id)
+    }
 }
 
 /// Module-level helper for checking own-window id without constructing `Win32Desktop`.
@@ -160,6 +175,15 @@ pub async fn launch_app(target: &str) -> Result<(), DesktopError> {
         .get_or_init(launcher::Launcher::discover)
         .launch(target)
         .await
+}
+
+/// Return the most recent visible non-Aries window ID, if any.
+pub(crate) fn find_most_recent_external_window_id() -> Option<String> {
+    focus::find_open_windows()
+        .ok()?
+        .into_iter()
+        .find(|w| !focus::is_own_window_id(&w.id))
+        .map(|w| w.id)
 }
 
 fn rect(raw: RECT) -> Rect {
@@ -523,14 +547,10 @@ impl Driver for Win32Desktop {
 
     async fn background_click(&self, x: i32, y: i32) -> Result<bool, DesktopError> {
         // Enabled by default; opt out via ARIES_BACKGROUND_CLICK=0.
-        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
-            return Ok(false);
-        }
-        let Some(client) = self.invoker.as_ref() else {
+        let Some(process_id) = self.background_target_process_id(x, y) else {
             return Ok(false);
         };
-        let Some(process_id) = foreground_identity().and_then(|(_, window)| window.process_id)
-        else {
+        let Some(client) = self.invoker.as_ref() else {
             return Ok(false);
         };
         semantic::uia::invoke_outcome_to_result(client.invoke_at(x, y, process_id).await)
@@ -542,14 +562,10 @@ impl Driver for Win32Desktop {
         y: i32,
         delta_y: i32,
     ) -> Result<bool, DesktopError> {
-        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
-            return Ok(false);
-        }
-        let Some(client) = self.invoker.as_ref() else {
+        let Some(process_id) = self.background_target_process_id(x, y) else {
             return Ok(false);
         };
-        let Some(process_id) = foreground_identity().and_then(|(_, window)| window.process_id)
-        else {
+        let Some(client) = self.invoker.as_ref() else {
             return Ok(false);
         };
         semantic::uia::invoke_outcome_to_result(client.scroll_at(x, y, process_id, delta_y).await)
@@ -561,14 +577,19 @@ impl Driver for Win32Desktop {
         y: i32,
         text: &str,
     ) -> Result<bool, DesktopError> {
-        if !semantic::uia::background_click_enabled() || focus::is_own_point(x, y) {
-            return Ok(false);
-        }
-        let Some(client) = self.invoker.as_ref() else {
+        let Some(process_id) = self.background_target_process_id(x, y) else {
             return Ok(false);
         };
-        let Some(process_id) = foreground_identity().and_then(|(_, window)| window.process_id)
-        else {
+        match Driver::text_entry_evidence(self).await {
+            Ok(TextEntryEvidence::Protected) => {
+                return Err(DesktopError::Preflight(
+                    crate::control::RefusalCode::ProtectedEntry,
+                ));
+            }
+            Ok(TextEntryEvidence::Clear) => {}
+            _ => return Ok(false),
+        }
+        let Some(client) = self.invoker.as_ref() else {
             return Ok(false);
         };
         semantic::uia::invoke_outcome_to_result(client.set_value_at(x, y, process_id, text).await)

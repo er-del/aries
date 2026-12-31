@@ -4,7 +4,7 @@ mod openai;
 
 pub use eot::with_eot;
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::{StreamExt, stream};
 use tokio::sync::watch;
@@ -13,6 +13,28 @@ use super::{
     Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent, VoiceGateHint,
     VoiceGateState, exchange::usage::Billing,
 };
+
+/// Returns `true` when `ARIES_VOICE_DEBUG=1` is set in the process environment.
+pub fn voice_debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("ARIES_VOICE_DEBUG")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+    })
+}
+
+/// Emit a redacted structured voice diagnostic event under target `aries::voice`.
+/// Logs are always emitted at `tracing::debug!` and echoed at `info!` when `ARIES_VOICE_DEBUG=1`.
+/// Never pass raw API keys or credentials in `detail`.
+pub fn log_voice_debug(stage: &str, detail: &str) {
+    let safe = crate::privacy_shield::redact_secrets(detail);
+    if voice_debug_enabled() {
+        tracing::info!(target: "aries::voice", stage = %stage, detail = %safe, "voice_trace");
+    } else {
+        tracing::debug!(target: "aries::voice", stage = %stage, detail = %safe, "voice_trace");
+    }
+}
 
 /// Already-transcribed input bypasses STT. Speech::open accepts only PCM, so
 /// passthrough also forwards raw audio unchanged for an audio-capable brain.
@@ -148,6 +170,12 @@ fn valid_language_tag(tag: &str) -> bool {
 // Speech::open is shared with streaming duplex adapters. Bind the per-owner
 // policy only while constructing a stream, never globally across sessions.
 pub type TurnCheck = fn(&[i16]) -> bool;
+
+pub fn is_loopback_endpoint(raw: &str) -> bool {
+    url::Url::parse(raw.trim()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && loopback(&url)
+    })
+}
 
 fn loopback(url: &url::Url) -> bool {
     match url.host() {

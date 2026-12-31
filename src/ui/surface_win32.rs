@@ -17,9 +17,13 @@
 mod win32_impl {
     use std::{
         cell::RefCell,
+        f32::consts::PI,
         ffi::c_void,
         ptr::{null, null_mut},
-        sync::mpsc::{self, Sender},
+        sync::{
+            Arc,
+            mpsc::{self, Sender},
+        },
         thread,
         time::Instant,
     };
@@ -51,7 +55,10 @@ mod win32_impl {
         },
     };
 
-    use crate::ui::{SurfaceForm, SurfaceState, state::MicState};
+    use crate::{
+        audio::{AudioMeter, AudioMeterSnapshot, METER_BANDS},
+        ui::{SurfaceForm, SurfaceState, heard_line::LiveCaption, state::MicState},
+    };
 
     const CLASS_NAME: &[u16] = &[
         b'A' as u16, b'r' as u16, b'i' as u16, b'e' as u16, b's' as u16, b'.' as u16,
@@ -64,7 +71,11 @@ mod win32_impl {
     const TIMER_CARET: usize = 1;
     const TIMER_ANIM: usize = 2;
     const TIMER_ORB_ANIM: usize = 3;
+    const TIMER_WAVE: usize = 4;
     const ORB_ANIM_MS: u32 = 40; // ~25 fps liquid-glass constellation drift (only while Orb is visible)
+    const WAVE_ANIM_MS: u32 = 16; // ~60 Hz live pill waveform refresh (only while mic wave state active)
+    const WAVE_BARS: usize = 24;
+    const WAVE_STALE_MS: u64 = 250;
     const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x11;
     const CF_UNICODETEXT_VAL: u32 = 13;
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
@@ -137,6 +148,11 @@ mod win32_impl {
         SetDark(bool),
         SetFull(bool),
         SetMicState(MicState),
+        AttachAudioMeter(Arc<AudioMeter>),
+        SetLiveCaption {
+            final_text: String,
+            interim_text: String,
+        },
         SetRecents(Vec<SurfaceRecent>),
         SetSessionLabel(String),
         SetConfirm(Option<SurfaceConfirm>),
@@ -198,6 +214,25 @@ mod win32_impl {
         }
         pub fn set_mic_state(&self, state: MicState) {
             let _ = self.tx.send(SurfaceCmd::SetMicState(state));
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
+            }
+        }
+        pub fn attach_audio_meter(&self, meter: Arc<AudioMeter>) {
+            let _ = self.tx.send(SurfaceCmd::AttachAudioMeter(meter));
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
+            }
+        }
+        pub fn set_live_caption(
+            &self,
+            final_text: impl Into<String>,
+            interim_text: impl Into<String>,
+        ) {
+            let _ = self.tx.send(SurfaceCmd::SetLiveCaption {
+                final_text: final_text.into(),
+                interim_text: interim_text.into(),
+            });
             unsafe {
                 PostMessageW(self.hwnd as HWND, WM_APP_CMD, 0, 0);
             }
@@ -384,6 +419,13 @@ mod win32_impl {
         dark: bool,
         full_mode: bool,
         mic_state: MicState,
+        audio_meter: Option<Arc<AudioMeter>>,
+        wave_bars: [f32; WAVE_BARS],
+        wave_epoch: Instant,
+        wave_timer_on: bool,
+        live_caption: LiveCaption,
+        caption_sure: String,
+        caption_unsure: String,
         model_label: String,
         model_is_local: bool,
         text: String,
@@ -399,6 +441,7 @@ mod win32_impl {
         session_label: String,
         confirm: Option<SurfaceConfirm>,
         reply_text: Option<String>,
+        user_collapsed: bool,
 
         // Single morph progress (0.0 = Orb, 1.0 = Pill, 2.0 = Panel)
         morph: f32,
@@ -1074,6 +1117,280 @@ mod win32_impl {
         }
     }
 
+    /// Symmetrical bell envelope in `[0.12, 1.0]`: center bars highest, outer bars taper down.
+    fn wave_envelope(idx: usize) -> f32 {
+        let center = (WAVE_BARS.saturating_sub(1)) as f32 * 0.5;
+        let dist = if center > 0.0 {
+            ((idx as f32 - center).abs() / center).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bell = 0.5 * (1.0 + (dist * PI).cos());
+        0.12 + 0.88 * bell.powf(1.25)
+    }
+
+    /// Compute target bar amplitudes `[0.0..=1.0]` with zero heap allocation.
+    fn compute_wave_targets(
+        mic_state: MicState,
+        snap: Option<AudioMeterSnapshot>,
+        now_ms: u64,
+        elapsed_s: f32,
+        animate: bool,
+        out: &mut [f32; WAVE_BARS],
+    ) {
+        if !mic_state.is_wave_active() {
+            *out = [0.0; WAVE_BARS];
+            return;
+        }
+        let fresh = snap.filter(|s| {
+            s.active && s.seq > 0 && now_ms.saturating_sub(s.last_update_ms) <= WAVE_STALE_MS
+        });
+        let center = (WAVE_BARS.saturating_sub(1)) as f32 * 0.5;
+
+        for (i, slot) in out.iter_mut().enumerate() {
+            let dist = if center > 0.0 {
+                ((i as f32 - center).abs() / center).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let env = wave_envelope(i);
+            let raw = match mic_state {
+                MicState::Listening => {
+                    let floor = if animate {
+                        0.08 + 0.07
+                            * (0.5 + 0.5 * (elapsed_s * 2.8 + i as f32 * 0.42).sin())
+                    } else {
+                        0.10
+                    };
+                    let live = if let Some(s) = fresh {
+                        let band_idx = ((dist * (METER_BANDS - 1) as f32).round() as usize)
+                            .min(METER_BANDS - 1);
+                        let band = s.bands[band_idx].clamp(0.0, 1.0);
+                        let rms = s.rms.clamp(0.0, 1.0);
+                        (0.68 * band + 0.32 * rms).powf(0.75)
+                    } else {
+                        0.0
+                    };
+                    live.max(floor)
+                }
+                MicState::Transcribing => {
+                    if animate {
+                        0.14 + 0.28 * (0.5 + 0.5 * (elapsed_s * 6.5 - dist * 4.5).sin())
+                    } else {
+                        0.22
+                    }
+                }
+                MicState::Thinking => {
+                    if animate {
+                        0.12 + 0.22 * (0.5 + 0.5 * (elapsed_s * 3.2 - dist * 2.2).sin())
+                    } else {
+                        0.20
+                    }
+                }
+                MicState::Speaking => {
+                    if let Some(s) = fresh {
+                        let band_idx = ((dist * (METER_BANDS - 1) as f32).round() as usize)
+                            .min(METER_BANDS - 1);
+                        let live = (0.62 * s.bands[band_idx].clamp(0.0, 1.0)
+                            + 0.38 * s.rms.clamp(0.0, 1.0))
+                        .powf(0.78);
+                        if animate {
+                            live.max(
+                                0.10 + 0.12
+                                    * (0.5 + 0.5 * (elapsed_s * 5.2 + i as f32 * 0.55).sin()),
+                            )
+                        } else {
+                            live.max(0.12)
+                        }
+                    } else if animate {
+                        0.14 + 0.42
+                            * (0.5 + 0.5 * (elapsed_s * 7.2 + i as f32 * 0.65).sin()).powf(1.5)
+                    } else {
+                        0.26
+                    }
+                }
+                _ => 0.0,
+            };
+            *slot = (raw * env).clamp(0.0, 1.0);
+        }
+    }
+
+    fn smooth_wave_bars(bars: &mut [f32; WAVE_BARS], targets: &[f32; WAVE_BARS]) {
+        for (cur, &tgt) in bars.iter_mut().zip(targets.iter()) {
+            let k = if tgt > *cur { 0.48 } else { 0.22 };
+            *cur = (*cur + (tgt - *cur) * k).clamp(0.0, 1.0);
+        }
+    }
+
+    struct WavePalette {
+        outer: (u8, u8, u8),
+        mid: (u8, u8, u8),
+        tip: (u8, u8, u8),
+    }
+
+    fn wave_palette(mic_state: MicState) -> WavePalette {
+        match mic_state {
+            MicState::Transcribing => WavePalette {
+                outer: (0x08, 0x91, 0xb2), // deep cyan
+                mid: (0x22, 0xd3, 0xee),   // bright cyan
+                tip: (0xa5, 0xf3, 0xfc),   // pale ice cyan
+            },
+            MicState::Thinking => WavePalette {
+                outer: (0x4f, 0x46, 0xe5), // indigo
+                mid: (0x7c, 0x3a, 0xed),   // violet
+                tip: (0x60, 0xa5, 0xfa),   // sapphire highlight
+            },
+            MicState::Speaking => WavePalette {
+                outer: (0x02, 0x84, 0xc7), // sky blue
+                mid: (0x38, 0xbd, 0xf8),   // cyan-blue
+                tip: (0x34, 0xd3, 0x99),   // emerald tip
+            },
+            _ => WavePalette {
+                outer: (0x1d, 0x6f, 0xff), // electric blue
+                mid: (0x38, 0xbd, 0xf8),   // cyan-blue
+                tip: (0x7d, 0xd3, 0xfc),   // cool cyan highlight
+            },
+        }
+    }
+
+    #[inline]
+    fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+        let t = t.clamp(0.0, 1.0);
+        (
+            (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+            (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+            (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+        )
+    }
+
+    /// Blend an antialiased vertical rounded-cap capsule (zero heap allocation).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_capsule_bar(
+        pix: &mut Pixmap,
+        cx: f32,
+        cy: f32,
+        half_w: f32,
+        half_h: f32,
+        outer_rgb: (u8, u8, u8),
+        mid_rgb: (u8, u8, u8),
+        tip_rgb: (u8, u8, u8),
+        max_alpha: f32,
+    ) {
+        if half_w <= 0.0 || max_alpha <= 0.004 {
+            return;
+        }
+        let body_hh = (half_h - half_w).max(0.0);
+        let x0 = (cx - half_w - 1.0).floor() as i32;
+        let x1 = (cx + half_w + 1.0).ceil() as i32;
+        let y0 = (cy - half_h - 1.0).floor() as i32;
+        let y1 = (cy + half_h + 1.0).ceil() as i32;
+        for py in y0..=y1 {
+            let dy = (py as f32 + 0.5) - cy;
+            let clamped_dy = dy.clamp(-body_hh, body_hh);
+            let cap_dy = dy - clamped_dy;
+            // Vertical gradient from outer ends -> cyan-blue core/center
+            let v = if half_h > 0.0 {
+                1.0 - (dy.abs() / half_h).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let rgb = if v < 0.5 {
+                lerp_rgb(outer_rgb, mid_rgb, v * 2.0)
+            } else {
+                lerp_rgb(mid_rgb, tip_rgb, (v - 0.5) * 2.0)
+            };
+            for px in x0..=x1 {
+                let dx = (px as f32 + 0.5) - cx;
+                let dist = (dx * dx + cap_dy * cap_dy).sqrt() - half_w;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let a = (cov * max_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                    blend_pixel(pix, px, py, rgb.0, rgb.1, rgb.2, a);
+                }
+            }
+        }
+    }
+
+    /// Render the centered symmetrical rounded-cap waveform with subtle glow/bloom and
+    /// soft edge falloff directly onto the matte `#000000` pill surface (zero heap alloc).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pill_waveform(
+        pix: &mut Pixmap,
+        cx: f32,
+        cy: f32,
+        max_h: f32,
+        bar_w: f32,
+        gap: f32,
+        s: f32,
+        mic_state: MicState,
+        bars: &[f32; WAVE_BARS],
+    ) {
+        if !mic_state.is_wave_active() {
+            return;
+        }
+        let step = bar_w + gap;
+        let total_w = WAVE_BARS as f32 * bar_w + (WAVE_BARS - 1) as f32 * gap;
+        let start_x = cx - total_w * 0.5 + bar_w * 0.5;
+        let center_idx = (WAVE_BARS - 1) as f32 * 0.5;
+        let WavePalette {
+            outer: outer_rgb,
+            mid: mid_rgb,
+            tip: tip_rgb,
+        } = wave_palette(mic_state);
+        let min_h = 2.6 * s;
+
+        // Pass 1: subtle soft glow/bloom behind every bar
+        for (i, &amp) in bars.iter().enumerate() {
+            let amp = amp.clamp(0.0, 1.0);
+            let dist = if center_idx > 0.0 {
+                ((i as f32 - center_idx).abs() / center_idx).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let edge_alpha = (1.0 - dist * dist * 0.62).clamp(0.24, 1.0);
+            let bh = min_h + (max_h - min_h) * amp;
+            let bx = start_x + i as f32 * step;
+            let glow_alpha = (0.12 + 0.24 * amp) * edge_alpha;
+            draw_capsule_bar(
+                pix,
+                bx,
+                cy,
+                bar_w * 0.5 + 1.8 * s,
+                bh * 0.5 + 1.6 * s,
+                outer_rgb,
+                mid_rgb,
+                tip_rgb,
+                glow_alpha,
+            );
+        }
+
+        // Pass 2: crisp electric-blue -> cyan-blue rounded-cap bars
+        for (i, &amp) in bars.iter().enumerate() {
+            let amp = amp.clamp(0.0, 1.0);
+            let dist = if center_idx > 0.0 {
+                ((i as f32 - center_idx).abs() / center_idx).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let edge_alpha = (1.0 - dist * dist * 0.55).clamp(0.32, 1.0);
+            let bh = min_h + (max_h - min_h) * amp;
+            let bx = start_x + i as f32 * step;
+            let bar_outer = lerp_rgb(outer_rgb, mid_rgb, 1.0 - dist);
+            let bar_alpha = (0.58 + 0.42 * amp) * edge_alpha;
+            draw_capsule_bar(
+                pix,
+                bx,
+                cy,
+                bar_w * 0.5,
+                bh * 0.5,
+                bar_outer,
+                mid_rgb,
+                tip_rgb,
+                bar_alpha,
+            );
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct Palette {
         fg_primary: Color,
@@ -1181,6 +1498,8 @@ mod win32_impl {
         let cy = by + bh * 0.5;
         let r = bw.min(bh) * 0.5;
         let listening = mic_state == MicState::Listening;
+        let transcribing = mic_state == MicState::Transcribing;
+        let speaking = mic_state == MicState::Speaking;
         let thinking = mic_state == MicState::Thinking
             || matches!(state, SurfaceState::Planning | SurfaceState::Acting);
         let asking = mic_state == MicState::Asking
@@ -1192,14 +1511,19 @@ mod win32_impl {
             );
 
         // Choose cosmic halo accent inspired by aries_interactive_constellation_orb.html
-        let (hr, hg, hb) = if full_mode || matches!(state, SurfaceState::Failed | SurfaceState::Stopped) {
+        let (hr, hg, hb) = if full_mode
+            || mic_state == MicState::Error
+            || matches!(state, SurfaceState::Failed | SurfaceState::Stopped)
+        {
             (0xef, 0x44, 0x44)
         } else if asking {
             (0xff, 0xb3, 0x40)
         } else if state == SurfaceState::Done || mic_state == MicState::Done {
             (0x30, 0xd1, 0x58)
-        } else if listening {
+        } else if listening || transcribing {
             (0x65, 0xef, 0xff) // icy cyan acoustic pulse
+        } else if speaking {
+            (0x34, 0xd3, 0x99) // cyan-emerald reply pulse
         } else if thinking {
             (0xb3, 0x8f, 0xfc) // refined violet nebula
         } else {
@@ -2117,6 +2441,9 @@ mod win32_impl {
         dark: bool,
         full_mode: bool,
         mic_state: MicState,
+        wave_bars: &'a [f32; WAVE_BARS],
+        caption_sure: &'a str,
+        caption_unsure: &'a str,
         hovered: bool,
         focused: bool,
         caret_visible: bool,
@@ -2143,12 +2470,20 @@ mod win32_impl {
         let mut hits = SurfaceHitRects::default();
         pix.fill(tiny_skia::Color::TRANSPARENT);
 
-        let has_status = !matches!(inp.state, SurfaceState::Idle | SurfaceState::Typing)
-            && !(inp.state == SurfaceState::WaitingConfirmation && inp.confirm.is_some());
-        let large_status = matches!(
+        let has_caption = !inp.caption_sure.is_empty() || !inp.caption_unsure.is_empty();
+        let is_voice_error = inp.mic_state == MicState::Error;
+        let has_status = (!matches!(inp.state, SurfaceState::Idle | SurfaceState::Typing)
+            && !(inp.state == SurfaceState::WaitingConfirmation && inp.confirm.is_some()))
+            || is_voice_error
+            || has_caption
+            || (!inp.status_detail.is_empty()
+                && inp.state == SurfaceState::Idle
+                && inp.mic_state != MicState::Off);
+        let large_status = (matches!(
             inp.state,
             SurfaceState::Failed | SurfaceState::WaitingConfirmation
-        ) && has_status;
+        ) || is_voice_error)
+            && has_status;
         let status_h = if large_status {
             64.0
         } else if has_status {
@@ -2289,7 +2624,7 @@ mod win32_impl {
             34
         };
 
-        let edge = if inp.full_mode || inp.state == SurfaceState::Failed {
+        let edge = if inp.full_mode || inp.state == SurfaceState::Failed || is_voice_error {
             rgba(0xef, 0x44, 0x44, 0xcc)
         } else if matches!(
             inp.state,
@@ -2360,7 +2695,7 @@ mod win32_impl {
                         | SurfaceState::Paused
                 );
             if !is_listening_or_active && inp.state == SurfaceState::Idle {
-                // Resting Pill: [Aries logo]   Ask Aries…          [Ctrl+Alt+Space]
+                // Resting Pill: [Aries logo]   Ask Aries…          [Alt+A]
                 hits.hit_pill_mic = Some(BoxF {
                     x: badge_x,
                     y: badge_y,
@@ -2457,8 +2792,12 @@ mod win32_impl {
                 }
                 return hits;
             }
-            if is_listening_or_active && inp.status_detail.is_empty() && inp.state != SurfaceState::Paused {
-                // Active / Listening Pill: [Aries logo]   Listening          [⚪■]
+            if is_listening_or_active
+                && inp.status_detail.is_empty()
+                && !matches!(inp.state, SurfaceState::Paused | SurfaceState::Failed)
+                && !is_voice_error
+            {
+                // Active / Listening Pill: [Aries logo]  State   [||||waveform||||]   [⚪■]
                 hits.hit_pill_mic = Some(BoxF {
                     x: badge_x,
                     y: badge_y,
@@ -2508,25 +2847,98 @@ mod win32_impl {
                     inp.status_title
                 };
                 let label_x = badge_x + badge_sz + 10.0 * s;
-                let label_sz = 13.0 * s;
-                draw_text(
-                    pix,
-                    fonts,
-                    swash,
-                    status_word,
-                    label_x,
-                    by + (top_h - label_sz * 1.32) * 0.5,
-                    (stop_x - label_x - 10.0 * s).max(40.0 * s),
-                    label_sz,
-                    Weight::MEDIUM,
-                    pal.fg_primary,
-                );
+                if inp.mic_state.is_wave_active() {
+                    let label_sz = 10.8 * s;
+                    draw_text(
+                        pix,
+                        fonts,
+                        swash,
+                        status_word,
+                        label_x,
+                        by + (top_h - label_sz * 1.32) * 0.5,
+                        72.0 * s,
+                        label_sz,
+                        Weight::MEDIUM,
+                        pal.fg_secondary,
+                    );
+                    draw_pill_waveform(
+                        pix,
+                        bx + bw * 0.5 + 8.0 * s,
+                        by + top_h * 0.5,
+                        24.0 * s,
+                        2.5 * s,
+                        2.4 * s,
+                        s,
+                        inp.mic_state,
+                        inp.wave_bars,
+                    );
+                } else {
+                    let label_sz = 13.0 * s;
+                    draw_text(
+                        pix,
+                        fonts,
+                        swash,
+                        status_word,
+                        label_x,
+                        by + (top_h - label_sz * 1.32) * 0.5,
+                        (stop_x - label_x - 10.0 * s).max(40.0 * s),
+                        label_sz,
+                        Weight::MEDIUM,
+                        pal.fg_primary,
+                    );
+                }
                 hits.hit_input = Some(BoxF {
                     x: label_x,
                     y: by,
                     w: (stop_x - label_x).max(40.0 * s),
                     h: top_h,
                 });
+                if has_caption {
+                    let body_y = by + top_h;
+                    stroke_line(
+                        pix,
+                        bx + 14.0 * s,
+                        body_y,
+                        bx + bw - 14.0 * s,
+                        body_y,
+                        1.0 * s,
+                        pal.divider,
+                    );
+                    let sh = status_h * s;
+                    let cap_y = body_y + (sh - 11.2 * s * 1.32) * 0.5;
+                    let mut cap_x = bx + 18.0 * s;
+                    let max_cw = bw - 36.0 * s;
+                    if !inp.caption_sure.is_empty() {
+                        let sw = measure_text(fonts, inp.caption_sure, 11.2 * s, Weight::SEMIBOLD);
+                        draw_text(
+                            pix,
+                            fonts,
+                            swash,
+                            inp.caption_sure,
+                            cap_x,
+                            cap_y,
+                            max_cw,
+                            11.2 * s,
+                            Weight::SEMIBOLD,
+                            pal.fg_primary,
+                        );
+                        cap_x += sw + 5.0 * s;
+                    }
+                    if !inp.caption_unsure.is_empty() && cap_x < bx + bw - 22.0 * s {
+                        draw_text(
+                            pix,
+                            fonts,
+                            swash,
+                            inp.caption_unsure,
+                            cap_x,
+                            cap_y,
+                            (bx + bw - 18.0 * s - cap_x).max(20.0 * s),
+                            11.2 * s,
+                            Weight::NORMAL,
+                            pal.fg_muted,
+                        );
+                    }
+                }
                 if let Some(conf) = inp.confirm {
                     draw_confirm_card(
                         pix,
@@ -2809,7 +3221,7 @@ mod win32_impl {
             );
         }
 
-        // Status strip (when not Idle/Typing)
+        // Status strip (when not Idle/Typing, or when voice error / live caption is active)
         let mut body_y = by + top_h;
         if has_status {
             stroke_line(pix, bx + 14.0 * s, body_y, bx + bw - 14.0 * s, body_y, 1.0 * s, pal.divider);
@@ -2817,14 +3229,30 @@ mod win32_impl {
             let dot_x = bx + 20.0 * s;
             let tx = bx + 32.0 * s;
             let max_tw = bw - (if inp.state == SurfaceState::Paused { 116.0 } else { 48.0 }) * s;
-            let st_col = rgba(accent.0, accent.1, accent.2, 0xff);
+            let st_col = if is_voice_error {
+                rgba(0xef, 0x44, 0x44, 0xff)
+            } else {
+                rgba(accent.0, accent.1, accent.2, 0xff)
+            };
             if large_status {
+                let title = if is_voice_error
+                    && (inp.status_title.is_empty() || inp.status_title == "Ready")
+                {
+                    "Voice error"
+                } else {
+                    inp.status_title
+                };
+                let detail = if is_voice_error && inp.status_detail.is_empty() {
+                    "Microphone or transcription failed."
+                } else {
+                    inp.status_detail
+                };
                 draw_dot(pix, dot_x, body_y + 18.0 * s, 4.0 * s, st_col);
                 draw_text(
                     pix,
                     fonts,
                     swash,
-                    inp.status_title,
+                    title,
                     tx,
                     body_y + 10.0 * s,
                     max_tw,
@@ -2836,13 +3264,78 @@ mod win32_impl {
                     pix,
                     fonts,
                     swash,
-                    inp.status_detail,
+                    detail,
                     tx,
                     body_y + 30.0 * s,
                     max_tw,
                     11.0 * s,
                     Weight::NORMAL,
                     pal.fg_secondary,
+                );
+            } else if has_caption {
+                let cap_y = body_y + (sh - 11.2 * s * 1.32) * 0.5;
+                let mut cap_x = bx + 18.0 * s;
+                let max_cw = max_tw + 10.0 * s;
+                if !inp.caption_sure.is_empty() {
+                    let sw = measure_text(fonts, inp.caption_sure, 11.2 * s, Weight::SEMIBOLD);
+                    draw_text(
+                        pix,
+                        fonts,
+                        swash,
+                        inp.caption_sure,
+                        cap_x,
+                        cap_y,
+                        max_cw,
+                        11.2 * s,
+                        Weight::SEMIBOLD,
+                        pal.fg_primary,
+                    );
+                    cap_x += sw + 5.0 * s;
+                }
+                if !inp.caption_unsure.is_empty() && cap_x < bx + bw - 22.0 * s {
+                    draw_text(
+                        pix,
+                        fonts,
+                        swash,
+                        inp.caption_unsure,
+                        cap_x,
+                        cap_y,
+                        (bx + bw - 18.0 * s - cap_x).max(20.0 * s),
+                        11.2 * s,
+                        Weight::NORMAL,
+                        pal.fg_muted,
+                    );
+                }
+            } else if inp.mic_state.is_wave_active() {
+                draw_dot(pix, dot_x, body_y + sh * 0.5, 3.6 * s, st_col);
+                let line = if inp.status_detail.is_empty() {
+                    inp.mic_state.label().to_string()
+                } else {
+                    format!("{} · {}", inp.mic_state.label(), inp.status_detail)
+                };
+                let wave_reserve = 116.0 * s;
+                draw_text(
+                    pix,
+                    fonts,
+                    swash,
+                    &line,
+                    tx,
+                    body_y + (sh - 11.2 * s * 1.32) * 0.5,
+                    (max_tw - wave_reserve).max(60.0 * s),
+                    11.2 * s,
+                    Weight::MEDIUM,
+                    pal.fg_primary,
+                );
+                draw_pill_waveform(
+                    pix,
+                    bx + bw - 68.0 * s,
+                    body_y + sh * 0.5,
+                    20.0 * s,
+                    2.0 * s,
+                    2.0 * s,
+                    s,
+                    inp.mic_state,
+                    inp.wave_bars,
                 );
             } else {
                 draw_dot(pix, dot_x, body_y + sh * 0.5, 3.6 * s, st_col);
@@ -3362,6 +3855,45 @@ mod win32_impl {
                     KillTimer(self.hwnd, TIMER_ORB_ANIM);
                 }
             }
+            self.sync_wave_timer();
+            self.render_and_present();
+        }
+
+        fn sync_wave_timer(&mut self) {
+            let want = self.mic_state.is_wave_active() && self.form != SurfaceForm::Orb;
+            if want && !self.wave_timer_on {
+                self.wave_epoch = Instant::now();
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_WAVE, WAVE_ANIM_MS, None);
+                }
+                self.wave_timer_on = true;
+            } else if !want && self.wave_timer_on {
+                unsafe {
+                    KillTimer(self.hwnd, TIMER_WAVE);
+                }
+                self.wave_timer_on = false;
+            }
+        }
+
+        fn tick_wave(&mut self) {
+            if !self.mic_state.is_wave_active() || self.form == SurfaceForm::Orb {
+                self.wave_bars = [0.0; WAVE_BARS];
+                self.sync_wave_timer();
+                return;
+            }
+            let snap = self.audio_meter.as_ref().map(|m| m.snapshot());
+            let now_ms = AudioMeter::monotonic_ms();
+            let elapsed_s = self.wave_epoch.elapsed().as_secs_f32();
+            let mut targets = [0.0f32; WAVE_BARS];
+            compute_wave_targets(
+                self.mic_state,
+                snap,
+                now_ms,
+                elapsed_s,
+                animations_enabled(),
+                &mut targets,
+            );
+            smooth_wave_bars(&mut self.wave_bars, &targets);
             self.render_and_present();
         }
 
@@ -3412,6 +3944,9 @@ mod win32_impl {
                 dark: self.dark,
                 full_mode: self.full_mode,
                 mic_state: self.mic_state,
+                wave_bars: &self.wave_bars,
+                caption_sure: &self.caption_sure,
+                caption_unsure: &self.caption_unsure,
                 hovered: self.hovered,
                 focused: self.focused,
                 caret_visible: self.caret_visible,
@@ -3482,6 +4017,7 @@ mod win32_impl {
                 SurfaceForm::Pill
             });
             unsafe {
+                // Own-HUD focus only: `self.hwnd` is Aries's own command surface window.
                 let fg = GetForegroundWindow();
                 let mut pid = 0u32;
                 let fg_tid = GetWindowThreadProcessId(fg, &mut pid);
@@ -3500,29 +4036,26 @@ mod win32_impl {
             }
         }
 
-        fn collapse_to_orb(&mut self, restore_focus: bool) {
+        fn collapse_to_orb(&mut self) {
             unsafe {
                 KillTimer(self.hwnd, TIMER_CARET);
+                KillTimer(self.hwnd, TIMER_WAVE);
             }
-            let prev = self.target_hwnd;
+            self.wave_timer_on = false;
+            self.wave_bars = [0.0; WAVE_BARS];
             self.focused = false;
             self.caret_visible = false;
+            self.user_collapsed = true;
+            self.reply_text = None;
             self.set_no_activate(true);
             self.set_form(SurfaceForm::Orb);
-            if restore_focus && let Some(raw) = prev {
-                unsafe {
-                    if IsWindow(raw as HWND) != 0 {
-                        SetForegroundWindow(raw as HWND);
-                    }
-                }
-            }
         }
 
         fn step_back(&mut self) {
             if self.form == SurfaceForm::Panel {
                 self.set_form(SurfaceForm::Pill);
             } else if self.form == SurfaceForm::Pill {
-                self.collapse_to_orb(true);
+                self.collapse_to_orb();
             }
         }
 
@@ -3553,6 +4086,19 @@ mod win32_impl {
 
     fn char_to_byte(s: &str, char_idx: usize) -> usize {
         s.char_indices().nth(char_idx).map_or(s.len(), |(b, _)| b)
+    }
+
+    /// Keep only the latest short chunk of words so the command bar reply line behaves
+    /// like concise replacing chat captions instead of growing forever.
+    fn short_reply_chunk(text: &str, max_words: usize) -> String {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.is_empty() {
+            return String::new();
+        }
+        if words.len() <= max_words {
+            return words.join(" ");
+        }
+        words[words.len() - max_words..].join(" ")
     }
 
     fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -3603,6 +4149,7 @@ mod win32_impl {
                     target_hwnd,
                     target_title,
                 } => {
+                    st.user_collapsed = false;
                     if target_hwnd.is_some() {
                         st.target_hwnd = target_hwnd;
                         st.target_title = target_title;
@@ -3614,7 +4161,7 @@ mod win32_impl {
                     }
                     st.focus_input();
                 }
-                SurfaceCmd::CollapseToOrb => st.collapse_to_orb(false),
+                SurfaceCmd::CollapseToOrb => st.collapse_to_orb(),
                 SurfaceCmd::SetStatus {
                     state,
                     title,
@@ -3623,14 +4170,20 @@ mod win32_impl {
                     st.state = state;
                     st.status_title = title;
                     st.status_detail = detail;
-                    if matches!(
+                    // Permission requests and failures ALWAYS surface, even if previously minimized!
+                    if (matches!(
                         state,
-                        SurfaceState::Failed
-                            | SurfaceState::WaitingConfirmation
-                            | SurfaceState::WaitingForUser
-                            | SurfaceState::Paused
-                    ) && st.form == SurfaceForm::Orb
+                        SurfaceState::WaitingConfirmation | SurfaceState::Failed
+                    ) || (!st.user_collapsed
+                        && matches!(
+                            state,
+                            SurfaceState::WaitingForUser | SurfaceState::Paused
+                        )))
+                        && st.form == SurfaceForm::Orb
                     {
+                        if state == SurfaceState::Failed {
+                            st.user_collapsed = false;
+                        }
                         st.set_form(SurfaceForm::Pill);
                     } else {
                         st.render_and_present();
@@ -3651,6 +4204,44 @@ mod win32_impl {
                 }
                 SurfaceCmd::SetMicState(ms) => {
                     st.mic_state = ms;
+                    if !ms.is_wave_active() {
+                        st.wave_bars = [0.0; WAVE_BARS];
+                    }
+                    if matches!(ms, MicState::Off | MicState::Done) {
+                        st.live_caption.clear();
+                        st.caption_sure.clear();
+                        st.caption_unsure.clear();
+                    }
+                    if matches!(ms, MicState::Listening | MicState::Error) {
+                        st.user_collapsed = false;
+                        if st.form == SurfaceForm::Orb {
+                            st.set_form(SurfaceForm::Pill);
+                        }
+                    }
+                    st.sync_wave_timer();
+                    if st.mic_state.is_wave_active() && st.form != SurfaceForm::Orb {
+                        st.tick_wave();
+                    } else {
+                        st.render_and_present();
+                    }
+                }
+                SurfaceCmd::AttachAudioMeter(meter) => {
+                    st.audio_meter = Some(meter);
+                }
+                SurfaceCmd::SetLiveCaption {
+                    final_text,
+                    interim_text,
+                } => {
+                    if final_text.trim().is_empty() && interim_text.trim().is_empty() {
+                        st.live_caption.clear();
+                        st.caption_sure.clear();
+                        st.caption_unsure.clear();
+                    } else {
+                        st.live_caption.set_text(&final_text, &interim_text);
+                        let fitted = st.live_caption.fit_chars(46);
+                        st.caption_sure = fitted.sure;
+                        st.caption_unsure = fitted.unsure;
+                    }
                     st.render_and_present();
                 }
                 SurfaceCmd::SetRecents(r) => {
@@ -3668,8 +4259,12 @@ mod win32_impl {
                     st.render_and_present();
                 }
                 SurfaceCmd::SetReply(reply) => {
-                    st.reply_text = reply.filter(|s| !s.trim().is_empty());
-                    if st.reply_text.is_some() && st.form == SurfaceForm::Orb {
+                    // Show only a short rolling chunk (last ~8 words), replacing previous text.
+                    // Never auto-expand if the user minimized the command bar!
+                    st.reply_text = reply
+                        .map(|s| short_reply_chunk(&s, 8))
+                        .filter(|s| !s.is_empty());
+                    if st.reply_text.is_some() && !st.user_collapsed && st.form == SurfaceForm::Orb {
                         st.set_form(SurfaceForm::Pill);
                     } else {
                         st.render_and_present();
@@ -3799,7 +4394,7 @@ mod win32_impl {
                         return;
                     }
                     if st.hit_collapse.is_some_and(|b| b.contains(lx, ly)) {
-                        st.collapse_to_orb(true);
+                        st.collapse_to_orb();
                         return;
                     }
                     if st.hit_stop.is_some_and(|b| b.contains(lx, ly)) {
@@ -3866,6 +4461,7 @@ mod win32_impl {
                             });
                             st.render_and_present();
                         } else if st.form == SurfaceForm::Orb {
+                            st.user_collapsed = false;
                             // Capture whatever window was previously active before focusing Pill
                             let prev = unsafe { GetForegroundWindow() };
                             if !prev.is_null() && prev != hwnd {
@@ -4050,6 +4646,8 @@ mod win32_impl {
                         st.tick_animation();
                     } else if wp == TIMER_ORB_ANIM && st.form == SurfaceForm::Orb && !st.dragging {
                         st.render_and_present();
+                    } else if wp == TIMER_WAVE {
+                        st.tick_wave();
                     }
                 });
                 0
@@ -4059,6 +4657,7 @@ mod win32_impl {
                     KillTimer(hwnd, TIMER_CARET);
                     KillTimer(hwnd, TIMER_ANIM);
                     KillTimer(hwnd, TIMER_ORB_ANIM);
+                    KillTimer(hwnd, TIMER_WAVE);
                 }
                 0
             }
@@ -4129,6 +4728,13 @@ mod win32_impl {
                     dark: init.dark,
                     full_mode: init.full_mode,
                     mic_state: MicState::Off,
+                    audio_meter: None,
+                    wave_bars: [0.0; WAVE_BARS],
+                    wave_epoch: Instant::now(),
+                    wave_timer_on: false,
+                    live_caption: LiveCaption::new(),
+                    caption_sure: String::new(),
+                    caption_unsure: String::new(),
                     model_label: init.model_label,
                     model_is_local: init.model_is_local,
                     text: String::new(),
@@ -4144,6 +4750,7 @@ mod win32_impl {
                     session_label: init.session_label,
                     confirm: None,
                     reply_text: None,
+                    user_collapsed: false,
                     morph: 0.0,
                     morph_from: 0.0,
                     morph_to: 0.0,
@@ -4186,6 +4793,7 @@ mod win32_impl {
                     hit_reply: None,
                 };
                 inner.render_and_present();
+                // Own-HUD show only: `hwnd` is Aries's own newly created surface window.
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 if animations_enabled() {
                     SetTimer(hwnd, TIMER_ORB_ANIM, ORB_ANIM_MS, None);
@@ -4268,6 +4876,10 @@ mod win32_impl {
                 ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", "", MicState::Off, 3.1_f32),
                 ("pill_resting_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.0),
                 ("pill_listening_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening, 0.0),
+                ("pill_transcribing_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Transcribing", "", MicState::Transcribing, 0.0),
+                ("pill_thinking_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Thinking", "", MicState::Thinking, 0.0),
+                ("pill_speaking_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Speaking", "", MicState::Speaking, 0.0),
+                ("pill_error_dark", SurfaceForm::Pill, 1.0, SurfaceState::Failed, true, false, false, false, "", "", "", MicState::Error, 0.0),
                 ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", "", MicState::Off, 0.0),
                 ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", "", MicState::Off, 0.0),
                 ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?", MicState::Off, 0.0),
@@ -4276,7 +4888,34 @@ mod win32_impl {
                 ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume", MicState::Off, 0.0),
             ];
 
+            let mut demo_wave = [0.0f32; WAVE_BARS];
+            let demo_snap = AudioMeterSnapshot {
+                active: true,
+                seq: 10,
+                last_update_ms: 1000,
+                rms: 0.72,
+                peak_rms: 0.85,
+                bands: [
+                    0.95, 0.88, 0.82, 0.76, 0.70, 0.64, 0.58, 0.52,
+                    0.46, 0.40, 0.36, 0.32, 0.28, 0.24, 0.20, 0.16,
+                ],
+            };
+            compute_wave_targets(
+                MicState::Listening,
+                Some(demo_snap),
+                1020,
+                0.5,
+                true,
+                &mut demo_wave,
+            );
+            let zero_wave = [0.0f32; WAVE_BARS];
+
             for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail, mic_state, orb_time) in cases {
+                let wave_ref = if mic_state.is_wave_active() {
+                    &demo_wave
+                } else {
+                    &zero_wave
+                };
                 let inp = RenderInput {
                     s,
                     orb_lx: PAD * s,
@@ -4289,6 +4928,9 @@ mod win32_impl {
                     dark,
                     full_mode,
                     mic_state,
+                    wave_bars: wave_ref,
+                    caption_sure: "",
+                    caption_unsure: "",
                     hovered,
                     focused,
                     caret_visible: focused,
@@ -4314,8 +4956,20 @@ mod win32_impl {
                         assert!(hits.hit_pill_mic.is_some());
                         assert!(hits.hit_input.is_some());
                     }
-                    SurfaceForm::Pill if name == "pill_listening_dark" => {
+                    SurfaceForm::Pill
+                        if matches!(
+                            name,
+                            "pill_listening_dark"
+                                | "pill_transcribing_dark"
+                                | "pill_thinking_dark"
+                                | "pill_speaking_dark"
+                        ) =>
+                    {
                         assert!(hits.hit_pill_mic.is_some());
+                        assert!(hits.hit_stop.is_some());
+                    }
+                    SurfaceForm::Pill if name == "pill_error_dark" => {
+                        assert!(hits.hit_collapse.is_some());
                         assert!(hits.hit_stop.is_some());
                     }
                     SurfaceForm::Pill => {
@@ -4351,6 +5005,9 @@ mod win32_impl {
                 dark: true,
                 full_mode: false,
                 mic_state: MicState::Asking,
+                wave_bars: &zero_wave,
+                caption_sure: "",
+                caption_unsure: "",
                 hovered: false,
                 focused: false,
                 caret_visible: false,
@@ -4384,6 +5041,9 @@ mod win32_impl {
                 dark: true,
                 full_mode: false,
                 mic_state: MicState::Off,
+                wave_bars: &zero_wave,
+                caption_sure: "",
+                caption_unsure: "",
                 hovered: false,
                 focused: false,
                 caret_visible: false,
@@ -4402,6 +5062,112 @@ mod win32_impl {
             let rhits = render_surface_frame(&mut pix, &mut fonts, &mut swash, &reply_inp);
             assert!(rhits.hit_reply.is_some());
             save_preview(&pix, "pill_reply_dark", true);
+        }
+
+        #[test]
+        fn wave_targets_respect_symmetry_floor_staleness_and_collapse() {
+            let mut out = [0.0f32; WAVE_BARS];
+            let snap = AudioMeterSnapshot {
+                active: true,
+                seq: 5,
+                last_update_ms: 1000,
+                rms: 0.75,
+                peak_rms: 0.9,
+                bands: [0.9; METER_BANDS],
+            };
+
+            // Live listening produces symmetrical center-highest envelope
+            compute_wave_targets(MicState::Listening, Some(snap), 1050, 1.0, true, &mut out);
+            assert!(out[WAVE_BARS / 2] > out[0] * 3.0);
+            assert!((out[0] - out[WAVE_BARS - 1]).abs() < 0.08);
+            assert!(out[WAVE_BARS / 2] > 0.6);
+
+            // Stale meter (>250 ms) drops to gentle breathing floor ONLY while Listening
+            let mut stale = [0.0f32; WAVE_BARS];
+            compute_wave_targets(MicState::Listening, Some(snap), 1500, 1.0, false, &mut stale);
+            assert!(stale[WAVE_BARS / 2] > 0.05 && stale[WAVE_BARS / 2] < 0.25);
+
+            // Non-wave states collapse cleanly to exact zero
+            for state in [MicState::Off, MicState::Asking, MicState::Done, MicState::Error] {
+                let mut zero = [0.8f32; WAVE_BARS];
+                compute_wave_targets(state, Some(snap), 1050, 1.0, true, &mut zero);
+                assert!(zero.iter().all(|&v| v == 0.0), "{state:?} must collapse waveform");
+            }
+
+            // Smoothing moves toward target without overshooting or allocating
+            let mut bars = [0.0f32; WAVE_BARS];
+            smooth_wave_bars(&mut bars, &out);
+            assert!(bars[WAVE_BARS / 2] > 0.0 && bars[WAVE_BARS / 2] < out[WAVE_BARS / 2]);
+        }
+
+        #[test]
+        fn pill_waveform_draws_cool_blue_bars_inside_matte_dark_pill() {
+            let mut fonts = crate::overlay::render::font_system();
+            let mut swash = SwashCache::new();
+            let s = 2.0f32;
+            let mut pix = Pixmap::new((CANVAS_W * s).round() as u32, (CANVAS_H * s).round() as u32).unwrap();
+            let mut bars = [0.0f32; WAVE_BARS];
+            let snap = AudioMeterSnapshot {
+                active: true,
+                seq: 1,
+                last_update_ms: 500,
+                rms: 0.85,
+                peak_rms: 0.9,
+                bands: [0.95; METER_BANDS],
+            };
+            compute_wave_targets(MicState::Listening, Some(snap), 510, 0.2, false, &mut bars);
+
+            let inp = RenderInput {
+                s,
+                orb_lx: PAD * s,
+                orb_ly: PAD * s,
+                expand_left: false,
+                expand_up: false,
+                morph: 1.0,
+                form: SurfaceForm::Pill,
+                state: SurfaceState::Idle,
+                dark: true,
+                full_mode: false,
+                mic_state: MicState::Listening,
+                wave_bars: &bars,
+                caption_sure: "",
+                caption_unsure: "",
+                hovered: false,
+                focused: false,
+                caret_visible: false,
+                caret: 0,
+                text: "",
+                model_label: "ollama · qwen",
+                model_is_local: true,
+                status_title: "Listening",
+                status_detail: "",
+                recents: &[],
+                session_label: "Session 1",
+                confirm: None,
+                reply_text: None,
+                orb_time: 0.0,
+            };
+            let _ = render_surface_frame(&mut pix, &mut fonts, &mut swash, &inp);
+
+            // Sample center region where waveform sits: expect cool electric-blue/cyan pixels (B > R)
+            let cx = ((PAD + PILL_W * 0.5 + 8.0) * s) as i32;
+            let cy = ((PAD + PILL_H * 0.5) * s) as i32;
+            let w = pix.width() as i32;
+            let data = pix.data();
+            let mut blue_cyan_hits = 0usize;
+            for py in (cy - 16)..=(cy + 16) {
+                for px in (cx - 40)..=(cx + 40) {
+                    let i = ((py * w + px) * 4) as usize;
+                    let (r, g, b, a) = (data[i], data[i + 1], data[i + 2], data[i + 3]);
+                    if a > 120 && b > 140 && b > r.saturating_add(40) && g > 80 {
+                        blue_cyan_hits += 1;
+                    }
+                }
+            }
+            assert!(
+                blue_cyan_hits > 80,
+                "expected electric-blue/cyan waveform bars in matte pill center, got {blue_cyan_hits} px"
+            );
         }
     }
 }

@@ -77,10 +77,8 @@ impl SessionContext {
     pub const MAX_TASKS: usize = 64;
 
     pub fn set_objective(&mut self, turn_id: u64, text: impl Into<String>) {
-        self.objective = Some(Objective {
-            turn_id,
-            text: text.into(),
-        });
+        let text = crate::privacy_shield::redact_secrets(&text.into());
+        self.objective = Some(Objective { turn_id, text });
         self.context_revision += 1;
     }
 
@@ -118,7 +116,7 @@ impl SessionContext {
         if self.pins.len() >= PinnedAnchors::MAX_ENTRIES {
             return Err("Replace an existing anchor");
         }
-        let text = text.into();
+        let text = crate::privacy_shield::redact_secrets(&text.into());
         let used: usize = self.pins.iter().map(|pin| pin.text.chars().count()).sum();
         if text.trim().is_empty() || used + text.chars().count() > PinnedAnchors::MAX_CHARS {
             return Err("Expected nonempty text within the anchor budget");
@@ -139,6 +137,10 @@ impl SessionContext {
 
     /// Install only the user's durable reference, independent of any drain.
     pub fn reload_memory(&mut self, memory: Option<MemorySnapshot>) -> Result<(), &'static str> {
+        let memory = memory.map(|mut m| {
+            m.text = crate::privacy_shield::redact_secrets(&m.text);
+            m
+        });
         if memory
             .as_ref()
             .is_some_and(|m| m.text.chars().count() > MemoryStore::MAX_CHARS)
@@ -170,6 +172,8 @@ impl SessionContext {
         {
             return BudgetAction::Keep;
         }
+        let user = crate::privacy_shield::redact_secrets(user);
+        let assistant = crate::privacy_shield::redact_secrets(assistant);
         let mut line = String::new();
         if !user.is_empty() {
             line.push_str("user: ");
@@ -187,6 +191,21 @@ impl SessionContext {
         self.last_committed_turn = Some(turn_id);
         self.context_revision += 1;
         BudgetAction::local(evicted)
+    }
+
+    /// Commit a finalized voice transcript with redaction and untrusted provenance framing.
+    pub fn commit_transcript_turn(
+        &mut self,
+        turn_id: u64,
+        transcript: &str,
+        assistant: &str,
+    ) -> BudgetAction {
+        let wrapped = if transcript.is_empty() {
+            String::new()
+        } else {
+            super::UntrustedText::transcript_redacted(transcript).render_inline()
+        };
+        self.commit_turn(turn_id, &wrapped, assistant)
     }
 
     /// Owner replaces its pending snapshot on every reload. Keep the first
@@ -211,7 +230,8 @@ impl SessionContext {
         {
             return;
         }
-        let mut replacement = SessionMemory::from_summary(summary);
+        let summary = crate::privacy_shield::redact_secrets(summary);
+        let mut replacement = SessionMemory::from_summary(&summary);
         // An explicit fold can include records at the same sequence positions.
         // Never infer their identity from matching text before the watermark.
         let end = replacement.watermark();

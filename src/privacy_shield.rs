@@ -218,7 +218,7 @@ const PEM_END: &str = "-----END ";
 /// Fast O(n) prefilter: returns `false` when text cannot possibly match any secret pattern or card.
 pub fn has_secret_hint(input: &str) -> bool {
     let b = input.as_bytes();
-    if b.len() < 11 {
+    if b.len() < 7 {
         return false;
     }
     let mut digits = 0usize;
@@ -243,6 +243,10 @@ pub fn has_secret_hint(input: &str) -> bool {
         || input.contains("ASIA")
         || input.contains("eyJ")
         || input.contains(PEM_BEGIN)
+        || b.windows(7)
+            .any(|w| w[..6].eq_ignore_ascii_case(b"bearer") && w[6].is_ascii_whitespace())
+        || b.windows(6)
+            .any(|w| w[..5].eq_ignore_ascii_case(b"basic") && w[5].is_ascii_whitespace())
 }
 
 /// Redact API keys, JWTs, PEM blocks, credentialed URLs, Bearer/Basic headers, SSNs, and Luhn-valid cards.
@@ -417,7 +421,8 @@ fn match_auth_header(bytes: &[u8], i: usize) -> Option<usize> {
     if i > 0 && is_word_byte(bytes[i - 1]) {
         return None;
     }
-    let prefix = if starts_with_ci(bytes, i, b"bearer") {
+    let is_bearer = starts_with_ci(bytes, i, b"bearer");
+    let prefix = if is_bearer {
         6
     } else if starts_with_ci(bytes, i, b"basic") {
         5
@@ -435,7 +440,93 @@ fn match_auth_header(bytes: &[u8], i: usize) -> Option<usize> {
     while p < bytes.len() && is_auth_token_byte(bytes[p]) {
         p += 1;
     }
-    (p - start >= 16).then_some(p)
+    let len = p - start;
+    if is_bearer {
+        let has_marker = bytes[start..p]
+            .iter()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'+' | b'/' | b'='));
+        (len >= 8 || (len >= 6 && has_marker)).then_some(p)
+    } else {
+        (len >= 16).then_some(p)
+    }
+}
+
+const SECRET_KV_KEYS: &[&[u8]] = &[
+    b"refresh_token",
+    b"access_token",
+    b"client_secret",
+    b"authorization",
+    b"private_key",
+    b"auth_token",
+    b"passphrase",
+    b"password",
+    b"api_key",
+    b"apikey",
+    b"passwd",
+    b"secret",
+    b"token",
+];
+
+fn match_kv_secret(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    let key = SECRET_KV_KEYS
+        .iter()
+        .find(|k| starts_with_ci(bytes, i, k))?;
+    let mut p = i + key.len();
+    if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
+        p += 1;
+    }
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    if p >= bytes.len() || !matches!(bytes[p], b'=' | b':') {
+        return None;
+    }
+    p += 1;
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[p], b'"' | b'\'') {
+        let quote = bytes[p];
+        p += 1;
+        let val_start = p;
+        while p < bytes.len() && bytes[p] != quote && !matches!(bytes[p], b'\r' | b'\n') {
+            p += 1;
+        }
+        let val = &bytes[val_start..p];
+        if val.iter().all(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        if p < bytes.len() && bytes[p] == quote {
+            p += 1;
+        }
+        return Some(p);
+    }
+    let val_start = p;
+    while p < bytes.len()
+        && !bytes[p].is_ascii_whitespace()
+        && !matches!(
+            bytes[p],
+            b',' | b';' | b'}' | b']' | b')' | b'>' | b'&' | b'#'
+        )
+    {
+        p += 1;
+    }
+    if key == b"authorization"
+        && (bytes[val_start..p].eq_ignore_ascii_case(b"bearer")
+            || bytes[val_start..p].eq_ignore_ascii_case(b"basic"))
+    {
+        return match_auth_header(bytes, val_start);
+    }
+    while p > val_start && bytes[p - 1] == b'.' {
+        p -= 1;
+    }
+    (p > val_start).then_some(p)
 }
 
 fn match_aws_secret(bytes: &[u8], i: usize) -> Option<usize> {
@@ -547,9 +638,11 @@ fn match_secret_span(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
             .or_else(|| match_prefixed_token(bytes, i, b"sk-", 8, true))
             .or_else(|| match_prefixed_token(bytes, i, b"sk_live_", 16, false))
             .or_else(|| match_prefixed_token(bytes, i, b"sk_test_", 16, false))
+            .or_else(|| match_kv_secret(bytes, i))
             .or_else(|| match_credentialed_url(bytes, i)),
         b'r' => match_prefixed_token(bytes, i, b"rk_live_", 16, false)
             .or_else(|| match_prefixed_token(bytes, i, b"rk_test_", 16, false))
+            .or_else(|| match_kv_secret(bytes, i))
             .or_else(|| match_credentialed_url(bytes, i)),
         b'w' => match_prefixed_token(bytes, i, b"whsec_", 16, false)
             .or_else(|| match_credentialed_url(bytes, i)),
@@ -565,6 +658,7 @@ fn match_secret_span(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
             .or_else(|| match_credentialed_url(bytes, i)),
         b'n' => match_prefixed_token(bytes, i, b"npm_", 20, false),
         b'p' => match_prefixed_token(bytes, i, b"pypi-", 20, true)
+            .or_else(|| match_kv_secret(bytes, i))
             .or_else(|| match_credentialed_url(bytes, i)),
         b'v' => match_prefixed_token(bytes, i, b"vck_", 20, true),
         b'x' => match_prefixed_token(bytes, i, b"xoxb-", 12, true)
@@ -577,12 +671,14 @@ fn match_secret_span(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
             .or_else(|| match_prefixed_token(bytes, i, b"AKIA", 16, false))
             .or_else(|| match_prefixed_token(bytes, i, b"ASIA", 16, false))
             .or_else(|| match_aws_secret(bytes, i))
+            .or_else(|| match_kv_secret(bytes, i))
             .or_else(|| match_credentialed_url(bytes, i)),
         b'B' | b'b' => match_auth_header(bytes, i),
         b'e' => match_jwt(bytes, i),
-        b'm' | b'a' | b'f' | b'H' | b'P' | b'M' | b'R' | b'F' | b'S' | b'W' => {
-            match_credentialed_url(bytes, i)
-        }
+        b'a' => match_kv_secret(bytes, i).or_else(|| match_credentialed_url(bytes, i)),
+        b'c' | b'C' | b't' | b'T' | b'P' | b'R' | b'S' => match_kv_secret(bytes, i)
+            .or_else(|| match_credentialed_url(bytes, i)),
+        b'm' | b'f' | b'H' | b'M' | b'F' | b'W' => match_credentialed_url(bytes, i),
         b'0'..=b'9' => match_ssn(bytes, i).or_else(|| match_luhn_card(bytes, i)),
         _ => None,
     }
@@ -753,6 +849,37 @@ mod tests {
 
         let invalid = redact_secrets("Ticket 1111 1111 1111 1111 opened");
         assert_eq!(invalid, "Ticket 1111 1111 1111 1111 opened");
+    }
+
+    #[test]
+    fn redacts_inline_kv_secrets_and_preserves_benign_prose() {
+        for (sample, secret) in [
+            ("remember password=hunter2 please", "hunter2"),
+            ("my password: correct-horse-battery", "correct-horse-battery"),
+            ("api_key=abc12345", "abc12345"),
+            ("TOKEN=mysecret99", "mysecret99"),
+            (r#"{"client_secret":"topsecretval"}"#, "topsecretval"),
+            ("Authorization: Bearer abc12345", "abc12345"),
+            ("Authorization: Basic dXNlcjpwYXNzMTIzNDU2Nzg=", "dXNlcjpwYXNzMTIzNDU2Nzg="),
+            ("Bearer abc123", "abc123"),
+        ] {
+            let out = redact_secrets(sample);
+            assert!(
+                out.contains("[redacted]") && !out.contains(secret),
+                "expected redaction of `{secret}` in `{sample}` -> `{out}`"
+            );
+        }
+        for benign in [
+            "Password:  ",
+            "Authorization=  \nauth_token: ''\n",
+            r#"{"api_key":""}"#,
+            "The torchbearer leads the parade.",
+            "Bearer of bad news",
+            "Remember to pick up groceries",
+            "basic settings panel",
+        ] {
+            assert_eq!(redact_secrets(benign), benign, "false positive on `{benign}`");
+        }
     }
 
     #[test]

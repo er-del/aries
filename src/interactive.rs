@@ -369,11 +369,12 @@ pub async fn run_with_bridge(
                             });
                         }
                         BridgeCommand::SetExecutionMode { mode, full_mode } => {
+                            // Mode semantics:
+                            // - "guide" (Guided): drawing tools / on-screen markers only; no clicks/types/open/close.
+                            // - "dry-run" / "preview" / "background" (Preview): Standard + Ask (~80-90% safe actions without asking).
+                            // - "drive" / "autopilot" (Autopilot): Standard + Full (~95% without asking; critical blocks still enforced).
                             let exec_mode = match mode.as_str() {
-                                "dry-run" | "dry_run" | "preview" => {
-                                    aries::control::ExecutionMode::DryRun
-                                }
-                                "guide" => aries::control::ExecutionMode::Guide,
+                                "guide" | "guided" => aries::control::ExecutionMode::Guide,
                                 _ => aries::control::ExecutionMode::Standard,
                             };
                             let _ = control.set_execution_mode(exec_mode).await;

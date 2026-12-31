@@ -17,6 +17,7 @@ use std::{
 use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use crate::control::AskAction;
 
 use super::{
     HudContext, HudCue, Overlay, OverlayError, OverlayEvent, PresentationSlot, ReviewActivation,
@@ -25,6 +26,203 @@ use super::{
 
 /// Default confirmation timeout for MCP actions awaiting local user approval.
 pub const MCP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum size in bytes for a single newline-delimited confirmation pipe message.
+#[cfg(any(windows, test))]
+const MAX_CONFIRM_LINE: usize = 64 * 1024;
+
+/// Maximum number of confirmation requests handled concurrently by the pipe server.
+#[cfg(windows)]
+const MAX_CONCURRENT_CONFIRMATIONS: usize = 16;
+
+/// Read a single UTF-8 line bounded to `max_bytes`. Returns `Ok(None)` on clean EOF.
+#[cfg(any(windows, test))]
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let n = BufReader::new(reader.take(limit))
+        .read_until(b'\n', &mut buf)
+        .await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes || (!buf.ends_with(b"\n") && n as u64 == limit) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Confirmation pipe message exceeded size limit",
+        ));
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Confirmation pipe message was not valid UTF-8",
+        )
+    })
+}
+
+/// Return true when an action summary references sensitive credentials or secrets.
+/// Uses word-level matching to avoid false positives like "keyboard" or "spinning".
+fn is_sensitive_action_summary(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "password"
+                | "passwords"
+                | "passphrase"
+                | "passcode"
+                | "passwd"
+                | "pwd"
+                | "secret"
+                | "secrets"
+                | "token"
+                | "tokens"
+                | "apikey"
+                | "credential"
+                | "credentials"
+                | "pin"
+                | "pins"
+                | "otp"
+                | "totp"
+                | "cvv"
+                | "ssn"
+        )
+    }) {
+        return true;
+    }
+    words.windows(2).any(|pair| {
+        matches!(pair[1], "key" | "keys")
+            && matches!(
+                pair[0],
+                "api"
+                    | "private"
+                    | "secret"
+                    | "access"
+                    | "auth"
+                    | "ssh"
+                    | "signing"
+                    | "master"
+                    | "recovery"
+            )
+    })
+}
+
+#[cfg(windows)]
+mod win_pipe {
+    use std::{
+        ffi::c_void, io, os::windows::io::AsRawHandle, path::Path, ptr::null_mut,
+    };
+
+    use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
+            sddl: *const u8,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityInfo(
+            handle: HANDLE,
+            kind: i32,
+            info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn EqualSid(first: *mut c_void, second: *mut c_void) -> i32;
+    }
+
+    pub(super) fn same_user_sddl() -> io::Result<String> {
+        let user = crate::daemon::ipc::Listener::user_sid()?;
+        Ok(format!("O:{user}D:P(A;;GA;;;{user})\0"))
+    }
+
+    pub(super) fn create_secure_pipe(
+        endpoint: &Path,
+        sddl: &str,
+        first: bool,
+    ) -> io::Result<NamedPipeServer> {
+        if !endpoint.starts_with(r"\\.\pipe") {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut attrs = SecurityAttributes {
+            length: size_of::<SecurityAttributes>() as u32,
+            descriptor: null_mut(),
+            inherit_handle: 0,
+        };
+        // SAFETY: sddl is NUL-terminated and attrs/descriptor stay live until
+        // create_with_security_attributes_raw returns.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorA(
+                sddl.as_ptr(),
+                1,
+                &mut attrs.descriptor,
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let result = ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(endpoint, (&raw mut attrs).cast());
+            LocalFree(attrs.descriptor);
+            result
+        }
+    }
+
+    pub(super) fn check_pipe_owner(pipe: &NamedPipeClient) -> io::Result<()> {
+        const SE_KERNEL_OBJECT: i32 = 6;
+        const OWNER_SECURITY_INFORMATION: u32 = 1;
+        crate::daemon::ipc::Listener::with_user_sid(|sid| {
+            let mut owner = null_mut();
+            let mut descriptor = null_mut();
+            // SAFETY: The pipe handle stays open and owner is compared before
+            // LocalFree releases descriptor.
+            unsafe {
+                let error = GetSecurityInfo(
+                    pipe.as_raw_handle(),
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    &mut owner,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &mut descriptor,
+                );
+                if error != 0 {
+                    return Err(io::Error::from_raw_os_error(error as i32));
+                }
+                let same_user = !owner.is_null() && EqualSid(owner, sid) != 0;
+                LocalFree(descriptor);
+                if !same_user {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+            }
+            Ok(())
+        })
+    }
+}
 
 static CLIENT_NAME: OnceLock<RwLock<String>> = OnceLock::new();
 
@@ -82,6 +280,8 @@ pub struct ConfirmPipeRequest {
     pub target_app: String,
     pub target_window: String,
     pub category: String,
+    #[serde(default)]
+    pub ask_action: AskAction,
     pub sensitive: bool,
     pub timeout_ms: u64,
 }
@@ -124,18 +324,26 @@ pub async fn request_confirmation_at(
     req: ConfirmPipeRequest,
     timeout: Duration,
 ) -> ConfirmPipeReply {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let review_id = req.review_id;
     let presentation_id = req.presentation_id;
     let roundtrip = async move {
+        if !endpoint.starts_with(r"\\.\pipe") {
+            return Err("Invalid confirmation pipe endpoint");
+        }
+        let mut line = serde_json::to_vec(&req).map_err(|_| "Failed to encode request")?;
+        line.push(b'\n');
+        if line.len() > MAX_CONFIRM_LINE {
+            return Err("Confirmation request exceeds maximum size");
+        }
         let client = ClientOptions::new()
             .open(&endpoint)
             .map_err(|_| "Aries desktop app is not running; denying risky MCP action")?;
+        win_pipe::check_pipe_owner(&client)
+            .map_err(|_| "Refused untrusted confirmation pipe owner")?;
         let (read_half, mut write_half) = tokio::io::split(client);
-        let mut line = serde_json::to_vec(&req).map_err(|_| "Failed to encode request")?;
-        line.push(b'\n');
         write_half
             .write_all(&line)
             .await
@@ -144,14 +352,12 @@ pub async fn request_confirmation_at(
             .flush()
             .await
             .map_err(|_| "Failed to flush request to Aries desktop app")?;
-        let mut resp = String::new();
-        let n = BufReader::new(read_half)
-            .read_line(&mut resp)
+        let Some(resp) = read_bounded_line(read_half, MAX_CONFIRM_LINE)
             .await
-            .map_err(|_| "Aries desktop app closed confirmation channel")?;
-        if n == 0 {
+            .map_err(|_| "Aries desktop app closed confirmation channel")?
+        else {
             return Err("Aries desktop app closed confirmation channel");
-        }
+        };
         serde_json::from_str::<ConfirmPipeReply>(resp.trim())
             .map_err(|_| "Invalid confirmation reply from Aries desktop app")
     };
@@ -185,12 +391,17 @@ pub async fn request_confirmation_at(
     )
 }
 
-/// Fast non-blocking check whether the Aries desktop confirmation pipe exists.
+/// Fast non-blocking check whether a same-user Aries confirmation pipe exists.
 #[cfg(windows)]
 pub fn confirm_pipe_reachable(endpoint: &std::path::Path) -> bool {
     use tokio::net::windows::named_pipe::ClientOptions;
+    if !endpoint.starts_with(r"\\.\pipe") {
+        return false;
+    }
     // Note: probing opens briefly and closes immediately; the server ignores empty EOF.
-    ClientOptions::new().open(endpoint).is_ok()
+    ClientOptions::new()
+        .open(endpoint)
+        .is_ok_and(|pipe| win_pipe::check_pipe_owner(&pipe).is_ok())
 }
 
 #[cfg(not(windows))]
@@ -210,10 +421,34 @@ where
         + Sync
         + 'static,
 {
+    spawn_confirm_pipe_server_with_cancel(
+        endpoint,
+        tokio_util::sync::CancellationToken::new(),
+        on_request,
+    );
+}
+
+/// Start the per-user confirmation named-pipe server with an explicit shutdown token.
+/// Enforces same-user SDDL DACL, rejects remote clients, bounds message sizes and
+/// concurrent connections, and exits cleanly when `cancel` is triggered.
+#[cfg(windows)]
+pub fn spawn_confirm_pipe_server_with_cancel<F>(
+    endpoint: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+    on_request: F,
+) where
+    F: Fn(ConfirmPipeRequest, tokio::sync::oneshot::Sender<ConfirmPipeReply>)
+        + Send
+        + Sync
+        + 'static,
+{
     let handler = Arc::new(on_request);
     std::thread::Builder::new()
         .name("aries-confirm-pipe".into())
         .spawn(move || {
+            let Ok(sddl) = win_pipe::same_user_sddl() else {
+                return;
+            };
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -221,37 +456,49 @@ where
                 return;
             };
             rt.block_on(async move {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-                use tokio::net::windows::named_pipe::ServerOptions;
+                use tokio::io::AsyncWriteExt;
+                let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONFIRMATIONS));
                 let mut first = true;
                 loop {
-                    let server = match ServerOptions::new()
-                        .first_pipe_instance(first)
-                        .create(&endpoint)
-                    {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let server = match win_pipe::create_secure_pipe(&endpoint, &sddl, first) {
                         Ok(s) => s,
                         Err(_) => {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            continue;
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(250)) => continue,
+                            }
                         }
                     };
                     first = false;
-                    if server.connect().await.is_err() {
+                    let connect_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        res = server.connect() => res,
+                    };
+                    if connect_res.is_err() {
                         continue;
                     }
+                    let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                        drop(server);
+                        continue;
+                    };
                     let handler = Arc::clone(&handler);
+                    let cancel_task = cancel.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let (read_half, mut write_half) = tokio::io::split(server);
-                        let mut line = String::new();
                         let read_ok = tokio::time::timeout(
                             Duration::from_secs(2),
-                            BufReader::new(read_half).read_line(&mut line),
+                            read_bounded_line(read_half, MAX_CONFIRM_LINE),
                         )
                         .await;
-                        let Ok(Ok(n)) = read_ok else { return };
-                        if n == 0 {
-                            return; // reachability probe
-                        }
+                        let Ok(Ok(Some(line))) = read_ok else {
+                            return; // timeout, oversize, invalid UTF-8, or reachability probe EOF
+                        };
                         let Ok(req) = serde_json::from_str::<ConfirmPipeRequest>(line.trim()) else {
                             return;
                         };
@@ -260,11 +507,17 @@ where
                         let wait = Duration::from_millis(req.timeout_ms.clamp(1_000, 60_000));
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         handler(req, tx);
-                        let reply = match tokio::time::timeout(wait, rx).await {
-                            Ok(Ok(r)) if r.is_verified_allow(rid, pid) => r,
-                            Ok(Ok(r)) => ConfirmPipeReply::deny(rid, pid, r.reason),
-                            Ok(Err(_)) => ConfirmPipeReply::deny(rid, pid, "Confirmation closed"),
-                            Err(_) => ConfirmPipeReply::deny(rid, pid, "Confirmation timed out"),
+                        let reply = tokio::select! {
+                            biased;
+                            _ = cancel_task.cancelled() => {
+                                ConfirmPipeReply::deny(rid, pid, "Confirmation server shutting down")
+                            }
+                            res = tokio::time::timeout(wait, rx) => match res {
+                                Ok(Ok(r)) if r.is_verified_allow(rid, pid) => r,
+                                Ok(Ok(r)) => ConfirmPipeReply::deny(rid, pid, r.reason),
+                                Ok(Err(_)) => ConfirmPipeReply::deny(rid, pid, "Confirmation closed"),
+                                Err(_) => ConfirmPipeReply::deny(rid, pid, "Confirmation timed out"),
+                            }
                         };
                         if let Ok(mut bytes) = serde_json::to_vec(&reply) {
                             bytes.push(b'\n');
@@ -335,7 +588,11 @@ impl Overlay for McpConfirmOverlay {
         _context: HudContext,
         card: TrustedPresentation,
     ) -> BoxFuture<'_, Result<(), OverlayError>> {
-        let TrustedPresentation::DesktopReview { prompt, .. } = &card;
+        let TrustedPresentation::DesktopReview {
+            prompt,
+            ask_action,
+            ..
+        } = &card;
         let review_id = prompt.review_id;
         let presentation_id = prompt.presentation_id;
         let action_summary = prompt.details.fallback_summary();
@@ -349,7 +606,7 @@ impl Overlay for McpConfirmOverlay {
             .target
             .clone()
             .unwrap_or_else(|| target_app.clone());
-        let sensitive = action_summary.to_ascii_lowercase().contains("password");
+        let sensitive = is_sensitive_action_summary(&action_summary);
         let client_name = mcp_client_name();
         let req = ConfirmPipeRequest {
             review_id,
@@ -358,7 +615,12 @@ impl Overlay for McpConfirmOverlay {
             action_summary,
             target_app,
             target_window,
-            category: "Ask mode confirmation (MCP)".into(),
+            category: ask_action
+                .risk_category()
+                .map(crate::control::RiskCategory::label)
+                .unwrap_or("review")
+                .into(),
+            ask_action: *ask_action,
             sensitive,
             timeout_ms: MCP_CONFIRM_TIMEOUT.as_millis() as u64,
         };
@@ -481,6 +743,7 @@ mod tests {
             target_app: "Mail".into(),
             target_window: "Compose".into(),
             category: "Sending".into(),
+            ask_action: AskAction::default(),
             sensitive: false,
             timeout_ms: 500,
         };
@@ -516,6 +779,7 @@ mod tests {
                 target_app: "App".into(),
                 target_window: "Main".into(),
                 category: "Ask".into(),
+                ask_action: AskAction::default(),
                 sensitive: false,
                 timeout_ms: 2_000,
             },
@@ -534,6 +798,7 @@ mod tests {
                 target_app: "App".into(),
                 target_window: "Main".into(),
                 category: "Ask".into(),
+                ask_action: AskAction::default(),
                 sensitive: false,
                 timeout_ms: 2_000,
             },
@@ -541,5 +806,100 @@ mod tests {
         )
         .await;
         assert!(!bad.allow);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_line_rejects_oversize_and_accepts_valid_lines() {
+        let valid = b"{\"ok\":true}\n";
+        let got = read_bounded_line(&valid[..], 32).await.unwrap();
+        assert_eq!(got.as_deref(), Some("{\"ok\":true}\n"));
+
+        let empty = b"";
+        assert_eq!(read_bounded_line(&empty[..], 32).await.unwrap(), None);
+
+        let too_big_with_nl = vec![b'a'; 33];
+        let mut with_nl = too_big_with_nl.clone();
+        with_nl.push(b'\n');
+        let err = read_bounded_line(&with_nl[..], 32).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let err_no_nl = read_bounded_line(&too_big_with_nl[..], 32)
+            .await
+            .unwrap_err();
+        assert_eq!(err_no_nl.kind(), std::io::ErrorKind::InvalidData);
+
+        let exact = [b'b'; 32];
+        assert_eq!(
+            read_bounded_line(&exact[..], 32).await.unwrap().unwrap().len(),
+            32
+        );
+    }
+
+    #[test]
+    fn sensitive_action_summary_detects_secrets_without_false_positives() {
+        for s in [
+            "Enter password",
+            "Paste API key into box",
+            "Type api_key",
+            "Copy api-key",
+            "Fill client secret",
+            "Enter bearer token",
+            "Submit credentials",
+            "Enter PIN code",
+            "Type passphrase",
+            "Paste private key",
+            "Enter OTP",
+            "Type CVV",
+        ] {
+            assert!(is_sensitive_action_summary(s), "expected sensitive: {s}");
+        }
+        for s in [
+            "Click Submit",
+            "Open keyboard settings",
+            "Press hotkey",
+            "Stop spinning loader",
+            "Pinning tab in browser",
+        ] {
+            assert!(!is_sensitive_action_summary(s), "unexpected sensitive: {s}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn confirm_pipe_cancel_stops_server_and_rejects_oversize_request() {
+        let ep = PathBuf::from(format!(
+            r"\\.\pipe\aries-confirm-cancel-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        spawn_confirm_pipe_server_with_cancel(ep.clone(), cancel.clone(), |req, tx| {
+            let _ = tx.send(ConfirmPipeReply::deny(
+                req.review_id,
+                req.presentation_id,
+                "denied",
+            ));
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(confirm_pipe_reachable(&ep));
+
+        let oversize = ConfirmPipeRequest {
+            review_id: 1,
+            presentation_id: 2,
+            client_name: "c".into(),
+            action_summary: "x".repeat(MAX_CONFIRM_LINE + 100),
+            target_app: "App".into(),
+            target_window: "Main".into(),
+            category: "Ask".into(),
+            ask_action: AskAction::default(),
+            sensitive: false,
+            timeout_ms: 1_000,
+        };
+        let reply = request_confirmation_at(ep.clone(), oversize, Duration::from_secs(1)).await;
+        assert!(!reply.allow);
+        assert!(reply.reason.contains("maximum size"));
+
+        cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!confirm_pipe_reachable(&ep));
     }
 }

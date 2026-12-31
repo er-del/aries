@@ -1,12 +1,24 @@
 use std::sync::Mutex;
 
-use super::*;
+use super::{meter::MeterAnalyzer, *};
 
 /// Deterministic, device-free audio. One capture stream is active at a time.
-#[derive(Default)]
 pub struct MockAudio {
     capture: Mutex<Option<mpsc::Sender<Result<Pcm, AudioError>>>>,
     output: Mutex<Output>,
+    meter: Arc<AudioMeter>,
+    analyzer: Mutex<MeterAnalyzer>,
+}
+
+impl Default for MockAudio {
+    fn default() -> Self {
+        Self {
+            capture: Mutex::default(),
+            output: Mutex::default(),
+            meter: AudioMeter::new(),
+            analyzer: Mutex::new(MeterAnalyzer::new()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -25,13 +37,29 @@ impl MockAudio {
 
     /// Inject a microphone frame into the open capture stream.
     pub fn push_capture(&self, pcm: Pcm) -> Result<(), AudioError> {
-        self.capture
+        let (rms, bands) = self
+            .analyzer
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
+            .analyze_i16_frame(&pcm);
+        let result = self
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .ok_or_else(|| AudioError::Capture(std::io::ErrorKind::NotConnected.to_string()))?
             .try_send(Ok(pcm))
-            .map_err(|error| AudioError::Capture(error.to_string()))
+            .map_err(|error| AudioError::Capture(error.to_string()));
+        match result {
+            Ok(()) => {
+                self.meter.publish_levels(rms, &bands);
+                Ok(())
+            }
+            Err(error) => {
+                self.meter.record_dropped_frame();
+                Err(error)
+            }
+        }
     }
 
     pub fn set_playback_position(&self, position: Option<PlaybackPosition>) {
@@ -61,7 +89,14 @@ impl MockAudio {
 impl AudioBackend for MockAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
-        *self.capture.lock().unwrap() = Some(tx);
+        *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        self.meter.reset_levels();
+        self.meter.record_device_open(
+            "MockAudio".to_owned(),
+            TAP_MIC_RATE_HZ,
+            1,
+            "i16".to_owned(),
+        );
         capture_stream(rx)
     }
 
@@ -102,6 +137,15 @@ impl AudioBackend for MockAudio {
     }
 
     fn is_playing(&self) -> bool {
-        !self.output.lock().unwrap().pending.is_empty()
+        !self
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_empty()
+    }
+
+    fn meter_handle(&self) -> Option<Arc<AudioMeter>> {
+        Some(self.meter.clone())
     }
 }

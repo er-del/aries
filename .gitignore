@@ -11,16 +11,43 @@ dist/
 
 # Local AI agent tooling & instructions
 .agents/
+AGENTS.md
 CLAUDE.md
 opencode.jsonc
+
+# Docs, marketing & media (keep out of commits per repo policy)
+docs/
+marketing/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+
+# Release & installer outputs
+release/
+releases/
+*.exe
+*.msi
+*.zip
+*.7z
+*.pdb
 
 # Local runtime data, logs & secrets
 .env
 .env.*
 !.env.example
 *.local.toml
+*.local.json
+*runtime.toml
 *.key
 *.pem
+*.pfx
 logs/
 *.log
 *.jsonl

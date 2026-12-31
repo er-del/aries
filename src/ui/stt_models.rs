@@ -21,6 +21,54 @@ use futures::StreamExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Default local loopback OpenAI-compatible STT endpoint (e.g. faster-whisper / whisper.cpp / speaches).
+pub const DEFAULT_LOCAL_STT_ENDPOINT: &str = "http://127.0.0.1:8080/v1";
+
+/// Environment variable allowing the user to override the local loopback STT endpoint.
+pub const LOCAL_STT_ENDPOINT_ENV: &str = "ARIES_LOCAL_STT_URL";
+
+/// Return `true` only when `raw` is an `http`/`https` URL targeting localhost/loopback.
+pub fn is_loopback_url(raw: &str) -> bool {
+    crate::models::speech::is_loopback_endpoint(raw)
+}
+
+/// Resolve the local STT loopback endpoint from an explicit override or `ARIES_LOCAL_STT_URL`.
+/// Rejects non-loopback URLs so local-mode audio never silently leaves the PC.
+/// Returns `Ok(None)` when neither override is set (callers can fall back to `DEFAULT_LOCAL_STT_ENDPOINT`).
+pub fn resolve_local_stt_endpoint(explicit: Option<&str>) -> Result<Option<String>, String> {
+    let raw = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var(LOCAL_STT_ENDPOINT_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(url) = raw else {
+        return Ok(None);
+    };
+    if !is_loopback_url(&url) {
+        return Err(format!(
+            "Local STT endpoint must be a loopback http/https URL (127.0.0.1, localhost, or ::1): {url}"
+        ));
+    }
+    Ok(Some(url))
+}
+
+/// Map a local STT catalog ID (or empty string) to the model name sent to `/audio/transcriptions`.
+pub fn local_stt_model_id_for_spec(id: &str) -> &'static str {
+    match id.trim() {
+        "parakeet:v3" => "parakeet-tdt-0.6b-v3",
+        "canary:180m-flash" => "canary-180m-flash",
+        "whisper:small" => "whisper-small",
+        "whisper:turbo" => "whisper-large-v3-turbo",
+        "tinyasr:en-es-it-pt" => "tinyasr-en-es-it-pt",
+        _ => "whisper-1",
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LocalSttModelSpec {
     pub id: &'static str,
@@ -86,6 +134,18 @@ pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
         filename: "model.bin",
         hf_cache_dir: "models--Systran--faster-whisper-large-v3-turbo",
         whisper_cache_file: Some("large-v3-turbo.pt"),
+    },
+    LocalSttModelSpec {
+        id: "tinyasr:en-es-it-pt",
+        slug: "tinyasr-en-es-it-pt",
+        name: "TinyASR (EN/ES/IT/PT)",
+        size_label: "31 MB",
+        note: "Telegram INT4 model (Apache-2.0, Hugging Face). Downloads pack; live inference needs tinyasr Rust runtime.",
+        recommended: false,
+        download_url: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-es-it-pt.tzf.gz",
+        filename: "en-es-it-pt.tzf.gz",
+        hf_cache_dir: "models--TelegramMessenger--TinyASR",
+        whisper_cache_file: None,
     },
 ];
 
@@ -154,12 +214,16 @@ pub fn check_installed(spec: &LocalSttModelSpec) -> SttInstallState {
             .join("snapshots");
         if let Ok(entries) = fs::read_dir(hf_snaps) {
             for ent in entries.flatten() {
-                let candidate = ent.path().join(spec.filename);
-                if let Ok(meta) = fs::metadata(candidate)
-                    && meta.is_file()
-                    && meta.len() > 1024
-                {
-                    return SttInstallState::Ready;
+                for candidate in [
+                    ent.path().join(spec.filename),
+                    ent.path().join("models").join(spec.filename),
+                ] {
+                    if let Ok(meta) = fs::metadata(candidate)
+                        && meta.is_file()
+                        && meta.len() > 1024
+                    {
+                        return SttInstallState::Ready;
+                    }
                 }
             }
         }
@@ -329,7 +393,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_four_freefall_speech_models() {
+    fn catalog_contains_expected_speech_models() {
         let ids: Vec<&str> = LOCAL_STT_MODELS.iter().map(|m| m.id).collect();
         assert_eq!(
             ids,
@@ -337,10 +401,13 @@ mod tests {
                 "parakeet:v3",
                 "canary:180m-flash",
                 "whisper:small",
-                "whisper:turbo"
+                "whisper:turbo",
+                "tinyasr:en-es-it-pt"
             ]
         );
         assert!(find_spec("parakeet:v3").unwrap().recommended);
+        let tiny = find_spec("tinyasr:en-es-it-pt").unwrap();
+        assert!(tiny.download_url.contains("TelegramMessenger/TinyASR"));
     }
 
     #[test]
@@ -355,5 +422,31 @@ mod tests {
         );
         assert_eq!(SttInstallState::Missing.label(), "Not downloaded");
         assert_eq!(SttInstallState::Ready.label(), "Installed");
+    }
+
+    #[test]
+    fn local_stt_endpoint_accepts_only_loopback_urls() {
+        assert!(is_loopback_url("http://127.0.0.1:8080/v1"));
+        assert!(is_loopback_url("http://localhost:8000/v1"));
+        assert!(is_loopback_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_url("http://192.168.1.5:8080/v1"));
+        assert!(!is_loopback_url("ws://127.0.0.1:8080/v1"));
+        assert_eq!(
+            resolve_local_stt_endpoint(Some("http://127.0.0.1:9000/v1"))
+                .unwrap()
+                .as_deref(),
+            Some("http://127.0.0.1:9000/v1")
+        );
+        assert!(resolve_local_stt_endpoint(Some("https://api.openai.com/v1")).is_err());
+    }
+
+    #[test]
+    fn local_stt_model_id_maps_catalog_specs_and_defaults() {
+        assert_eq!(local_stt_model_id_for_spec("parakeet:v3"), "parakeet-tdt-0.6b-v3");
+        assert_eq!(local_stt_model_id_for_spec("whisper:small"), "whisper-small");
+        assert_eq!(local_stt_model_id_for_spec("whisper:turbo"), "whisper-large-v3-turbo");
+        assert_eq!(local_stt_model_id_for_spec(""), "whisper-1");
+        assert_eq!(local_stt_model_id_for_spec("unknown"), "whisper-1");
     }
 }

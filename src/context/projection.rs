@@ -130,16 +130,19 @@ impl SessionContext {
     pub fn interactive_projection(&self) -> LiveContext {
         let mut pins = PinnedAnchors::default();
         for pin in &self.pins {
-            if pins.pin(pin.kind, &pin.text).is_err() {
+            let clean = crate::privacy_shield::redact_secrets(&pin.text);
+            if pins.pin(pin.kind, &clean).is_err() {
                 break;
             }
         }
         let tasks = &self.tasks[self.tasks.len().saturating_sub(SessionMemory::FOLD_EVENTS)..];
         LiveContext {
-            objective: self
-                .objective
-                .as_ref()
-                .map(|o| o.text.chars().take(SessionMemory::MAX_CHARS).collect()),
+            objective: self.objective.as_ref().map(|o| {
+                crate::privacy_shield::redact_secrets(&o.text)
+                    .chars()
+                    .take(SessionMemory::MAX_CHARS)
+                    .collect()
+            }),
             pins,
             tasks: tasks
                 .iter()
@@ -162,10 +165,18 @@ impl SessionContext {
         };
         match role {
             CapabilityRole::Brain => {
-                snapshot.summary = self.conversation.summary();
-                snapshot.memory = self.memory.clone();
+                snapshot.summary =
+                    crate::privacy_shield::redact_secrets(&self.conversation.summary());
+                snapshot.memory = self.memory.as_ref().map(|m| {
+                    let mut clean = m.clone();
+                    clean.text = crate::privacy_shield::redact_secrets(&m.text);
+                    clean
+                });
             }
-            CapabilityRole::Decide => snapshot.summary = self.decider_projection().join("\n"),
+            CapabilityRole::Decide => {
+                snapshot.summary =
+                    crate::privacy_shield::redact_secrets(&self.decider_projection().join("\n"));
+            }
             CapabilityRole::Speech | CapabilityRole::Motor | CapabilityRole::Verify => {}
         }
         snapshot

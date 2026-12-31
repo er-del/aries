@@ -27,13 +27,71 @@ use super::{
 };
 use crate::control::DispatchDisposition;
 
-fn open_new_surface_in_window(hwnd_id: &str, exe: &str) -> Result<(), DesktopError> {
+/// Maximum time `reuse_open_browser_for_url` waits for focus/idle before aborting.
+const BROWSER_REUSE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn should_send_new_surface_chord(
+    cancelled: bool,
+    user_typing: bool,
+    target_focused: bool,
+) -> Result<bool, DesktopError> {
+    if cancelled {
+        return Err(DesktopError::Cancelled);
+    }
+    Ok(target_focused && !user_typing)
+}
+
+fn wait_until_safe_with(
+    deadline: std::time::Instant,
+    mut is_cancelled: impl FnMut() -> bool,
+    mut is_safe: impl FnMut() -> bool,
+    mut set_waiting: impl FnMut(bool),
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<(), DesktopError> {
+    let mut notified = false;
+    loop {
+        if is_cancelled() {
+            if notified {
+                set_waiting(false);
+            }
+            return Err(DesktopError::Cancelled);
+        }
+        if is_safe() {
+            if notified {
+                set_waiting(false);
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            if notified {
+                set_waiting(false);
+            }
+            return Err(DesktopError::Unavailable(
+                "Timed out waiting for browser window to become idle and focused.".into(),
+            ));
+        }
+        if !notified {
+            notified = true;
+            set_waiting(true);
+        }
+        sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+fn open_new_surface_in_window(
+    hwnd_id: &str,
+    exe: &str,
+    cancel: &CancellationToken,
+) -> Result<(), DesktopError> {
     let Some(kind) = new_surface_kind(exe) else {
         return Ok(());
     };
     let focused = focus::foreground_identity()
         .is_some_and(|(_, live)| live.id.eq_ignore_ascii_case(hwnd_id) && !focus::is_own_window_id(&live.id));
-    if !focused {
+    let user_typing = crate::control::physical_gate::is_user_typing_within(
+        crate::control::physical_gate::USER_TYPING_QUIET_MS,
+    );
+    if !should_send_new_surface_chord(cancel.is_cancelled(), user_typing, focused)? {
         return Ok(());
     }
     let chord: &[u16] = match kind {
@@ -44,10 +102,16 @@ fn open_new_surface_in_window(hwnd_id: &str, exe: &str) -> Result<(), DesktopErr
     input::send_vk_chord(chord)
 }
 
-fn reuse_open_app_if_present(target: &str) -> Result<bool, DesktopError> {
+fn reuse_open_app_if_present(
+    target: &str,
+    cancel: &CancellationToken,
+) -> Result<bool, DesktopError> {
     let Some(exe) = resolve_target_exe(target) else {
         return Ok(false);
     };
+    if cancel.is_cancelled() {
+        return Err(DesktopError::Cancelled);
+    }
     let Ok(windows) = focus::find_open_windows() else {
         return Ok(false);
     };
@@ -61,8 +125,11 @@ fn reuse_open_app_if_present(target: &str) -> Result<bool, DesktopError> {
     if !focus::restore_and_focus_sync(&id)? {
         return Ok(false);
     }
+    if cancel.is_cancelled() {
+        return Err(DesktopError::Cancelled);
+    }
     std::thread::sleep(std::time::Duration::from_millis(80));
-    open_new_surface_in_window(&id, &exe)?;
+    open_new_surface_in_window(&id, &exe, cancel)?;
     Ok(true)
 }
 
@@ -99,31 +166,22 @@ fn reuse_open_browser_for_url(url: &str, cancel: &CancellationToken) -> Result<b
     if cancel.is_cancelled() {
         return Err(DesktopError::Cancelled);
     }
-    // Wait briefly if the user started typing or switched away before typing the URL.
+    // Wait briefly (bounded by BROWSER_REUSE_WAIT_TIMEOUT) if the user started typing
+    // or switched away before typing the URL.
+    let deadline = std::time::Instant::now() + BROWSER_REUSE_WAIT_TIMEOUT;
     let wait_until_safe = || -> Result<(), DesktopError> {
-        let mut notified = false;
-        loop {
-            if cancel.is_cancelled() {
-                if notified {
-                    crate::control::physical_gate::set_waiting_for_user(false);
-                }
-                return Err(DesktopError::Cancelled);
-            }
-            let user_typing = crate::control::physical_gate::is_user_typing_within(
-                crate::control::physical_gate::USER_TYPING_QUIET_MS,
-            );
-            if is_target_focused() && !user_typing {
-                if notified {
-                    crate::control::physical_gate::set_waiting_for_user(false);
-                }
-                return Ok(());
-            }
-            if !notified {
-                notified = true;
-                crate::control::physical_gate::set_waiting_for_user(true);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        wait_until_safe_with(
+            deadline,
+            || cancel.is_cancelled(),
+            || {
+                let user_typing = crate::control::physical_gate::is_user_typing_within(
+                    crate::control::physical_gate::USER_TYPING_QUIET_MS,
+                );
+                is_target_focused() && !user_typing
+            },
+            crate::control::physical_gate::set_waiting_for_user,
+            std::thread::sleep,
+        )
     };
     for ch in url.chars() {
         wait_until_safe()?;
@@ -192,12 +250,23 @@ impl Launcher {
     }
 
     pub(super) async fn launch(&self, target: &str) -> Result<(), DesktopError> {
+        self.launch_with_cancel(target, CancellationToken::new()).await
+    }
+
+    pub(super) async fn launch_with_cancel(
+        &self,
+        target: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), DesktopError> {
         let missing =
             || DesktopError::Unavailable(format!("Cannot resolve application {target:?}"));
         let reuse_target = target.to_owned();
-        let reused = tokio::task::spawn_blocking(move || reuse_open_app_if_present(&reuse_target))
-            .await
-            .map_err(|e| DesktopError::Backend(e.to_string()))?;
+        let cancel_reuse = cancel.clone();
+        let reused = tokio::task::spawn_blocking(move || {
+            reuse_open_app_if_present(&reuse_target, &cancel_reuse)
+        })
+        .await
+        .map_err(|e| DesktopError::Backend(e.to_string()))?;
         if reused? {
             return Ok(());
         }
@@ -235,7 +304,12 @@ impl Launcher {
                     match (file, start) {
                         (Some(path), None) => Destination::File(path),
                         (None, Some(id)) => Destination::Start(start_path(id)),
-                        (None, None) => return Err(missing()),
+                        (None, None) => {
+                            if launch_browser_profile(name).is_ok() {
+                                return Ok(());
+                            }
+                            return Err(missing());
+                        }
                         (Some(_), Some(_)) => return Err(DesktopError::InvalidInput(
                             "Ambiguous Copilot application. Specify an executable path or AppID."
                                 .into(),
@@ -243,7 +317,7 @@ impl Launcher {
                     }
                 }
             };
-        match shell_worker(CancellationToken::new(), move |ready| {
+        match shell_worker(cancel, move |ready| {
             shell_execute(destination, ready)
         })
         .await?
@@ -277,6 +351,154 @@ ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name,AppID
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|err| DesktopError::Backend(format!("Get-StartApps: {err}")))
+}
+
+/// Strip common phrases like `"my smart chrome profile"` -> `("smart", Some("chrome"))`.
+fn parse_browser_profile_query(raw: &str) -> (String, Option<&'static str>) {
+    let lower = raw.trim().to_ascii_lowercase();
+    let browser = if lower.contains("edge") {
+        Some("edge")
+    } else if lower.contains("chrome") {
+        Some("chrome")
+    } else {
+        None
+    };
+    let mut cleaned = lower;
+    for phrase in [
+        "google chrome",
+        "microsoft edge",
+        "chrome",
+        "edge",
+        "profile",
+        "browser",
+        "my ",
+        "the ",
+    ] {
+        cleaned = cleaned.replace(phrase, " ");
+    }
+    let name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (name, browser)
+}
+
+/// Allow only simple Chromium profile directory names (reject traversal, slashes,
+/// leading dashes/dots, control characters, and Windows-reserved filename characters).
+fn is_valid_chromium_profile_dir(dir_name: &str) -> bool {
+    if dir_name.is_empty() || dir_name.len() > 128 {
+        return false;
+    }
+    if dir_name.trim() != dir_name
+        || dir_name.starts_with('-')
+        || dir_name.starts_with('.')
+        || dir_name.contains("..")
+    {
+        return false;
+    }
+    !dir_name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+            )
+    })
+}
+
+/// Match a browser profile display name (e.g. `"Smart"`) inside a Chromium `Local State` JSON file.
+fn match_profile_in_local_state(local_state_json: &str, wanted_name: &str) -> Option<(String, String)> {
+    let wanted = wanted_name.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(local_state_json).ok()?;
+    let cache = val.pointer("/profile/info_cache")?.as_object()?;
+    for (dir_name, meta) in cache {
+        if !is_valid_chromium_profile_dir(dir_name) {
+            continue;
+        }
+        let display = meta
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let gaia = meta
+            .get("gaia_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let shortcut = meta
+            .get("shortcut_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if display.eq_ignore_ascii_case(&wanted)
+            || gaia.eq_ignore_ascii_case(&wanted)
+            || shortcut.eq_ignore_ascii_case(&wanted)
+            || dir_name.eq_ignore_ascii_case(&wanted)
+        {
+            let shown = if display.is_empty() { dir_name } else { display };
+            return Some((dir_name.clone(), shown.to_string()));
+        }
+    }
+    None
+}
+
+/// Locate and launch a Google Chrome or Microsoft Edge profile by display name.
+pub(super) fn launch_browser_profile(raw_target: &str) -> Result<String, DesktopError> {
+    let (wanted, preferred_browser) = parse_browser_profile_query(raw_target);
+    if wanted.is_empty() {
+        return Err(DesktopError::Unavailable("Empty profile name".into()));
+    }
+    let local_app = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| DesktopError::Unavailable("LOCALAPPDATA unavailable".into()))?;
+    let candidates: &[(&str, &str, &str)] = match preferred_browser {
+        Some("edge") => &[("Microsoft Edge", "msedge.exe", r"Microsoft\Edge\User Data\Local State")],
+        Some("chrome") => &[("Google Chrome", "chrome.exe", r"Google\Chrome\User Data\Local State")],
+        _ => &[
+            ("Google Chrome", "chrome.exe", r"Google\Chrome\User Data\Local State"),
+            ("Microsoft Edge", "msedge.exe", r"Microsoft\Edge\User Data\Local State"),
+        ],
+    };
+    let roots: Vec<PathBuf> = [
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ]
+    .into_iter()
+    .filter_map(env::var_os)
+    .map(PathBuf::from)
+    .collect();
+    let search: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+
+    for (label, exe_name, state_rel) in candidates {
+        let state_path = local_app.join(state_rel);
+        let Ok(raw_state) = std::fs::read_to_string(&state_path) else {
+            continue;
+        };
+        let Some((dir_name, display_name)) = match_profile_in_local_state(&raw_state, &wanted) else {
+            continue;
+        };
+        if !is_valid_chromium_profile_dir(&dir_name) {
+            return Err(DesktopError::InvalidInput(format!(
+                "Rejected invalid {label} profile directory name"
+            )));
+        }
+        let browser_key = if *exe_name == "chrome.exe" { "chrome" } else { "edge" };
+        let exe_path = executable(exe_name, &search, app_path)
+            .or_else(|| installed_browser(browser_key, roots.clone()))
+            .ok_or_else(|| DesktopError::Unavailable(format!("{label} executable not found")))?;
+        std::process::Command::new(exe_path)
+            .arg(format!("--profile-directory={dir_name}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| DesktopError::Backend(format!("Failed to launch {label} profile: {e}")))?;
+        return Ok(format!("{label} profile '{display_name}'"));
+    }
+    Err(DesktopError::Unavailable(format!(
+        "No Chrome/Edge profile matched {raw_target:?}"
+    )))
 }
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
@@ -455,5 +677,92 @@ mod tests {
         let missing = dir.path().join("Missing Application.exe");
         let error = shell_execute(Destination::File(missing), &|| true).unwrap_err();
         assert!(error.raw_os_error().is_some(), "{error}");
+    }
+
+    #[test]
+    fn wait_until_safe_with_times_out_cancels_and_clears_waiting_flag() {
+        let mut waiting_events = Vec::new();
+        let err = wait_until_safe_with(
+            std::time::Instant::now(),
+            || false,
+            || false,
+            |w| waiting_events.push(w),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopError::Unavailable(_)));
+        assert!(waiting_events.is_empty());
+
+        let mut cancelled_events = Vec::new();
+        let mut checks = 0;
+        let err = wait_until_safe_with(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            || {
+                checks += 1;
+                checks >= 2
+            },
+            || false,
+            |w| cancelled_events.push(w),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, DesktopError::Cancelled));
+        assert_eq!(cancelled_events, vec![true, false]);
+
+        let mut safe_events = Vec::new();
+        let mut safe_checks = 0;
+        wait_until_safe_with(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            || false,
+            || {
+                safe_checks += 1;
+                safe_checks >= 2
+            },
+            |w| safe_events.push(w),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(safe_events, vec![true, false]);
+    }
+
+    #[test]
+    fn should_send_new_surface_chord_respects_cancel_typing_and_focus() {
+        assert!(matches!(
+            should_send_new_surface_chord(true, false, true),
+            Err(DesktopError::Cancelled)
+        ));
+        assert!(!should_send_new_surface_chord(false, true, true).unwrap());
+        assert!(!should_send_new_surface_chord(false, false, false).unwrap());
+        assert!(should_send_new_surface_chord(false, false, true).unwrap());
+    }
+
+    #[test]
+    fn chromium_profile_dir_validation_rejects_traversal_and_flags() {
+        for ok in ["Default", "Profile 1", "Guest Profile", "Work_2"] {
+            assert!(is_valid_chromium_profile_dir(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            " ",
+            "Default ",
+            ".",
+            "..",
+            "../evil",
+            "Profile 1/../../evil",
+            r"Profile\1",
+            "--remote-debugging-port=9222",
+            "-flag",
+            ".hidden",
+            "a\0b",
+            "a\nb",
+            "Profile:1",
+        ] {
+            assert!(!is_valid_chromium_profile_dir(bad), "expected invalid: {bad:?}");
+        }
+        let poisoned = r#"{"profile":{"info_cache":{"--evil":{"name":"Smart"},"Profile 2":{"name":"Smart"}}}}"#;
+        assert_eq!(
+            match_profile_in_local_state(poisoned, "Smart"),
+            Some(("Profile 2".into(), "Smart".into()))
+        );
     }
 }

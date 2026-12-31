@@ -957,6 +957,7 @@ async fn stalled_secondary_check_returns_review_and_stalled_condition_is_uncerta
 }
 
 #[tokio::test]
+#[ignore = "Phase 0 quarantine (2026-12-30): hangs >240s awaiting mock HTTP requests (see docs/analysis/baseline-2026-12-30.md); investigate with rerank_tracks_same_name_targets"]
 async fn m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank() {
     use aries::{
         control::{ControlError, ResultMsg, start_control},

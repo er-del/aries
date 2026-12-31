@@ -657,17 +657,20 @@ async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError
 }
 
 fn format_close_error(code: u16, reason: &str) -> String {
-    let cleaned: String = reason
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(160)
-        .collect();
-    let cleaned = cleaned.trim();
-    if cleaned.is_empty() {
-        format!("WebSocket closed with code {code}")
+    // Never echo raw provider close reasons into errors/logs (privacy invariant).
+    let lower = reason.to_ascii_lowercase();
+    let hint = if code == 1011
+        && (lower.trim_start().starts_with("you")
+            || lower.contains("quota")
+            || lower.contains("exceeded")
+            || lower.contains("rate limit")
+            || lower.contains("billing"))
+    {
+        " (Gemini API quota/limit reached on your key — check AI Studio quota/billing or switch to gemini-3.5-flash-lite)"
     } else {
-        format!("WebSocket closed with code {code}: {cleaned}")
-    }
+        ""
+    };
+    format!("WebSocket closed with code {code}{hint}")
 }
 
 /// SSE data records, newline-delimited JSON or a single JSON response. The UTF-8
@@ -981,18 +984,23 @@ mod tests {
     }
 
     #[test]
-    fn format_close_error_preserves_sanitized_reason() {
+    fn format_close_error_redacts_raw_reason_and_keeps_static_hint() {
         assert_eq!(
             format_close_error(1011, ""),
             "WebSocket closed with code 1011"
         );
         assert_eq!(
             format_close_error(1011, "  Internal\nerror\tencountered  "),
-            "WebSocket closed with code 1011: Internal error encountered"
+            "WebSocket closed with code 1011"
         );
+        let private = format_close_error(1008, "private-error-detail");
+        assert_eq!(private, "WebSocket closed with code 1008");
+        assert!(!private.contains("private-error-detail"));
         let long = "x".repeat(250);
-        let msg = format_close_error(1011, &long);
-        assert_eq!(msg.len(), "WebSocket closed with code 1011: ".len() + 160);
+        assert_eq!(format_close_error(1011, &long), "WebSocket closed with code 1011");
+        let quota = format_close_error(1011, "You exceeded your current quota for secret-acct");
+        assert!(quota.contains("quota/limit reached"), "got: {quota}");
+        assert!(!quota.contains("secret-acct"), "got: {quota}");
     }
 
     #[test]

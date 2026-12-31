@@ -14,6 +14,7 @@ use super::{
 };
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
+#[rustfmt::skip]
 mod transport;
 #[cfg(windows)]
 #[path = "ipc/windows.rs"]

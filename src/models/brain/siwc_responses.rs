@@ -41,6 +41,13 @@ const FORBIDDEN_FIELDS: &[&str] = &[
     "previous_response_id",
 ];
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "WIP model listing type preserved during OAuth/model migration"
+    )
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiwcModelOption {
     pub slug: String,
@@ -55,12 +62,26 @@ pub enum StreamOutcome {
     Interrupted { partial_text: String },
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "WIP model listing envelope preserved during OAuth/model migration"
+    )
+)]
 #[derive(Deserialize)]
 struct ModelsEnvelope {
     #[serde(default)]
     models: Vec<RawModel>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "WIP model listing entry preserved during OAuth/model migration"
+    )
+)]
 #[derive(Deserialize)]
 struct RawModel {
     slug: String,
@@ -74,6 +95,13 @@ struct RawModel {
 
 /// Filter `GET /v1/models` keeping only items with `visibility == "list"` and
 /// `supported_in_api != false` in server order.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "WIP model listing parser preserved during OAuth/model migration"
+    )
+)]
 pub fn parse_listed_models(json_text: &str) -> Result<Vec<SiwcModelOption>, ModelError> {
     let env: ModelsEnvelope = serde_json::from_str(json_text)
         .map_err(|e| ModelError::Protocol(format!("Invalid models response: {e}")))?;
@@ -143,6 +171,7 @@ pub fn explain_siwc_http_error(status: u16, body: &str) -> String {
 }
 
 pub fn format_siwc_error_code(status: u16, code: &str, detail: &str) -> String {
+    let safe_detail = crate::privacy_shield::redact_secrets(detail);
     match code {
         "subscription_sharing_usage_limit_exceeded"
         | "subscription_sharing_workplace_individual_usage_limit_exceeded" => format!(
@@ -155,7 +184,7 @@ pub fn format_siwc_error_code(status: u16, code: &str, detail: &str) -> String {
             "ChatGPT usage check is temporarily unavailable. Try again shortly.".into()
         }
         "subscription_sharing_unsupported_capability" => format!(
-            "Selected model/request uses an unsupported ChatGPT-plan parameter: {detail}"
+            "Selected model/request uses an unsupported ChatGPT-plan parameter: {safe_detail}"
         ),
         "subscription_sharing_route_not_supported" => {
             "This API route is not supported by ChatGPT plan usage (use POST /v1/responses).".into()
@@ -171,11 +200,11 @@ pub fn format_siwc_error_code(status: u16, code: &str, detail: &str) -> String {
         ),
         _ if status == 401 => "ChatGPT authorization rejected (HTTP 401). Please sign in again.".into(),
         _ if status == 403 => {
-            let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+            let suffix = if safe_detail.is_empty() { String::new() } else { format!(": {safe_detail}") };
             format!("ChatGPT plan access denied (HTTP 403){suffix}")
         }
         _ => {
-            let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+            let suffix = if safe_detail.is_empty() { String::new() } else { format!(": {safe_detail}") };
             format!("ChatGPT request failed (HTTP {status}){suffix}")
         }
     }
@@ -309,10 +338,18 @@ impl SiwcResponsesClient {
         }
     }
 
+    #[expect(
+        dead_code,
+        reason = "WIP client constructor preserved during OAuth/model migration"
+    )]
     pub fn production(auth: std::sync::Arc<SiwcAuthManager>) -> Self {
         Self::new(DEFAULT_API_BASE_URL, auth)
     }
 
+    #[expect(
+        dead_code,
+        reason = "WIP model listing request preserved during OAuth/model migration"
+    )]
     pub async fn list_models(&self) -> Result<Vec<SiwcModelOption>, ModelError> {
         let mut refreshed = false;
         loop {
@@ -776,5 +813,15 @@ mod tests {
             *seen_auths.lock().unwrap(),
             vec!["Bearer tok_old".to_string(), "Bearer tok_new".to_string()]
         );
+    }
+
+    #[test]
+    fn format_siwc_error_code_redacts_secrets_in_detail() {
+        let msg = format_siwc_error_code(500, "", "leaked sk-1234567890abcdefghijklmnop");
+        assert!(!msg.contains("sk-1234567890abcdefghijklmnop"), "{msg}");
+        assert!(msg.contains("HTTP 500"), "{msg}");
+
+        let msg_403 = format_siwc_error_code(403, "", "token sk-1234567890abcdefghijklmnop");
+        assert!(!msg_403.contains("sk-1234567890abcdefghijklmnop"), "{msg_403}");
     }
 }

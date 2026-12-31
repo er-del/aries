@@ -310,6 +310,58 @@ fn selector_looks_password(selector: &UiaSelector) -> bool {
     false
 }
 
+fn sanitize_action(action: SavedActionKind) -> SavedActionKind {
+    match action {
+        SavedActionKind::Type { text } => SavedActionKind::Type {
+            text: crate::privacy_shield::redact_secrets(&text),
+        },
+        SavedActionKind::Open { target } => SavedActionKind::Open {
+            target: crate::privacy_shield::redact_secrets(&target),
+        },
+        other => other,
+    }
+}
+
+fn sanitize_selector(selector: UiaSelector) -> UiaSelector {
+    UiaSelector {
+        name: selector
+            .name
+            .map(|n| crate::privacy_shield::redact_secrets(&n)),
+        automation_id: selector
+            .automation_id
+            .map(|id| crate::privacy_shield::redact_secrets(&id)),
+        ..selector
+    }
+}
+
+fn sanitize_entry(entry: &MemoryEntry) -> MemoryEntry {
+    MemoryEntry {
+        id: entry.id.clone(),
+        phrase: crate::privacy_shield::redact_secrets(&entry.phrase),
+        app: crate::privacy_shield::redact_secrets(&entry.app),
+        action: sanitize_action(entry.action.clone()),
+        selector: entry.selector.clone().map(sanitize_selector),
+        position: entry.position.clone(),
+        verified: entry.verified,
+        hit_count: entry.hit_count,
+        created_unix_s: entry.created_unix_s,
+        last_used_unix_s: entry.last_used_unix_s,
+    }
+}
+
+fn sanitize_record(record: &ResolutionRecord) -> ResolutionRecord {
+    ResolutionRecord {
+        timestamp_ms: record.timestamp_ms,
+        phrase: crate::privacy_shield::redact_secrets(&record.phrase),
+        app: crate::privacy_shield::redact_secrets(&record.app),
+        step: record.step,
+        model_calls: record.model_calls,
+        discarded_stale: record.discarded_stale,
+        verified: record.verified,
+        elapsed_us: record.elapsed_us,
+    }
+}
+
 /// Persistent store managing `ui_memory.json` and `resolution_log.jsonl`.
 #[derive(Clone, Debug)]
 pub struct UiMemoryStore {
@@ -422,8 +474,12 @@ impl UiMemoryStore {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid memory path"))?;
         fs::create_dir_all(parent)?;
         let tmp = parent.join(format!("{MEMORY_FILENAME}.{}.tmp", uuid::Uuid::new_v4()));
+        let sanitized = UiMemoryFile {
+            format_version: data.format_version,
+            entries: data.entries.iter().map(sanitize_entry).collect(),
+        };
         let payload =
-            serde_json::to_vec_pretty(data).map_err(|e| MemoryError::Corrupt(e.to_string()))?;
+            serde_json::to_vec_pretty(&sanitized).map_err(|e| MemoryError::Corrupt(e.to_string()))?;
         let mut file = fs::File::create(&tmp)?;
         file.write_all(&payload)?;
         file.sync_all()?;
@@ -458,8 +514,10 @@ impl UiMemoryStore {
         if is_password || selector.as_ref().is_some_and(selector_looks_password) {
             return Err(MemoryError::PasswordFieldRefused);
         }
-        let norm_phrase = normalize_phrase(phrase);
-        let norm_app = normalize_app(app);
+        let norm_phrase = crate::privacy_shield::redact_secrets(&normalize_phrase(phrase));
+        let norm_app = crate::privacy_shield::redact_secrets(&normalize_app(app));
+        let action = sanitize_action(action);
+        let selector = selector.map(sanitize_selector);
         let mut data = self.load()?;
         let ts = now_unix_s();
         let entry = if let Some(existing) = data
@@ -528,7 +586,8 @@ impl UiMemoryStore {
     }
 
     pub fn export_json(&self) -> Result<String, MemoryError> {
-        let data = self.load()?;
+        let mut data = self.load()?;
+        data.entries = data.entries.iter().map(sanitize_entry).collect();
         serde_json::to_string_pretty(&data).map_err(|e| MemoryError::Corrupt(e.to_string()))
     }
 
@@ -536,7 +595,8 @@ impl UiMemoryStore {
         if let Some(parent) = self.log_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut line = serde_json::to_vec(record)
+        let clean = sanitize_record(record);
+        let mut line = serde_json::to_vec(&clean)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         line.push(b'\n');
         let mut file = OpenOptions::new()

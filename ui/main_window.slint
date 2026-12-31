@@ -26,15 +26,32 @@ export enum MainTab {
     about,
 }
 
+export struct ProviderModelRow {
+    id: string,
+    display-name: string,
+    recommended: bool,
+    vision: bool,
+    free: bool,
+    note: string,
+    selected: bool,
+}
+
 export struct ProviderRow {
     id: string,
     name: string,
     default-model: string,
+    group: string,       // "recommended" | "oauth" | "local" | "other"
+    auth-kind: string,   // "oauth" | "api-key" | "local"
+    auth-status: string, // "Signed in" | "Not signed in" | "Key saved" | "Key needed" | "Local · No key"
+    auth-ready: bool,
     is-local: bool,
     has-vision: bool,
     key-configured: bool,
+    key-name: string,
     data-note: string,
     active: bool,
+    active-model: string,
+    models: [ProviderModelRow],
 }
 
 export struct DeciderRow {
@@ -476,101 +493,443 @@ component SubTabBtn inherits Rectangle {
 
 component ProviderGroupRow inherits Rectangle {
     in property <ProviderRow> provider;
+    in property <string> active-provider-id: "";
+    in property <string> active-model-id: "";
     in property <string> extra-badge: "";
     in property <color> extra-badge-bg: Theme.ok-bg;
     in property <color> extra-badge-fg: Theme.ok-fg;
-    in property <string> subtitle-override: "";
-    callback select-clicked();
-    callback key-clicked();
+    in property <bool> oauth-busy: false;
+    in property <bool> oauth-is-error: false;
+    in property <string> oauth-account-label: "";
+    in property <string> oauth-status-text: "";
+    in property <string> codex-status-text: "";
+    in property <bool> codex-can-sign-in: false;
+    property <bool> is-active-provider: root.provider.active
+        && root.active-provider-id != ""
+        && root.provider.id == root.active-provider-id
+        && root.active-model-id != "";
+    property <bool> is-oauth: root.provider.auth-kind == "oauth";
+    property <bool> show-custom-input: false;
+    property <string> custom-model-draft: "";
 
-    min-height: 58px;
-    border-radius: Theme.radius-sm;
-    background: root.provider.active
-        ? (Theme.dark ? #0f74f516 : #0f6cbd10)
-        : (row-ta.has-hover ? Theme.surface-elevated : Theme.surface-subtle);
-    border-width: 1px;
-    border-color: root.provider.active ? Theme.accent : Theme.border-subtle;
+    callback toggle-model(string, string);
+    callback clear-selection();
+    callback manage-key(string);
+    callback test-provider(string);
+    callback oauth-sign-in();
+    callback oauth-cancel();
+    callback oauth-dismiss-error();
+    callback oauth-reset-registration();
+    callback oauth-sign-out();
+    callback oauth-refresh-models();
+    callback oauth-open-usage();
+    callback oauth-check-codex();
+    callback oauth-use-api-key();
+
+    border-radius: Theme.radius-md;
+    background: root.is-active-provider
+        ? (Theme.dark ? #0f74f512 : #0f6cbd0d)
+        : Theme.surface-subtle;
+    border-width: root.is-active-provider ? 1.5px : 1px;
+    border-color: root.is-active-provider
+        ? Theme.accent
+        : (root.is-oauth && root.oauth-is-error ? Theme.danger-fg : Theme.border-subtle);
     animate background { duration: Theme.anim-fast; }
     animate border-color { duration: Theme.anim-fast; }
 
-    row-ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.select-clicked(); }
-    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
 
-    HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        padding-top: 10px;
-        padding-bottom: 10px;
-        spacing: 12px;
+        // 1. UNIFORM HEADER: Name, category/feature badges, Active badge, Auth status badge
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
 
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 3px;
-
-            HorizontalLayout {
-                spacing: 6px;
-                alignment: start;
-                Text {
-                    text: root.provider.name;
-                    color: Theme.text-primary;
-                    font-size: 12.5px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-                if (root.extra-badge != ""): PillBadge {
+            Text {
+                text: root.provider.name;
+                color: Theme.text-primary;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if (root.extra-badge != ""): VerticalLayout {
+                alignment: center;
+                PillBadge {
                     label: root.extra-badge;
                     bg: root.extra-badge-bg;
                     fg: root.extra-badge-fg;
                     outline: transparent;
                 }
+            }
+            VerticalLayout {
+                alignment: center;
                 PillBadge {
-                    label: root.provider.is-local ? "Local" : "Cloud";
+                    label: root.provider.is-local
+                        ? "Local"
+                        : (root.is-oauth ? "Account" : "Cloud");
                     bg: root.provider.is-local ? Theme.info-bg : Theme.surface-elevated;
                     fg: root.provider.is-local ? Theme.info-fg : Theme.text-secondary;
                     outline: transparent;
                 }
-                if (root.provider.key-configured): PillBadge {
-                    label: "Key saved";
-                    bg: Theme.ok-bg;
-                    fg: Theme.ok-fg;
+            }
+            if (root.is-active-provider): VerticalLayout {
+                alignment: center;
+                PillBadge {
+                    label: "Active";
+                    bg: Theme.info-bg;
+                    fg: Theme.accent;
                     outline: transparent;
                 }
-                Rectangle { horizontal-stretch: 1; }
             }
 
-            Text {
-                text: root.subtitle-override != ""
-                    ? root.subtitle-override
-                    : (root.provider.default-model == "—" ? "Auto-detect local model" : root.provider.default-model);
-                color: Theme.text-muted;
-                font-size: 11px;
-                overflow: elide;
+            Rectangle { horizontal-stretch: 1; }
+
+            VerticalLayout {
+                alignment: center;
+                PillBadge {
+                    label: root.is-oauth && root.oauth-busy
+                        ? "Waiting…"
+                        : (root.is-oauth && root.oauth-is-error
+                            ? "Error"
+                            : root.provider.auth-status);
+                    bg: (root.is-oauth && root.oauth-busy)
+                        ? Theme.info-bg
+                        : ((root.is-oauth && root.oauth-is-error)
+                            ? Theme.danger-bg
+                            : (root.provider.auth-ready ? Theme.ok-bg : Theme.surface-elevated));
+                    fg: (root.is-oauth && root.oauth-busy)
+                        ? Theme.info-fg
+                        : ((root.is-oauth && root.oauth-is-error)
+                            ? Theme.danger-fg
+                            : (root.provider.auth-ready ? Theme.ok-fg : Theme.text-muted));
+                    outline: transparent;
+                }
             }
         }
 
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: end;
+        // 2. UNIFORM AUTH / CONNECTION ROW
+        Rectangle {
+            border-radius: Theme.radius-sm;
+            background: Theme.surface-bg;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
             VerticalLayout {
-                alignment: center;
-                if (!root.provider.is-local && !root.provider.key-configured): Btn {
-                    label: "Set key";
-                    btn-height: 26px;
-                    clicked => { root.key-clicked(); }
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 8px;
+
+                // API-key provider connection bar
+                if (root.provider.auth-kind == "api-key"): HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 1px;
+                        Text {
+                            text: root.provider.key-name != ""
+                                ? (root.provider.key-name + " · " + (root.provider.key-configured ? "Saved in Credential Manager" : "Not configured yet"))
+                                : (root.provider.key-configured ? "API key saved" : "API key required");
+                            color: Theme.text-secondary;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    Btn {
+                        label: root.provider.key-configured ? "Manage key" : "Set key";
+                        btn-height: 24px;
+                        clicked => { root.manage-key(root.provider.id); }
+                    }
+                    if (root.provider.key-configured): Btn {
+                        label: "Test";
+                        btn-height: 24px;
+                        clicked => { root.test-provider(root.provider.id); }
+                    }
+                }
+
+                // Local provider connection bar
+                if (root.provider.auth-kind == "local"): HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Runs locally on this PC. Prompts and screenshots stay offline.";
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Btn {
+                        label: "Test";
+                        btn-height: 24px;
+                        clicked => { root.test-provider(root.provider.id); }
+                    }
+                }
+
+                // OAuth account provider connection bar (CodexOAuth)
+                if (root.is-oauth && root.oauth-busy): HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: Theme.accent;
+                            opacity: 0.4 + 0.6 * abs(sin(animation-tick() / 650ms * 180deg));
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.oauth-status-text;
+                        color: Theme.text-primary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                    Btn {
+                        label: "Cancel";
+                        btn-height: 24px;
+                        clicked => { root.oauth-cancel(); }
+                    }
+                }
+
+                if (root.is-oauth && !root.oauth-busy && root.oauth-is-error): VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.oauth-status-text;
+                        color: Theme.danger-fg;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Btn { label: "Retry sign-in"; primary: true; btn-height: 24px; clicked => { root.oauth-sign-in(); } }
+                        Btn { label: "New account"; btn-height: 24px; clicked => { root.oauth-reset-registration(); } }
+                        Btn { label: "Use API key"; btn-height: 24px; clicked => { root.oauth-use-api-key(); } }
+                        Btn { label: "Dismiss"; btn-height: 24px; clicked => { root.oauth-dismiss-error(); } }
+                    }
+                }
+
+                if (root.is-oauth && !root.oauth-busy && !root.oauth-is-error && !root.provider.auth-ready): HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.oauth-status-text != ""
+                            ? root.oauth-status-text
+                            : "Sign in with Codex CLI to use your account without an API key.";
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    Btn {
+                        label: "Check CLI";
+                        btn-height: 24px;
+                        clicked => { root.oauth-check-codex(); }
+                    }
+                    Btn {
+                        label: "Sign in";
+                        primary: true;
+                        btn-height: 24px;
+                        clicked => { root.oauth-sign-in(); }
+                    }
+                }
+
+                if (root.is-oauth && !root.oauth-busy && !root.oauth-is-error && root.provider.auth-ready): VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: "Account: " + (root.oauth-account-label != "" ? root.oauth-account-label : "CodexOAuth")
+                            + (root.oauth-status-text != "" ? (" · " + root.oauth-status-text) : "");
+                        color: Theme.ok-fg;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Btn { label: "Refresh models"; btn-height: 24px; clicked => { root.oauth-refresh-models(); } }
+                        Btn { label: "Manage usage"; btn-height: 24px; clicked => { root.oauth-open-usage(); } }
+                        Btn { label: "Check CLI"; btn-height: 24px; clicked => { root.oauth-check-codex(); } }
+                        Btn { label: "Sign out"; danger: true; btn-height: 24px; clicked => { root.oauth-sign-out(); } }
+                    }
                 }
             }
-            VerticalLayout {
-                alignment: center;
+        }
+
+        // 3. UNIFORM MODELS SECTION (same selectable/deselectable rows for every provider)
+        VerticalLayout {
+            spacing: 5px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "MODELS";
+                    color: Theme.text-muted;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.4px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if (root.provider.models.length > 0 && (root.provider.is-local || root.is-oauth)): Btn {
+                    label: root.show-custom-input ? "Hide custom" : "Custom ID";
+                    btn-height: 22px;
+                    clicked => {
+                        root.show-custom-input = !root.show-custom-input;
+                        if (root.show-custom-input && root.is-active-provider) {
+                            root.custom-model-draft = root.active-model-id;
+                        }
+                    }
+                }
+                if (root.is-active-provider): Btn {
+                    label: "Deselect";
+                    btn-height: 22px;
+                    clicked => { root.clear-selection(); }
+                }
+            }
+
+            if (root.provider.models.length == 0): Text {
+                text: root.provider.is-local
+                    ? "Enter a local model ID below (for example llama3.2) to select it."
+                    : (root.is-oauth
+                        ? "No models listed yet. Refresh models or enter a model ID below."
+                        : "No models configured for this provider.");
+                color: Theme.text-muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            for m in root.provider.models: model-row := Rectangle {
+                property <bool> is-sel: root.is-active-provider
+                    && m.selected
+                    && m.id == root.active-model-id;
+
+                min-height: 40px;
+                border-radius: Theme.radius-sm;
+                background: model-row.is-sel
+                    ? (Theme.dark ? #0f74f522 : #0f6cbd14)
+                    : (mta.has-hover ? Theme.surface-elevated : Theme.surface-bg);
+                border-width: model-row.is-sel ? 1.5px : 1px;
+                border-color: model-row.is-sel ? Theme.accent : Theme.border-subtle;
+                animate background { duration: Theme.anim-fast; }
+                animate border-color { duration: Theme.anim-fast; }
+
+                mta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-model(root.provider.id, m.id); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    spacing: 10px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Text {
+                                text: m.display-name != "" ? m.display-name : m.id;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                                font-weight: model-row.is-sel ? 600 : 500;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if (m.recommended): PillBadge {
+                                label: "Recommended";
+                                bg: Theme.ok-bg;
+                                fg: Theme.ok-fg;
+                                outline: transparent;
+                            }
+                            if (m.vision): PillBadge {
+                                label: "Vision";
+                                bg: Theme.info-bg;
+                                fg: Theme.info-fg;
+                                outline: transparent;
+                            }
+                            if (m.free): PillBadge {
+                                label: "Free";
+                                bg: Theme.surface-elevated;
+                                fg: Theme.text-secondary;
+                                outline: transparent;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        if (m.note != "" || (m.display-name != "" && m.display-name != m.id)): Text {
+                            text: (m.display-name != "" && m.display-name != m.id)
+                                ? (m.note != "" ? (m.id + " · " + m.note) : m.id)
+                                : m.note;
+                            color: Theme.text-muted;
+                            font-size: 10.5px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Btn {
+                            label: model-row.is-sel ? "Selected" : "Select";
+                            primary: model-row.is-sel;
+                            btn-height: 24px;
+                            clicked => { root.toggle-model(root.provider.id, m.id); }
+                        }
+                    }
+                }
+            }
+
+            // Custom model slug input (shown when model list is empty or user toggles Custom ID)
+            if (root.provider.models.length == 0 || root.show-custom-input): HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    height: 28px;
+                    text <=> root.custom-model-draft;
+                    placeholder-text: root.provider.is-local
+                        ? "Model ID (e.g. llama3.2)"
+                        : "Model ID (e.g. gpt-6-luna)";
+                    accepted(slug) => {
+                        if (slug != "") {
+                            root.toggle-model(root.provider.id, slug);
+                            root.show-custom-input = false;
+                        }
+                    }
+                }
                 Btn {
-                    label: root.provider.active ? "Active" : "Select";
-                    primary: root.provider.active;
-                    btn-height: 26px;
-                    clicked => { root.select-clicked(); }
+                    label: (root.is-active-provider && root.custom-model-draft != "" && root.custom-model-draft == root.active-model-id)
+                        ? "Selected"
+                        : "Select";
+                    primary: root.is-active-provider && root.custom-model-draft != "" && root.custom-model-draft == root.active-model-id;
+                    enabled-btn: root.custom-model-draft != "";
+                    btn-height: 28px;
+                    clicked => {
+                        root.toggle-model(root.provider.id, root.custom-model-draft);
+                        root.show-custom-input = false;
+                    }
                 }
             }
+        }
+
+        // 4. UNIFORM OPTIONS / DATA NOTE FOOTER
+        if (root.provider.data-note != "" || (root.is-oauth && root.codex-status-text != "")): Text {
+            text: root.is-oauth && root.codex-status-text != ""
+                ? (root.codex-status-text + (root.provider.data-note != "" ? (" · " + root.provider.data-note) : ""))
+                : root.provider.data-note;
+            color: Theme.text-muted;
+            font-size: 10.5px;
+            wrap: word-wrap;
         }
     }
 }
@@ -682,10 +1041,11 @@ export component MainWindow inherits Window {
     in-out property <string> now-task-title: "";
     in-out property <string> now-task-elapsed: "0:00";
     in-out property <[TaskStepRow]> now-steps: [];
-    in-out property <bool> live-mode: false;
-    in-out property <string> execution-style: "dry-run"; // "dry-run" | "background" | "drive" | "guide"
+    in-out property <string> execution-style: "background"; // "guide" | "background" (Preview) | "drive" (Autopilot) | "dry-run"
+    in-out property <bool> background-mode: false;
     in-out property <bool> mic-on: false;
     in-out property <string> mic-state: "Off";
+    in-out property <string> mic-error-message: "";
     in-out property <bool> show-voice-consent: false;
     in-out property <string> sending-disclosure: "Ready — nothing streams until you start a turn.";
     in-out property <string> update-banner: "";
@@ -697,12 +1057,14 @@ export component MainWindow inherits Window {
     in-out property <bool> show-full-warning: false;
     in-out property <bool> needs-setup: false;
 
-    // Models & Helper / Decision model
+    // Models & Helper / Decision model (no hardcoded default provider/model)
     in-out property <int> models-sub-tab: 0; // 0 = Primary, 1 = Helper & Decisions, 2 = API Keys & Advanced
-    in-out property <string> active-provider: "Google Gemini";
-    in-out property <string> active-provider-id: "gemini";
-    in-out property <string> active-model: "gemini-3.5-flash-lite";
+    in-out property <string> active-provider: "";
+    in-out property <string> active-provider-id: "";
+    in-out property <string> active-model: "";
     in-out property <bool> active-is-local: false;
+    in-out property <string> key-target-provider-id: "";
+    in-out property <string> key-target-provider-name: "";
     in-out property <string> custom-endpoint: "";
     in-out property <string> custom-model: "";
     in-out property <string> custom-endpoint-feedback: "";
@@ -716,14 +1078,16 @@ export component MainWindow inherits Window {
     in-out property <string> api-key-draft: "";
     in-out property <string> key-feedback: "";
 
-    // Continue with ChatGPT (OpenAI SIWC OAuth PKCE — zero tokens ever passed to UI!)
+    // Sign in with CodexOAuth (Codex CLI — zero tokens ever passed to UI!)
     in-out property <bool> siwc-connected: false;
     in-out property <bool> siwc-busy: false;
     in-out property <bool> siwc-is-error: false;
     in-out property <string> siwc-account-label: "";
-    in-out property <string> siwc-status-text: "Not signed in. Uses your own ChatGPT plan without an API key.";
+    in-out property <string> siwc-status-text: "Not signed in. Uses your CodexOAuth login without an API key.";
     in-out property <string> siwc-selected-model: "";
     in-out property <[SiwcModelRow]> siwc-models: [];
+    in-out property <bool> show-codex-model-switcher: false;
+    in-out property <string> codex-model-draft: "";
     // ChatGPT / Codex CLI login plan (optional legacy option)
     in-out property <bool> use-chatgpt-plan: false;
     in-out property <bool> codex-usable: false;
@@ -755,8 +1119,8 @@ export component MainWindow inherits Window {
     in-out property <bool> keyboard-pauses: false;
 
     // Provider quota & daily usage (from telemetry/usage-*.jsonl + config/models.toml)
-    in-out property <string> quota-provider-label: "Google Gemini Live";
-    in-out property <string> quota-model-label: "gemini-live-1";
+    in-out property <string> quota-provider-label: "No model selected";
+    in-out property <string> quota-model-label: "—";
     in-out property <string> quota-requests-label: "0 req today";
     in-out property <string> quota-tokens-label: "0 in · 0 out (0% cached)";
     in-out property <string> quota-cost-label: "$0.00 today";
@@ -841,8 +1205,9 @@ export component MainWindow inherits Window {
     callback rename-session(string, string);
     callback clear-session();
     callback refresh-quota();
-    callback toggle-live-mode(bool);
     callback set-execution-style(string);
+    callback toggle-background-mode(bool);
+    callback clear-history-log();
     callback copy-answer();
     callback insert-answer();
     callback dismiss-answer();
@@ -858,6 +1223,9 @@ export component MainWindow inherits Window {
     callback cancel-full-mode();
     callback switch-to-ask();
 
+    callback toggle-model(string, string);
+    callback clear-model-selection();
+    callback manage-provider-key(string);
     callback select-provider(string);
     callback save-provider-key(string, string);
     callback test-provider(string);
@@ -1165,9 +1533,9 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 6px;
                             PillBadge {
-                                label: root.active-model;
+                                label: root.active-model != "" ? root.active-model : "No model selected";
                                 bg: Theme.surface-elevated;
-                                fg: Theme.text-secondary;
+                                fg: root.active-model != "" ? Theme.text-secondary : Theme.warn-fg;
                             }
                             PillBadge {
                                 label: "Helper: " + root.decider-provider-name;
@@ -1554,6 +1922,46 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // Clear mic / no-model notice state (never silently falls back to another provider)
+                    if (root.mic-error-message != "" || root.active-provider-id == "" || root.active-model == ""): Card {
+                        background: root.mic-error-message != "" ? Theme.danger-bg : Theme.warn-bg;
+                        border-color: root.mic-error-message != "" ? Theme.danger-fg : Theme.warn-fg;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.mic-error-message != ""
+                                    ? root.mic-error-message
+                                    : "No model selected. Open Models and choose a model before using the mic.";
+                                color: root.mic-error-message != "" ? Theme.danger-fg : Theme.text-primary;
+                                font-size: 11.5px;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    label: "Choose model";
+                                    primary: true;
+                                    btn-height: 24px;
+                                    clicked => {
+                                        root.active-tab = MainTab.models;
+                                        root.models-sub-tab = 0;
+                                    }
+                                }
+                            }
+                            if (root.mic-error-message != ""): VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    label: "Dismiss";
+                                    btn-height: 24px;
+                                    clicked => { root.mic-error-message = ""; }
+                                }
+                            }
+                        }
+                    }
+
                     // Physical-input voice consent card (shown when mic clicked before consenting)
                     if (root.show-voice-consent): Card {
                         border-color: Theme.accent;
@@ -1574,39 +1982,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Live toggle + 4-way Freefall mode bar
+                    // 4-way Freefall mode bar (the Mic button above controls live voice+vision directly)
                     Card {
                         VerticalLayout {
-                            padding: 12px;
-                            spacing: 10px;
+                            padding: 10px;
+                            spacing: 8px;
 
-                            HorizontalLayout {
-                                spacing: 10px;
-                                Rectangle {
-                                    width: 7px;
-                                    height: 7px;
-                                    y: 10px;
-                                    border-radius: 3.5px;
-                                    background: root.live-mode ? Theme.accent : Theme.text-muted;
-                                }
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    spacing: 1px;
-                                    Text { text: "Live"; color: Theme.text-primary; font-size: 12.5px; font-weight: 600; }
-                                    Text {
-                                        text: root.live-mode ? "Listening and watching while you work" : "Talk while Aries watches and acts";
-                                        color: Theme.text-muted;
-                                        font-size: 11px;
-                                    }
-                                }
-                                CheckBox {
-                                    text: root.live-mode ? "On" : "Off";
-                                    checked <=> root.live-mode;
-                                    toggled => { root.toggle-live-mode(self.checked); }
-                                }
-                            }
-
-                            // 4-way segmented bar (Full/Drive remains gated by Safety authorization)
+                            // 3-mode selector (Guided / Preview / Autopilot) + Background sub-option
                             Rectangle {
                                 height: 32px;
                                 border-radius: 9px;
@@ -1617,17 +1999,17 @@ export component MainWindow inherits Window {
                                     padding: 2px;
                                     spacing: 2px;
                                     SegItem {
-                                        label: "Preview";
-                                        selected: root.execution-style == "dry-run";
-                                        clicked => { root.set-execution-style("dry-run"); }
+                                        label: "Guided";
+                                        selected: root.execution-style == "guide";
+                                        clicked => { root.set-execution-style("guide"); }
                                     }
                                     SegItem {
-                                        label: "Background";
-                                        selected: root.execution-style == "background";
+                                        label: "Preview";
+                                        selected: root.execution-style == "dry-run" || root.execution-style == "background";
                                         clicked => { root.set-execution-style("background"); }
                                     }
                                     SegItem {
-                                        label: "Drive (Full)";
+                                        label: "Autopilot";
                                         selected: root.execution-style == "drive";
                                         locked: !root.full-switch-allowed;
                                         clicked => {
@@ -1638,22 +2020,33 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
-                                    SegItem {
-                                        label: "Guide";
-                                        selected: root.execution-style == "guide";
-                                        clicked => { root.set-execution-style("guide"); }
-                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                CheckBox {
+                                    text: "Background";
+                                    checked <=> root.background-mode;
+                                    enabled: root.execution-style != "guide";
+                                    toggled => { root.toggle-background-mode(self.checked); }
+                                }
+                                Text {
+                                    text: "Work without taking over your screen (mainly for Preview).";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
                                 }
                             }
 
                             Text {
-                                text: root.execution-style == "dry-run"
-                                    ? "Preview only — shows what Aries would do without clicking or typing."
-                                    : (root.execution-style == "background"
-                                        ? "Works inside the target app while you keep working. Ask-first confirmations stay active."
-                                        : (root.execution-style == "drive"
-                                            ? "Uses your real mouse and keyboard (Full mode). Press Alt+S or Esc to stop immediately."
-                                            : "Explains, points, and highlights steps. You do the clicking."));
+                                text: root.execution-style == "guide"
+                                    ? "Guided — drawings and on-screen markers only. Cannot click, type, open, or close anything."
+                                    : (root.execution-style == "drive"
+                                        ? "Autopilot — handles ~95% of tasks without asking. Asks only for critical actions like shutting down the PC. Press Alt+S or Esc to stop."
+                                        : "Preview — handles ~80–90% of tasks without asking. Asks only for important or risky actions.");
                                 color: Theme.text-secondary;
                                 font-size: 11.5px;
                                 wrap: word-wrap;
@@ -1840,7 +2233,7 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // ---- 2. HISTORY (Freefall 6-clock split view) ----
+            // ---- 2. HISTORY ----
             if (root.active-tab == MainTab.history): VerticalLayout {
                 padding: 18px;
                 spacing: 12px;
@@ -1860,115 +2253,79 @@ export component MainWindow inherits Window {
                         width: 190px;
                         height: 28px;
                         text <=> root.history-search;
-                        placeholder-text: "Search tasks…";
+                        placeholder-text: "Search history…";
                         edited(v) => { root.history-search-changed(v); }
                     }
                     Btn { label: "Copy log"; btn-height: 28px; clicked => { root.copy-history-log(); } }
                     Btn { label: "Export CSV"; btn-height: 28px; clicked => { root.export-activity-csv(); } }
+                    Btn {
+                        label: "Clear history";
+                        danger: true;
+                        enabled-btn: root.activity-rows.length > 0;
+                        btn-height: 28px;
+                        clicked => { root.clear-history-log(); }
+                    }
                 }
 
                 // Filter chips
                 HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
-                    for f in ["All", "ZeroCalls", "Allowed", "Blocked"]: Btn {
-                        label: f == "ZeroCalls" ? "0 calls" : f;
+                    for f in ["All", "Allowed", "Blocked", "ZeroCalls"]: Btn {
+                        label: f == "ZeroCalls" ? "Instant" : f;
                         primary: root.activity-filter == f;
                         btn-height: 24px;
                         clicked => { root.set-activity-filter(f); }
                     }
-                    if (root.skipped-log-lines > 0): PillBadge {
-                        label: root.skipped-log-lines + " skipped lines";
-                        bg: Theme.warn-bg;
-                        fg: Theme.warn-fg;
-                        outline: transparent;
-                    }
                 }
 
-                // 6-clock legend
-                HorizontalLayout {
-                    spacing: 12px;
-                    alignment: start;
-                    for leg in [
-                        { n: "See", c: #64748b },
-                        { n: "Send", c: #94a3b8 },
-                        { n: "Think", c: #0f74f5 },
-                        { n: "Act", c: #5bb0ff },
-                        { n: "App", c: #7c3aed },
-                        { n: "Check", c: #16a34a },
-                        { n: "Waited", c: #d97706 },
-                    ]: HorizontalLayout {
-                        spacing: 4px;
-                        Rectangle { width: 8px; height: 8px; y: 4px; border-radius: 2px; background: leg.c; }
-                        Text { text: leg.n; color: Theme.text-muted; font-size: 10.5px; }
-                    }
-                }
-
-                // List + timing breakdown
+                // Readable activity cards (asked / done / result)
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
-                        spacing: 6px;
+                        spacing: 8px;
                         if (root.activity-rows.length == 0): Card {
                             HorizontalLayout {
                                 padding: 16px;
-                                Text { text: "No matching tasks recorded yet."; color: Theme.text-muted; font-size: 12.5px; }
+                                Text { text: "No history recorded yet."; color: Theme.text-muted; font-size: 12.5px; }
                             }
                         }
                         for row[idx] in root.activity-rows: Card {
                             border-color: root.selected-history-index == idx ? Theme.accent : Theme.border;
                             VerticalLayout {
-                                padding: 10px;
+                                padding: 12px;
                                 spacing: 6px;
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    Rectangle {
-                                        width: 8px;
-                                        height: 8px;
-                                        y: 5px;
-                                        border-radius: 4px;
-                                        background: row.is-blocked ? Theme.danger-fg : Theme.ok-fg;
-                                    }
                                     Text {
                                         text: row.request;
                                         color: Theme.text-primary;
-                                        font-size: 12.5px;
+                                        font-size: 13px;
                                         font-weight: 600;
                                         horizontal-stretch: 1;
-                                        overflow: elide;
+                                        wrap: word-wrap;
                                     }
-                                    PillBadge { label: row.source; }
-                                    Text { text: row.day-group + " · " + row.time; color: Theme.text-muted; font-size: 11px; vertical-alignment: center; }
-                                    Text { text: row.latency-ms + " ms"; color: Theme.text-primary; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
-                                }
-                                // Stacked 6-clock bar
-                                Rectangle {
-                                    height: 8px;
-                                    border-radius: 4px;
-                                    background: Theme.surface-subtle;
-                                    HorizontalLayout {
-                                        spacing: 1px;
-                                        Rectangle { horizontal-stretch: max(1, row.see-ms); background: #64748b; border-radius: 2px; }
-                                        Rectangle { horizontal-stretch: max(0, row.send-ms); background: #94a3b8; border-radius: 2px; }
-                                        Rectangle { horizontal-stretch: max(1, row.think-ms); background: #0f74f5; border-radius: 2px; }
-                                        Rectangle { horizontal-stretch: max(1, row.act-ms); background: #5bb0ff; border-radius: 2px; }
-                                        Rectangle { horizontal-stretch: max(0, row.app-ms); background: #7c3aed; border-radius: 2px; }
-                                        Rectangle { horizontal-stretch: max(0, row.check-ms); background: #16a34a; border-radius: 2px; }
-                                        if (row.waited-ms > 0): Rectangle { horizontal-stretch: row.waited-ms; background: #d97706; border-radius: 2px; }
+                                    PillBadge {
+                                        label: row.is-blocked ? "Blocked" : "Done";
+                                        bg: row.is-blocked ? Theme.danger-bg : Theme.ok-bg;
+                                        fg: row.is-blocked ? Theme.danger-fg : Theme.ok-fg;
+                                        outline: transparent;
                                     }
                                 }
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Text {
-                                        text: row.outcome + (row.model-calls == 0 ? " · 0 model calls" : " · " + row.model-calls + " model call");
+                                        text: "Action: " + row.outcome;
+                                        color: Theme.text-secondary;
+                                        font-size: 11.5px;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                    }
+                                    Text {
+                                        text: row.day-group + " · " + row.time + (row.model-calls == 0 ? " · Instant" : "");
                                         color: Theme.text-muted;
                                         font-size: 11px;
-                                        horizontal-stretch: 1;
-                                    }
-                                    Btn {
-                                        label: "Replay preview";
-                                        btn-height: 22px;
-                                        clicked => { root.replay-task(row.request); }
+                                        vertical-alignment: center;
                                     }
                                 }
                             }
@@ -2261,13 +2618,30 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            PillBadge {
-                                label: "Active: " + root.active-provider;
-                                bg: Theme.info-bg;
-                                fg: Theme.info-fg;
-                                outline: transparent;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                PillBadge {
+                                    label: (root.active-provider != "" && root.active-model != "")
+                                        ? ("Active: " + root.active-provider + " · " + root.active-model)
+                                        : "Active: None";
+                                    bg: (root.active-provider-id != "" && root.active-model != "")
+                                        ? Theme.info-bg
+                                        : Theme.surface-elevated;
+                                    fg: (root.active-provider-id != "" && root.active-model != "")
+                                        ? Theme.info-fg
+                                        : Theme.text-muted;
+                                    outline: transparent;
+                                }
+                            }
+                            if (root.active-provider-id != "" && root.active-model != ""): VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    label: "Deselect";
+                                    btn-height: 24px;
+                                    clicked => { root.clear-model-selection(); }
+                                }
                             }
                         }
                     }
@@ -2366,260 +2740,9 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Unified ChatGPT Account card (SIWC OAuth + Codex CLI fallback merged cleanly)
-                        Card {
-                            border-color: (root.siwc-connected || root.use-chatgpt-plan) ? Theme.accent : (root.siwc-is-error ? Theme.danger-fg : Theme.border);
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        SectionTitle { text: "SIGN IN WITH ACCOUNT (CHATGPT)"; }
-                                        Text {
-                                            text: "Use your ChatGPT plan without pasting an API key.";
-                                            color: Theme.text-muted;
-                                            font-size: 11px;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        PillBadge {
-                                            label: root.siwc-busy
-                                                ? "Waiting…"
-                                                : (root.siwc-connected
-                                                    ? "Connected"
-                                                    : (root.siwc-is-error
-                                                        ? "Error"
-                                                        : (root.codex-usable ? "Codex Ready" : "Optional")));
-                                            bg: root.siwc-busy
-                                                ? Theme.info-bg
-                                                : (root.siwc-connected || root.codex-usable
-                                                    ? Theme.ok-bg
-                                                    : (root.siwc-is-error ? Theme.danger-bg : Theme.surface-elevated));
-                                            fg: root.siwc-busy
-                                                ? Theme.info-fg
-                                                : (root.siwc-connected || root.codex-usable
-                                                    ? Theme.ok-fg
-                                                    : (root.siwc-is-error ? Theme.danger-fg : Theme.text-secondary));
-                                            outline: transparent;
-                                        }
-                                    }
-                                }
-
-                                // Busy / waiting for browser state with Cancel button
-                                if (root.siwc-busy): Rectangle {
-                                    border-radius: Theme.radius-sm;
-                                    background: Theme.info-bg;
-                                    border-width: 1px;
-                                    border-color: Theme.accent;
-                                    HorizontalLayout {
-                                        padding: 10px;
-                                        spacing: 10px;
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Rectangle {
-                                                width: 8px;
-                                                height: 8px;
-                                                border-radius: 4px;
-                                                background: Theme.accent;
-                                                opacity: 0.4 + 0.6 * abs(sin(animation-tick() / 650ms * 180deg));
-                                            }
-                                        }
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: root.siwc-status-text;
-                                            color: Theme.text-primary;
-                                            font-size: 11.5px;
-                                            wrap: word-wrap;
-                                            vertical-alignment: center;
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Btn {
-                                                label: "Cancel";
-                                                btn-height: 26px;
-                                                clicked => { root.siwc-cancel-sign-in(); }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Error state with Retry, Dismiss, and Switch to API Key
-                                if (!root.siwc-busy && root.siwc-is-error): Rectangle {
-                                    border-radius: Theme.radius-sm;
-                                    background: Theme.danger-bg;
-                                    border-width: 1px;
-                                    border-color: Theme.danger-fg;
-                                    VerticalLayout {
-                                        padding: 10px;
-                                        spacing: 8px;
-                                        Text {
-                                            text: root.siwc-status-text;
-                                            color: Theme.danger-fg;
-                                            font-size: 11.5px;
-                                            wrap: word-wrap;
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            alignment: start;
-                                            Btn {
-                                                label: "Retry sign-in";
-                                                primary: true;
-                                                btn-height: 26px;
-                                                clicked => { root.siwc-sign-in(); }
-                                            }
-                                            Btn {
-                                                label: "New account";
-                                                btn-height: 26px;
-                                                clicked => { root.siwc-reset-registration(); }
-                                            }
-                                            Btn {
-                                                label: "Use API key";
-                                                btn-height: 26px;
-                                                clicked => {
-                                                    root.siwc-dismiss-error();
-                                                    root.models-sub-tab = 2;
-                                                }
-                                            }
-                                            Btn {
-                                                label: "Dismiss";
-                                                btn-height: 26px;
-                                                clicked => { root.siwc-dismiss-error(); }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Idle or Connected actions
-                                if (!root.siwc-busy && !root.siwc-connected && !root.siwc-is-error): HorizontalLayout {
-                                    spacing: 8px;
-                                    alignment: start;
-                                    Btn {
-                                        label: "Continue with ChatGPT";
-                                        primary: true;
-                                        btn-height: 28px;
-                                        clicked => { root.siwc-sign-in(); }
-                                    }
-                                    Text {
-                                        text: "Requires ChatGPT Plus/Pro (Free plans use Codex CLI or API keys)";
-                                        color: Theme.text-muted;
-                                        font-size: 11px;
-                                        vertical-alignment: center;
-                                    }
-                                }
-
-                                if (root.siwc-connected): VerticalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: "Account: " + root.siwc-account-label + " · " + root.siwc-status-text;
-                                        color: Theme.ok-fg;
-                                        font-size: 11.5px;
-                                        wrap: word-wrap;
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        alignment: start;
-                                        Btn {
-                                            label: "Refresh models";
-                                            enabled-btn: !root.siwc-busy;
-                                            btn-height: 26px;
-                                            clicked => { root.siwc-refresh-models(); }
-                                        }
-                                        Btn {
-                                            label: "Manage usage";
-                                            btn-height: 26px;
-                                            clicked => { root.siwc-open-usage(); }
-                                        }
-                                        Btn {
-                                            label: "Sign out";
-                                            danger: true;
-                                            btn-height: 26px;
-                                            clicked => { root.siwc-sign-out(); }
-                                        }
-                                    }
-                                    if (root.siwc-models.length == 0 && !root.siwc-busy): Text {
-                                        text: "No listable models returned yet. Click Refresh models to load models from your ChatGPT plan.";
-                                        color: Theme.text-muted;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-                                    if (root.siwc-models.length > 0): VerticalLayout {
-                                        spacing: 4px;
-                                        Text { text: "Models available on your ChatGPT plan:"; color: Theme.text-secondary; font-size: 11px; }
-                                        for sm in root.siwc-models: HorizontalLayout {
-                                            spacing: 8px;
-                                            Text {
-                                                text: sm.display-name + "  (" + sm.slug + ")";
-                                                color: Theme.text-primary;
-                                                font-size: 11.5px;
-                                                horizontal-stretch: 1;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
-                                            Btn {
-                                                label: root.siwc-selected-model == sm.slug ? "Selected" : "Use";
-                                                primary: root.siwc-selected-model == sm.slug;
-                                                btn-height: 22px;
-                                                clicked => { root.siwc-select-model(sm.slug); }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Unified Codex CLI fallback row inside the SAME card (no duplicate card!)
-                                Rectangle { height: 1px; background: Theme.border-subtle; }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        alignment: center;
-                                        Text {
-                                            text: "Codex CLI fallback: " + root.codex-status-text;
-                                            color: Theme.text-secondary;
-                                            font-size: 11px;
-                                            wrap: word-wrap;
-                                        }
-                                        Text {
-                                            text: "Default model: gpt-6-luna · Never reads Codex credential files.";
-                                            color: Theme.text-muted;
-                                            font-size: 10.5px;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        CheckBox {
-                                            text: "Use plan";
-                                            checked <=> root.use-chatgpt-plan;
-                                            enabled: root.codex-usable || root.use-chatgpt-plan;
-                                            toggled => { root.toggle-use-chatgpt-plan(self.checked); }
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Btn {
-                                            label: "Check";
-                                            btn-height: 24px;
-                                            clicked => { root.check-codex-plan(); }
-                                        }
-                                    }
-                                    if (root.codex-can-sign-in): VerticalLayout {
-                                        alignment: center;
-                                        Btn {
-                                            label: "Codex sign-in";
-                                            btn-height: 24px;
-                                            clicked => { root.sign-in-codex(); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Grouped Primary Providers (duplicate chatgpt_siwc removed from list!)
+                        // Uniform Provider Groups — every provider renders with the exact same card structure
+                        // (Header / Auth & Connection / Selectable Model rows / Data Note footer).
+                        // Auth state (Signed in / Key saved) is strictly separate from Active selection.
                         Card {
                             VerticalLayout {
                                 padding: 14px;
@@ -2628,17 +2751,55 @@ export component MainWindow inherits Window {
                                 Rectangle { height: 8px; }
                                 for p in root.providers: VerticalLayout {
                                     spacing: 0px;
-                                    if (p.id == "gemini" || p.id == "gemini_live"): VerticalLayout {
-                                        padding-bottom: 6px;
+                                    if (p.group == "recommended"): VerticalLayout {
+                                        padding-bottom: 8px;
                                         ProviderGroupRow {
                                             provider: p;
+                                            active-provider-id: root.active-provider-id;
+                                            active-model-id: root.active-model;
                                             extra-badge: p.id == "gemini" ? "Recommended · Free tier" : "Free tier · Live";
-                                            subtitle-override: p.id == "gemini_live"
-                                                ? (p.default-model + " · Realtime voice/video · Shares GEMINI_API_KEY")
-                                                : (p.default-model + " · Fast vision & planning");
-                                            select-clicked => { root.select-provider(p.id); }
-                                            key-clicked => {
-                                                root.select-provider(p.id);
+                                            toggle-model(pid, mid) => { root.toggle-model(pid, mid); }
+                                            clear-selection => { root.clear-model-selection(); }
+                                            manage-key(pid) => { root.manage-provider-key(pid); }
+                                            test-provider(pid) => { root.test-provider(pid); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 0px;
+                                SectionTitle { text: "ACCOUNT SIGN-IN (NO API KEY)"; }
+                                Rectangle { height: 8px; }
+                                for p in root.providers: VerticalLayout {
+                                    spacing: 0px;
+                                    if (p.group == "oauth"): VerticalLayout {
+                                        padding-bottom: 8px;
+                                        ProviderGroupRow {
+                                            provider: p;
+                                            active-provider-id: root.active-provider-id;
+                                            active-model-id: root.active-model;
+                                            oauth-busy: root.siwc-busy;
+                                            oauth-is-error: root.siwc-is-error;
+                                            oauth-account-label: root.siwc-account-label;
+                                            oauth-status-text: root.siwc-status-text;
+                                            codex-status-text: root.codex-status-text;
+                                            codex-can-sign-in: root.codex-can-sign-in;
+                                            toggle-model(pid, mid) => { root.toggle-model(pid, mid); }
+                                            clear-selection => { root.clear-model-selection(); }
+                                            oauth-sign-in => { root.siwc-sign-in(); }
+                                            oauth-cancel => { root.siwc-cancel-sign-in(); }
+                                            oauth-dismiss-error => { root.siwc-dismiss-error(); }
+                                            oauth-reset-registration => { root.siwc-reset-registration(); }
+                                            oauth-sign-out => { root.siwc-sign-out(); }
+                                            oauth-refresh-models => { root.siwc-refresh-models(); }
+                                            oauth-open-usage => { root.siwc-open-usage(); }
+                                            oauth-check-codex => { root.check-codex-plan(); }
+                                            oauth-use-api-key => {
+                                                root.siwc-dismiss-error();
                                                 root.models-sub-tab = 2;
                                             }
                                         }
@@ -2655,12 +2816,15 @@ export component MainWindow inherits Window {
                                 Rectangle { height: 8px; }
                                 for p in root.providers: VerticalLayout {
                                     spacing: 0px;
-                                    if (p.is-local): VerticalLayout {
-                                        padding-bottom: 6px;
+                                    if (p.group == "local"): VerticalLayout {
+                                        padding-bottom: 8px;
                                         ProviderGroupRow {
                                             provider: p;
-                                            select-clicked => { root.select-provider(p.id); }
-                                            key-clicked => { root.models-sub-tab = 2; }
+                                            active-provider-id: root.active-provider-id;
+                                            active-model-id: root.active-model;
+                                            toggle-model(pid, mid) => { root.toggle-model(pid, mid); }
+                                            clear-selection => { root.clear-model-selection(); }
+                                            test-provider(pid) => { root.test-provider(pid); }
                                         }
                                     }
                                 }
@@ -2675,15 +2839,16 @@ export component MainWindow inherits Window {
                                 Rectangle { height: 8px; }
                                 for p in root.providers: VerticalLayout {
                                     spacing: 0px;
-                                    if (!p.is-local && p.id != "gemini" && p.id != "gemini_live" && p.id != "chatgpt_siwc"): VerticalLayout {
-                                        padding-bottom: 6px;
+                                    if (p.group == "other"): VerticalLayout {
+                                        padding-bottom: 8px;
                                         ProviderGroupRow {
                                             provider: p;
-                                            select-clicked => { root.select-provider(p.id); }
-                                            key-clicked => {
-                                                root.select-provider(p.id);
-                                                root.models-sub-tab = 2;
-                                            }
+                                            active-provider-id: root.active-provider-id;
+                                            active-model-id: root.active-model;
+                                            toggle-model(pid, mid) => { root.toggle-model(pid, mid); }
+                                            clear-selection => { root.clear-model-selection(); }
+                                            manage-key(pid) => { root.manage-provider-key(pid); }
+                                            test-provider(pid) => { root.test-provider(pid); }
                                         }
                                     }
                                 }
@@ -2820,29 +2985,41 @@ export component MainWindow inherits Window {
                     if (root.models-sub-tab == 2): VerticalLayout {
                         spacing: 12px;
 
-                        // API Keys manager (Windows Credential Manager)
-                        Card {
+                        // API Keys manager (Windows Credential Manager) — decoupled from active model selection
+                        keys-card := Card {
+                            property <string> target-id: root.key-target-provider-id != "" ? root.key-target-provider-id : root.active-provider-id;
+                            property <string> target-name: root.key-target-provider-name != ""
+                                ? root.key-target-provider-name
+                                : (root.active-provider != "" ? root.active-provider : "Select a provider");
+
                             VerticalLayout {
                                 padding: 14px;
                                 spacing: 10px;
                                 HorizontalLayout {
                                     SectionTitle { text: "API KEYS (WINDOWS CREDENTIAL MANAGER)"; horizontal-stretch: 1; }
                                     PillBadge {
-                                        label: root.active-provider;
+                                        label: keys-card.target-name;
                                         bg: Theme.info-bg;
                                         fg: Theme.info-fg;
                                         outline: transparent;
                                     }
                                 }
                                 Text {
-                                    text: "Keys stay encrypted in Windows Credential Manager — never written to config files or logs.";
+                                    text: "Managing an API key never changes your active model. Paste 1 key or several separated by commas (up to 10 per provider). Keys stay in Windows Credential Manager.";
                                     color: Theme.text-muted;
                                     font-size: 11.5px;
                                     wrap: word-wrap;
                                 }
                                 VerticalLayout {
                                     spacing: 4px;
-                                    Text { text: "Key for " + root.active-provider; color: Theme.text-secondary; font-size: 11px; font-weight: 600; }
+                                    Text {
+                                        text: keys-card.target-id != ""
+                                            ? ("Keys for " + keys-card.target-name)
+                                            : "Choose a provider below to edit its API key:";
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                    }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         LineEdit {
@@ -2850,57 +3027,72 @@ export component MainWindow inherits Window {
                                             height: 30px;
                                             input-type: InputType.password;
                                             text <=> root.api-key-draft;
-                                            placeholder-text: "Paste API key for " + root.active-provider;
+                                            placeholder-text: keys-card.target-id != ""
+                                                ? ("Paste 1 or more keys (comma-separated) for " + keys-card.target-name)
+                                                : "Select a provider below first";
                                         }
                                         Btn {
-                                            label: "Save";
+                                            label: "Save / Add";
                                             primary: true;
+                                            enabled-btn: keys-card.target-id != "";
                                             btn-height: 30px;
                                             clicked => {
-                                                root.save-provider-key(root.active-provider-id, root.api-key-draft);
+                                                root.save-provider-key(keys-card.target-id, root.api-key-draft);
                                                 root.api-key-draft = "";
                                             }
                                         }
-                                        Btn { label: "Test"; btn-height: 30px; clicked => { root.test-provider(root.active-provider-id); } }
-                                        Btn { label: "Remove"; btn-height: 30px; clicked => { root.remove-provider-key(root.active-provider-id); } }
+                                        Btn {
+                                            label: "Test";
+                                            enabled-btn: keys-card.target-id != "";
+                                            btn-height: 30px;
+                                            clicked => { root.test-provider(keys-card.target-id); }
+                                        }
+                                        Btn {
+                                            label: "Remove all";
+                                            enabled-btn: keys-card.target-id != "";
+                                            btn-height: 30px;
+                                            clicked => { root.remove-provider-key(keys-card.target-id); }
+                                        }
                                     }
                                 }
                                 if (root.key-feedback != ""): Text { text: root.key-feedback; color: Theme.info-fg; font-size: 11px; wrap: word-wrap; }
 
                                 Rectangle { height: 1px; background: Theme.border-subtle; }
-                                Text { text: "Select a hosted provider to manage its key:"; color: Theme.text-secondary; font-size: 11px; }
+                                Text { text: "Select a hosted provider to manage its key (does not change active model):"; color: Theme.text-secondary; font-size: 11px; }
                                 VerticalLayout {
                                     spacing: 0px;
                                     for p in root.providers: VerticalLayout {
                                         spacing: 0px;
-                                        if (!p.is-local && p.id != "chatgpt_siwc"): VerticalLayout {
+                                        if (p.auth-kind == "api-key"): VerticalLayout {
                                             padding-bottom: 3px;
-                                            Rectangle {
+                                            key-row := Rectangle {
+                                                property <bool> is-key-target: p.id == (root.key-target-provider-id != "" ? root.key-target-provider-id : root.active-provider-id);
                                                 height: 34px;
                                                 border-radius: Theme.radius-sm;
-                                                background: p.active ? (Theme.dark ? #0f74f516 : #0f6cbd10) : (kta.has-hover ? Theme.surface-elevated : transparent);
-                                                border-width: p.active ? 1px : 0px;
+                                                background: key-row.is-key-target ? (Theme.dark ? #0f74f516 : #0f6cbd10) : (kta.has-hover ? Theme.surface-elevated : transparent);
+                                                border-width: key-row.is-key-target ? 1px : 0px;
                                                 border-color: Theme.accent;
                                                 kta := TouchArea {
                                                     mouse-cursor: pointer;
-                                                    clicked => { root.select-provider(p.id); }
+                                                    clicked => { root.manage-provider-key(p.id); }
                                                 }
                                                 HorizontalLayout {
                                                     padding-left: 10px;
                                                     padding-right: 10px;
                                                     spacing: 8px;
                                                     Text {
-                                                        text: p.name;
+                                                        text: p.name + (p.key-name != "" ? (" · " + p.key-name) : "");
                                                         color: Theme.text-primary;
                                                         font-size: 12px;
-                                                        font-weight: p.active ? 600 : 400;
+                                                        font-weight: key-row.is-key-target ? 600 : 400;
                                                         horizontal-stretch: 1;
                                                         vertical-alignment: center;
+                                                        overflow: elide;
                                                     }
                                                     VerticalLayout {
                                                         alignment: center;
                                                         PillBadge {
-                                                            label: p.key-configured ? "Saved" : "Missing";
+                                                            label: p.auth-status;
                                                             bg: p.key-configured ? Theme.ok-bg : Theme.surface-elevated;
                                                             fg: p.key-configured ? Theme.ok-fg : Theme.text-muted;
                                                             outline: transparent;
@@ -3028,12 +3220,12 @@ export component MainWindow inherits Window {
                         VerticalLayout {
                             padding: 14px;
                             spacing: 10px;
-                            SectionTitle { text: "DRIVE / FULL MODE AUTHORIZATION"; }
+                            SectionTitle { text: "AUTOPILOT AUTHORIZATION"; }
                             SettingRow {
-                                title: root.full-mode-active ? "Full (Drive) mode is ON" : "Ask-First mode is ON (recommended)";
-                                subtitle: "Full mode allows real mouse and keyboard input without per-click prompts. It can only be enabled here with a physical click.";
-                                if (root.full-mode-active): Btn { label: "Switch to Ask"; primary: true; clicked => { root.switch-to-ask(); } }
-                                if (!root.full-mode-active): Btn { label: "Allow Drive mode"; clicked => { root.show-full-warning = true; } }
+                                title: root.full-mode-active ? "Autopilot is ON" : "Preview mode is ON (recommended)";
+                                subtitle: "Autopilot handles ~95% of tasks without asking and confirms only critical actions like shutting down the PC. It can only be enabled here with a physical click.";
+                                if (root.full-mode-active): Btn { label: "Switch to Preview"; primary: true; clicked => { root.switch-to-ask(); } }
+                                if (!root.full-mode-active): Btn { label: "Allow Autopilot"; clicked => { root.show-full-warning = true; } }
                             }
                             if (root.show-full-warning): Rectangle {
                                 border-radius: Theme.radius-sm;
@@ -3044,14 +3236,14 @@ export component MainWindow inherits Window {
                                     padding: 10px;
                                     spacing: 8px;
                                     Text {
-                                        text: "Confirm enabling Full (Drive) mode. Aries will act directly until you switch back to Ask or press Esc twice.";
+                                        text: "Confirm enabling Autopilot. Aries will act directly until you switch back to Preview or press Esc twice.";
                                         color: Theme.text-primary;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Btn { label: "Confirm Full mode"; danger: true; clicked => { root.show-full-warning = false; root.confirm-enable-full(); } }
+                                        Btn { label: "Confirm Autopilot"; danger: true; clicked => { root.show-full-warning = false; root.confirm-enable-full(); } }
                                         Btn { label: "Cancel"; clicked => { root.show-full-warning = false; } }
                                     }
                                 }

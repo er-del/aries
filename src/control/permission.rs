@@ -67,6 +67,7 @@ pub enum RiskCategory {
     Installing,
     ShellCommand,
     SystemSettings,
+    UnclassifiedAction,
 }
 
 impl RiskCategory {
@@ -82,6 +83,7 @@ impl RiskCategory {
             Self::Installing => "installing software",
             Self::ShellCommand => "running a shell command",
             Self::SystemSettings => "changing system settings",
+            Self::UnclassifiedAction => "an unclassified action",
         }
     }
 
@@ -96,14 +98,16 @@ impl RiskCategory {
             | Self::Credentials
             | Self::Installing
             | Self::ShellCommand
-            | Self::SystemSettings => AskAction::ConfirmYesNo(self),
+            | Self::SystemSettings
+            | Self::UnclassifiedAction => AskAction::ConfirmYesNo(self),
         }
     }
 }
 
 /// Ask-mode interaction policy distinguishing explicit Yes/No confirmation
 /// from the 2-second cancelable ring wait.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AskAction {
     /// High-risk action: requires an explicit physical Yes click (no answer = No).
     ConfirmYesNo(RiskCategory),
@@ -112,6 +116,21 @@ pub enum AskAction {
     WaitTwoSeconds(RiskCategory),
     /// Safe action: execute immediately.
     Allow,
+}
+
+impl AskAction {
+    pub const fn risk_category(self) -> Option<RiskCategory> {
+        match self {
+            Self::ConfirmYesNo(category) | Self::WaitTwoSeconds(category) => Some(category),
+            Self::Allow => None,
+        }
+    }
+}
+
+impl Default for AskAction {
+    fn default() -> Self {
+        Self::ConfirmYesNo(RiskCategory::UnclassifiedAction)
+    }
 }
 
 /// Actions blocked unconditionally in both Ask and Full modes.
@@ -273,44 +292,57 @@ pub fn clear_stored_mode_on_startup() {
     }
 }
 
-/// Return the current in-memory permission mode. Always ignores and deletes any
-/// stored Credential Manager value so Full mode can never persist across restarts.
+/// Return the current permission mode. Checks in-memory state first, then
+/// falls back to the sealed local Windows Credential Manager record
+/// (`aries/permission_mode`) so user-confirmed Autopilot survives restarts.
+/// Config files, models, MCP, and screen text can never set this value.
 pub fn load_authorized_mode() -> PermissionMode {
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
-        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
-    }
     if IN_MEMORY_FULL_MODE.load(std::sync::atomic::Ordering::Acquire) {
-        PermissionMode::Full
-    } else {
-        PermissionMode::Ask
+        return PermissionMode::Full;
     }
+    if !crate::config::credman::credman_disabled()
+        && let Ok(Some(val)) = crate::config::credman::read_raw(FULL_MODE_CRED_TARGET)
+        && val.trim().eq_ignore_ascii_case("full")
+    {
+        IN_MEMORY_FULL_MODE.store(true, std::sync::atomic::Ordering::Release);
+        return PermissionMode::Full;
+    }
+    PermissionMode::Ask
 }
 
-/// Enable Full mode in memory only (requires an unforgeable [`FullModeToken`]).
-/// Never persists Full mode to disk or Credential Manager; deletes any stale entry.
+/// Enable Full mode (Autopilot) in memory and persist the local-only consent in
+/// Windows Credential Manager (requires an unforgeable [`FullModeToken`]).
 pub fn store_full_mode_consent(_token: &FullModeToken) -> Result<(), ModeSwitchError> {
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
-        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
+    if !crate::config::credman::credman_disabled() {
+        crate::config::credman::write_raw(FULL_MODE_CRED_TARGET, "full")
+            .map_err(|e| ModeSwitchError::StorageFailed(e.to_string()))?;
     }
     IN_MEMORY_FULL_MODE.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
-/// Return Aries to Ask mode in memory and delete any stale stored value.
+/// Return Aries to Ask mode in memory and delete any stored Full-mode record.
 pub fn store_ask_mode() -> Result<(), ModeSwitchError> {
     IN_MEMORY_FULL_MODE.store(false, std::sync::atomic::Ordering::Release);
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
+    if !crate::config::credman::credman_disabled() {
         let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
     }
     Ok(())
 }
 
-/// Return true if a `WindowIdentity` belongs to Aries itself.
-pub fn is_own_window_identity(window: Option<&WindowIdentity>) -> bool {
+fn is_own_window_identity_with_parent(
+    window: Option<&WindowIdentity>,
+    parent_pid: Option<u32>,
+) -> bool {
     let Some(w) = window else {
         return false;
     };
     if w.process_id == Some(std::process::id()) {
+        return true;
+    }
+    if let (Some(pid), Some(parent)) = (w.process_id, parent_pid)
+        && pid == parent
+    {
         return true;
     }
     if let Some(app) = w.app.as_deref() {
@@ -319,7 +351,20 @@ pub fn is_own_window_identity(window: Option<&WindowIdentity>) -> bool {
             return true;
         }
     }
+    #[cfg(windows)]
+    {
+        crate::desktop::win32::is_own_window_id(&w.id)
+    }
+    #[cfg(not(windows))]
     false
+}
+
+/// Return true if a `WindowIdentity` belongs to Aries itself.
+pub fn is_own_window_identity(window: Option<&WindowIdentity>) -> bool {
+    let parent_pid = std::env::var(crate::overlay::bridge::PARENT_PID_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok());
+    is_own_window_identity_with_parent(window, parent_pid)
 }
 
 /// Return true if a `WindowInfo` belongs to Aries itself.
@@ -1136,6 +1181,7 @@ pub fn is_known_safe_click_label(label: &str) -> bool {
             | "scroll up"
             | "scroll down"
             | "copy"
+            | "select"
             | "select all"
             | "open"
             | "expand"
@@ -1189,17 +1235,23 @@ pub fn classify_update_risk(
     {
         return Some(cat);
     }
-    // Important labels were matched above. Also confirm unnamed or icon-only
-    // targets, which could be a send button. Other named buttons click freely.
-    if let Update::Ready(Action::Click {
-        target: super::Target::Query(q),
-        ..
-    }) = update
-        && !q.chars().any(char::is_alphanumeric)
-    {
-        return Some(RiskCategory::Sending);
-    }
-    None
+    // Only explicitly known safe text labels may bypass Ask review; unfamiliar
+    // query labels can be destructive in any language. Ordinary vision point/node
+    // clicks proceed in Preview/Ask mode once risky text, password-field, and
+    // own-window checks have already passed.
+    let click_risk = match update {
+        Update::Ready(Action::Click { target, .. }) => match target {
+            super::Target::Query(label) if !is_known_safe_click_label(label) => {
+                Some(RiskCategory::UnclassifiedAction)
+            }
+            super::Target::Query(_) | super::Target::Point(_) | super::Target::Node(_) => None,
+        },
+        Update::SemanticAction { intent, target, .. } if intent.eq_ignore_ascii_case("click") => {
+            (!is_known_safe_click_label(target)).then_some(RiskCategory::UnclassifiedAction)
+        }
+        _ => None,
+    };
+    click_risk
 }
 
 /// The single authoritative permission gate evaluated before every action from
@@ -1325,7 +1377,7 @@ mod tests {
             });
             assert_eq!(
                 evaluate_permission_gate(PermissionMode::Ask, &click, None, false),
-                GateDecision::Confirm(RiskCategory::Sending),
+                GateDecision::Confirm(RiskCategory::UnclassifiedAction),
                 "icon target {icon:?} should require confirmation"
             );
         }
@@ -1348,7 +1400,7 @@ mod tests {
             );
         }
         // Ordinary named buttons stay friction-free in Ask mode.
-        for safe in ["Cancel", "Back", "Search", "File", "Select", "MysteryWidget"] {
+        for safe in ["Cancel", "Back", "Search", "File", "Select"] {
             let click = Update::Ready(Action::Click {
                 target: Target::Query(safe.into()),
                 button: MouseButton::Left,
@@ -1360,6 +1412,62 @@ mod tests {
                 "ordinary label {safe:?} should be allowed without prompt"
             );
         }
+    }
+
+    #[test]
+    fn unknown_click_labels_need_explicit_confirmation_in_ask_mode() {
+        for label in ["MysteryWidget", "حذف", "🤖"] {
+            let click = Update::Ready(Action::Click {
+                target: Target::Query(label.into()),
+                button: MouseButton::Left,
+                count: 1,
+            });
+            assert!(
+                matches!(
+                    evaluate_permission_gate(PermissionMode::Ask, &click, None, false),
+                    GateDecision::Confirm(_)
+                ),
+                "unknown click target {label:?} must not be allowed implicitly"
+            );
+            assert!(
+                matches!(
+                    evaluate_ask_action(
+                        PermissionMode::Ask,
+                        &click,
+                        None,
+                        None,
+                        Some(label),
+                        false
+                    ),
+                    Ok(AskAction::ConfirmYesNo(_))
+                ),
+                "unknown click target {label:?} must require an explicit Yes"
+            );
+            let semantic_click = Update::SemanticAction {
+                intent: "click".into(),
+                target: label.into(),
+                expected_effect: "activate target".into(),
+            };
+            assert!(matches!(
+                evaluate_permission_gate(PermissionMode::Ask, &semantic_click, None, false),
+                GateDecision::Confirm(RiskCategory::UnclassifiedAction)
+            ));
+        }
+
+        let point_click = Update::Ready(Action::Click {
+            target: Target::Point(crate::desktop::NormPoint { x: 0.5, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        });
+        assert_eq!(
+            evaluate_permission_gate(PermissionMode::Ask, &point_click, None, false),
+            GateDecision::Allow,
+            "ordinary coordinate clicks proceed in Preview/Ask mode when no risky rule matches"
+        );
+        assert_eq!(
+            evaluate_ask_action(PermissionMode::Ask, &point_click, None, None, None, false),
+            Ok(AskAction::Allow)
+        );
     }
 
     #[test]
@@ -1683,5 +1791,39 @@ mod tests {
             evaluate_ask_action(PermissionMode::Full, &pipe, None, None, None, false),
             Err(HardBlockReason::DownloadPipedToShell)
         );
+    }
+
+    #[test]
+    fn is_own_window_identity_checks_self_parent_pid_and_app_name() {
+        let foreign = WindowIdentity {
+            id: "0x1".into(),
+            app: Some("notepad.exe".into()),
+            process_id: Some(4_000_009),
+            lifetime: None,
+        };
+        assert!(!is_own_window_identity(None));
+        assert!(!is_own_window_identity(Some(&foreign)));
+
+        let own_pid = WindowIdentity {
+            process_id: Some(std::process::id()),
+            ..foreign.clone()
+        };
+        assert!(is_own_window_identity(Some(&own_pid)));
+
+        let own_app = WindowIdentity {
+            app: Some("aries.exe".into()),
+            ..foreign.clone()
+        };
+        assert!(is_own_window_identity(Some(&own_app)));
+
+        let parent = WindowIdentity {
+            process_id: Some(4_000_011),
+            ..foreign
+        };
+        assert!(!is_own_window_identity_with_parent(Some(&parent), None));
+        assert!(is_own_window_identity_with_parent(
+            Some(&parent),
+            Some(4_000_011)
+        ));
     }
 }

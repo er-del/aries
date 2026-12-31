@@ -1,17 +1,21 @@
-//! Safe ChatGPT / Codex CLI login detection (adapted from Freefall's `ChatGPTPlanOption.swift`).
+//! Safe ChatGPT / Codex CLI login detection & sign-in (adapted from Freefall's `ChatGPTPlanOption.swift`).
 //!
-//! Only runs `codex login status` with a short timeout and drops the raw text immediately.
-//! NEVER opens, parses, or logs any Codex credential file or token.
+//! Only runs `codex --version`, `codex login status`, and `codex login`, dropping raw output
+//! immediately. NEVER opens, parses, or logs any Codex credential file (`auth.json`) or token.
 //!
 //! Adapted from Freefall (MIT License, Copyright (c) 2026 Freefall contributors).
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-6-luna";
+pub const CODEX_NOT_INSTALLED_MSG: &str = "Codex is not installed. Install it, then try again.";
+
+/// Branded offline sign-in confirmation page (logo from `assets/aries.ico.svg` inlined).
+pub const AUTH_SUCCESS_HTML: &str = include_str!("../../assets/auth_success.html");
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -38,12 +42,33 @@ impl CodexStatus {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Unchecked => "Not checked yet",
-            Self::Missing => "Codex CLI not installed on this PC",
-            Self::SignedIn => "Signed in with your ChatGPT plan (no API key needed)",
-            Self::ApiKeyOnly => "Codex is using an API key, not a ChatGPT sign-in",
+            Self::Missing => CODEX_NOT_INSTALLED_MSG,
+            Self::SignedIn => "Signed in with CodexOAuth (no API key needed)",
+            Self::ApiKeyOnly => "Codex is using an API key, not a CodexOAuth sign-in",
             Self::SignedOut => "Codex CLI found, not signed in yet",
             Self::Unknown => "Could not check Codex sign-in status",
         }
+    }
+}
+
+/// Outcome of the full `codex --version` -> `codex login status` -> `codex login` -> re-check flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodexCliSignInOutcome {
+    /// `codex login status` reported already signed in; do NOT open the success page.
+    AlreadySignedIn,
+    /// `codex login` ran and subsequent `codex login status` succeeded; open the success page.
+    SignedInNow,
+    /// Codex CLI was not found or `codex --version` failed.
+    NotInstalled,
+    /// User cancelled while waiting for `codex login`.
+    Cancelled,
+    /// Login or verification failed (message never contains tokens or raw CLI output).
+    Failed(String),
+}
+
+impl CodexCliSignInOutcome {
+    pub fn should_open_success_page(&self) -> bool {
+        matches!(self, Self::SignedInNow)
     }
 }
 
@@ -62,15 +87,27 @@ pub fn classify_login_status(exit_ok: bool, output: &str) -> CodexStatus {
     CodexStatus::Unknown
 }
 
-/// Locate the `codex` CLI executable on `PATH` (supports `.exe`, `.cmd`, `.bat`, `.ps1` on Windows).
+/// Locate the `codex` CLI executable on `PATH` (and `%APPDATA%\npm` on Windows).
+/// Supports npm-installed `codex.cmd` as well as `codex.exe`, `codex.bat`, `codex.ps1`, and `codex`.
 pub fn find_codex_binary() -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let npm_dir = PathBuf::from(appdata).join("npm");
+        if !dirs.contains(&npm_dir) {
+            dirs.push(npm_dir);
+        }
+    }
+
     #[cfg(windows)]
     let candidates = ["codex.exe", "codex.cmd", "codex.bat", "codex.ps1", "codex"];
     #[cfg(not(windows))]
     let candidates = ["codex"];
 
-    for dir in std::env::split_paths(&path_var) {
+    for dir in dirs {
         for name in candidates {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -81,7 +118,7 @@ pub fn find_codex_binary() -> Option<PathBuf> {
     None
 }
 
-fn build_codex_command(bin: &PathBuf, args: &[&str]) -> Command {
+fn build_codex_command(bin: &Path, args: &[&str]) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -116,12 +153,47 @@ fn build_codex_command(bin: &PathBuf, args: &[&str]) -> Command {
     }
 }
 
-/// Check Codex CLI status without reading any credential files.
-pub fn check_codex_status() -> CodexStatus {
-    let Some(bin) = find_codex_binary() else {
-        return CodexStatus::Missing;
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+    is_cancelled: &impl Fn() -> bool,
+) -> Option<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.success()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(false);
+            }
+        }
+    }
+}
+
+/// Verify Codex CLI is runnable via `codex --version` (drops stdout/stderr immediately).
+fn check_codex_version(bin: &Path) -> bool {
+    let Ok(child) = build_codex_command(bin, &["--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
     };
-    let mut child = match build_codex_command(&bin, &["login", "status"])
+    matches!(wait_with_timeout(child, Duration::from_secs(6), &|| false), Some(true))
+}
+
+fn check_codex_status_with_bin(bin: &Path) -> CodexStatus {
+    let mut child = match build_codex_command(bin, &["login", "status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -155,19 +227,80 @@ pub fn check_codex_status() -> CodexStatus {
     classify_login_status(output.status.success(), &combined)
 }
 
-/// Spawn `codex login` so Codex opens the user's browser for ChatGPT sign-in.
-/// Returns immediately with a status message; Aries never sees any token.
-pub fn launch_codex_login() -> Result<String, String> {
+/// Check Codex CLI status without reading any credential files.
+pub fn check_codex_status() -> CodexStatus {
     let Some(bin) = find_codex_binary() else {
-        return Err("Codex CLI is not installed. Install it first, then try again.".into());
+        return CodexStatus::Missing;
     };
-    build_codex_command(&bin, &["login"])
+    check_codex_status_with_bin(&bin)
+}
+
+/// Full blocking Codex CLI sign-in flow (must be called off the UI thread):
+/// 1. Verify Codex is installed (`codex --version`).
+/// 2. Run `codex login status`. If already signed in, return `AlreadySignedIn`.
+/// 3. Run `codex login` (opens the browser) and wait for completion or cancellation.
+/// 4. Re-run `codex login status`. Only if signed in, return `SignedInNow`.
+pub fn run_codex_cli_sign_in(
+    on_progress: impl Fn(&str),
+    is_cancelled: impl Fn() -> bool,
+) -> CodexCliSignInOutcome {
+    on_progress("Checking Codex installation…");
+    let Some(bin) = find_codex_binary() else {
+        return CodexCliSignInOutcome::NotInstalled;
+    };
+    if !check_codex_version(&bin) {
+        return CodexCliSignInOutcome::NotInstalled;
+    }
+
+    on_progress("Checking Codex sign-in status…");
+    let initial = check_codex_status_with_bin(&bin);
+    if initial == CodexStatus::SignedIn {
+        return CodexCliSignInOutcome::AlreadySignedIn;
+    }
+
+    if is_cancelled() {
+        return CodexCliSignInOutcome::Cancelled;
+    }
+
+    on_progress("Opening browser via Codex CLI… Complete sign-in there, then return here.");
+    let child = match build_codex_command(&bin, &["login"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Could not start codex login: {e}"))?;
-    Ok("Browser sign-in started via Codex CLI. Click Check again once finished.".into())
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return CodexCliSignInOutcome::Failed(format!("Could not start codex login: {e}"));
+        }
+    };
+
+    match wait_with_timeout(child, Duration::from_secs(300), &is_cancelled) {
+        None => return CodexCliSignInOutcome::Cancelled,
+        Some(false) => {
+            return CodexCliSignInOutcome::Failed(
+                "Codex sign-in did not complete. Please try again.".into(),
+            );
+        }
+        Some(true) => {}
+    }
+
+    on_progress("Verifying Codex sign-in status…");
+    match check_codex_status_with_bin(&bin) {
+        CodexStatus::SignedIn => CodexCliSignInOutcome::SignedInNow,
+        status => CodexCliSignInOutcome::Failed(format!(
+            "Codex sign-in did not finish ({}). Please try again.",
+            status.summary()
+        )),
+    }
+}
+
+/// Write the embedded branded sign-in success HTML page to the temp folder.
+pub fn write_auth_success_page() -> Result<PathBuf, String> {
+    let path = std::env::temp_dir().join("aries_auth_success.html");
+    std::fs::write(&path, AUTH_SUCCESS_HTML)
+        .map_err(|e| format!("Could not write sign-in success page: {e}"))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -192,5 +325,23 @@ mod tests {
             classify_login_status(true, "unexpected text"),
             CodexStatus::Unknown
         );
+    }
+
+    #[test]
+    fn success_page_only_opens_after_fresh_login() {
+        assert!(CodexCliSignInOutcome::SignedInNow.should_open_success_page());
+        assert!(!CodexCliSignInOutcome::AlreadySignedIn.should_open_success_page());
+        assert!(!CodexCliSignInOutcome::NotInstalled.should_open_success_page());
+        assert!(!CodexCliSignInOutcome::Cancelled.should_open_success_page());
+        assert!(!CodexCliSignInOutcome::Failed("err".into()).should_open_success_page());
+    }
+
+    #[test]
+    fn embedded_auth_success_html_has_inlined_svg_logo() {
+        assert!(!AUTH_SUCCESS_HTML.contains("{{LOGO}}"));
+        assert!(AUTH_SUCCESS_HTML.contains("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        let path = write_auth_success_page().expect("write temp auth success page");
+        let content = std::fs::read_to_string(&path).expect("read temp auth success page");
+        assert!(content.contains("Aries is now connected through CodexOAuth."));
     }
 }

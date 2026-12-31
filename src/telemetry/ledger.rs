@@ -250,13 +250,50 @@ impl JsonlLedger {
             date(r.timestamp_ms / DAY_MS) == day
         })
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_pointer_accuracy(
+        &self,
+        record: &crate::models::motor::telemetry::PointerAccuracyRecord,
+    ) -> io::Result<()> {
+        let safe = record.sanitized();
+        self.append("pointer_accuracy", safe.timestamp_ms, &safe)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pointer_accuracy_records(
+        &self,
+        days: usize,
+    ) -> io::Result<Vec<crate::models::motor::telemetry::PointerAccuracyRecord>> {
+        self.read(
+            "pointer_accuracy",
+            days,
+            |r: &crate::models::motor::telemetry::PointerAccuracyRecord, day| {
+                date(r.timestamp_ms / DAY_MS) == day
+            },
+        )
+    }
 }
 
 impl TelemetrySink for JsonlLedger {
     fn record(&self, event: TelemetryEvent) -> io::Result<()> {
+        let debug_console = cfg!(debug_assertions)
+            || std::env::var_os("ARIES_DEBUG_CONSOLE").is_some_and(|v| v == "1");
         match event {
             TelemetryEvent::Usage(r) if valid_usage(&r) => {
-                self.append("usage", r.timestamp_ms, &r.with_totals())
+                let r = r.with_totals();
+                if debug_console {
+                    let cost = match r.micro_usd {
+                        Some(mu) => format!("${:.5}", mu as f64 / 1_000_000.0),
+                        None => "n/a".to_string(),
+                    };
+                    eprintln!(
+                        "[TOKENS] role={} provider={} model={} in={} (cached={}) out={} imgs={} retries={} cost={}",
+                        r.role, r.provider, r.model, r.input_tokens, r.cached_tokens,
+                        r.output_tokens, r.images_sent, r.retries, cost
+                    );
+                }
+                self.append("usage", r.timestamp_ms, &r)
             }
             TelemetryEvent::Usage(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -264,8 +301,66 @@ impl TelemetrySink for JsonlLedger {
             )),
             // HistoryPoint and HistorySteps enforce bounds and ordering on
             // construction and deserialization. Neither exposes mutable data.
-            TelemetryEvent::History(r) => self.append("history", r.timestamp_ms, &r),
-            TelemetryEvent::Action(r) => self.append("action_log", r.timestamp_ms, &r),
+            TelemetryEvent::History(r) => {
+                if debug_console {
+                    eprintln!(
+                        "[TIMING] state={:?} elapsed={}ms steps={}",
+                        r.state,
+                        r.elapsed_ms,
+                        r.steps.steps().len()
+                    );
+                }
+                self.append("history", r.timestamp_ms, &r)
+            }
+            TelemetryEvent::Action(r) => {
+                if debug_console {
+                    let reason = r
+                        .reason
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!(" | reason={s}"))
+                        .unwrap_or_default();
+                    eprintln!(
+                        "[ACTION] {:?} ({:?}) {} {} -> {:?}{}",
+                        r.source, r.permission_mode, r.action_kind, r.target_summary, r.outcome, reason
+                    );
+                }
+                self.append("action_log", r.timestamp_ms, &r)
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::motor::telemetry::{
+        GroundingMethod, PointerAccuracyRecord, TargetHitOutcome,
+    };
+
+    #[test]
+    fn pointer_accuracy_round_trips_and_sanitizes_before_write() {
+        let dir = std::env::temp_dir().join(format!("aries-ptr-acc-test-{}", Uuid::new_v4()));
+        let ledger = JsonlLedger::new(dir.clone()).expect("create temp ledger");
+        let rec = PointerAccuracyRecord {
+            timestamp_ms: super::super::action_log::now_unix_ms(),
+            sequence: 7,
+            observation_id: Some(99),
+            method: GroundingMethod::Query,
+            target_summary: "token sk-1234567890abcdef".into(),
+            target_bounds: None,
+            outcome: TargetHitOutcome::Unverified,
+            pixel_error_px: Some(f32::NAN),
+            sensitive_redacted: false,
+        };
+        ledger.record_pointer_accuracy(&rec).expect("append record");
+        let rows = ledger.pointer_accuracy_records(1).expect("read records");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].sensitive_redacted);
+        assert!(!rows[0].target_summary.contains("sk-1234567890abcdef"));
+        assert_eq!(rows[0].pixel_error_px, None);
+        assert_eq!(rows[0].observation_id, Some(99));
+        assert_eq!(rows[0].outcome, TargetHitOutcome::Unverified);
     }
 }

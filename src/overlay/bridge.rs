@@ -122,11 +122,6 @@ pub fn is_pipe_broken() -> bool {
     PIPE_BROKEN.load(Ordering::Acquire)
 }
 
-#[cfg(test)]
-pub fn reset_pipe_broken_for_test() {
-    PIPE_BROKEN.store(false, Ordering::Release);
-}
-
 /// Count of malformed `__ARIES_IPC__ ` lines seen by [`parse_event_line_tracked`].
 pub fn malformed_event_count() -> u64 {
     MALFORMED_EVENTS.load(Ordering::Relaxed)

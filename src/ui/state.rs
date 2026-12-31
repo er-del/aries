@@ -21,21 +21,28 @@ pub enum MicState {
     #[default]
     Off,
     Listening,
+    Transcribing,
     Thinking,
     Asking,
+    Speaking,
     Done,
+    Error,
 }
 
 impl MicState {
     /// Exact RGB color token for each state:
-    /// grey (Off), blue (Listening), violet (Thinking), amber (Asking), green (Done).
+    /// grey (Off), blue (Listening), cyan (Transcribing), violet (Thinking),
+    /// amber (Asking), cyan-blue (Speaking), green (Done), red (Error).
     pub const fn color_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Off => (0x6B, 0x72, 0x80),       // grey
-            Self::Listening => (0x24, 0x7B, 0xCB), // blue
-            Self::Thinking => (0x7C, 0x3A, 0xED),  // violet
-            Self::Asking => (0xD9, 0x77, 0x06),    // amber
-            Self::Done => (0x16, 0xA3, 0x4A),      // green
+            Self::Off => (0x6B, 0x72, 0x80),          // grey
+            Self::Listening => (0x24, 0x7B, 0xCB),    // blue
+            Self::Transcribing => (0x06, 0xB6, 0xD4), // cyan
+            Self::Thinking => (0x7C, 0x3A, 0xED),     // violet
+            Self::Asking => (0xD9, 0x77, 0x06),       // amber
+            Self::Speaking => (0x0E, 0xA5, 0xE9),     // cyan-blue
+            Self::Done => (0x16, 0xA3, 0x4A),         // green
+            Self::Error => (0xEF, 0x44, 0x44),        // red
         }
     }
 
@@ -43,9 +50,12 @@ impl MicState {
         match self {
             Self::Off => "#6B7280",
             Self::Listening => "#247BCB",
+            Self::Transcribing => "#06B6D4",
             Self::Thinking => "#7C3AED",
             Self::Asking => "#D97706",
+            Self::Speaking => "#0EA5E9",
             Self::Done => "#16A34A",
+            Self::Error => "#EF4444",
         }
     }
 
@@ -53,14 +63,25 @@ impl MicState {
         match self {
             Self::Off => "Off",
             Self::Listening => "Listening",
+            Self::Transcribing => "Transcribing",
             Self::Thinking => "Thinking",
             Self::Asking => "Asking",
+            Self::Speaking => "Speaking",
             Self::Done => "Done",
+            Self::Error => "Error",
         }
     }
 
     pub const fn is_active(self) -> bool {
-        !matches!(self, Self::Off | Self::Done)
+        !matches!(self, Self::Off | Self::Done | Self::Error)
+    }
+
+    /// True while the pill bar should animate the live 60 Hz waveform strip.
+    pub const fn is_wave_active(self) -> bool {
+        matches!(
+            self,
+            Self::Listening | Self::Transcribing | Self::Thinking | Self::Speaking
+        )
     }
 
     const fn as_u8(self) -> u8 {
@@ -70,6 +91,9 @@ impl MicState {
             Self::Thinking => 2,
             Self::Asking => 3,
             Self::Done => 4,
+            Self::Transcribing => 5,
+            Self::Speaking => 6,
+            Self::Error => 7,
         }
     }
 
@@ -79,6 +103,9 @@ impl MicState {
             2 => Self::Thinking,
             3 => Self::Asking,
             4 => Self::Done,
+            5 => Self::Transcribing,
+            6 => Self::Speaking,
+            7 => Self::Error,
             _ => Self::Off,
         }
     }
@@ -159,7 +186,7 @@ pub struct UiPreferences {
     pub active_provider: Option<String>,
     #[serde(default)]
     pub active_model: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_custom_instructions")]
     pub custom_instructions: String,
     #[serde(default)]
     pub cursor_speed: CursorSpeed,
@@ -208,6 +235,9 @@ pub struct UiPreferences {
     // --- Freefall-inspired main menu settings (all backward-compatible) ---
     /// Preferred mode displayed in the 4-way mode bar ("dry-run" | "background" | "drive" | "guide").
     /// Note: "drive" still requires explicit Full mode authorization via physical click gate.
+    /// Background sub-option (mainly for Preview): act without taking over the screen.
+    #[serde(default)]
+    pub background_mode: bool,
     #[serde(default = "default_execution_style")]
     pub execution_style: String,
     /// Action pacing ("careful" | "balanced" | "fast").
@@ -293,6 +323,13 @@ pub struct UiPreferences {
     pub live_mode: bool,
 }
 
+/// Default concise assistant instructions so Aries spends tokens on work, not narration.
+pub const DEFAULT_CONCISE_INSTRUCTIONS: &str = "Reply in as few words as possible (1 short line). Spend tokens on doing the work, not explaining it. Give detailed answers only when asked. Names like 'Smart' can be Chrome/Edge browser profiles, not just apps.";
+
+fn default_custom_instructions() -> String {
+    DEFAULT_CONCISE_INSTRUCTIONS.to_string()
+}
+
 fn default_execution_style() -> String {
     "dry-run".into()
 }
@@ -335,7 +372,7 @@ impl Default for UiPreferences {
             hosted_screenshot_consent: None,
             active_provider: None,
             active_model: None,
-            custom_instructions: String::new(),
+            custom_instructions: default_custom_instructions(),
             cursor_speed: CursorSpeed::default(),
             cursor_motion_trails: true,
             action_timer_enabled: true,
@@ -351,6 +388,7 @@ impl Default for UiPreferences {
             remembers_conversation: true,
             keep_listening_secs: default_keep_listening_secs(),
             blocked_apps: Vec::new(),
+            background_mode: false,
             execution_style: default_execution_style(),
             speed_mode: default_speed_mode(),
             show_buddy: true,
@@ -486,10 +524,98 @@ impl UiPreferences {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut prefs: Self = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.normalize_selection();
+        prefs
+    }
+
+    /// Enforce single-model global selection invariants (safe for legacy `ui_state.json`):
+    /// - Empty/whitespace `active_provider` or `active_model` become `None`.
+    /// - Orphan `active_model` with no `active_provider` is cleared.
+    /// - Stale `use_chatgpt_plan = true` is cleared whenever `active_provider != Some("chatgpt")`.
+    /// - Never auto-defaults `None` to ChatGPT, Gemini, or any other provider.
+    pub fn normalize_selection(&mut self) {
+        self.active_provider = self
+            .active_provider
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.active_model = self
+            .active_model
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.active_provider.is_none() {
+            self.active_model = None;
+            self.use_chatgpt_plan = false;
+        } else if self.active_provider.as_deref() != Some("chatgpt") {
+            self.use_chatgpt_plan = false;
+        }
+    }
+
+    /// Returns the single globally active `(provider_id, model_id)` pair, or `None` if deselected.
+    pub fn active_selection(&self) -> Option<(&str, &str)> {
+        let p = self.active_provider.as_deref()?.trim();
+        let m = self.active_model.as_deref()?.trim();
+        if p.is_empty() || m.is_empty() {
+            None
+        } else {
+            Some((p, m))
+        }
+    }
+
+    /// True only when both an active provider and an active model are selected.
+    pub fn has_active_model(&self) -> bool {
+        self.active_selection().is_some()
+    }
+
+    /// True only when `provider_id` owns the single globally active model selection.
+    pub fn is_provider_active(&self, provider_id: &str) -> bool {
+        self.active_selection()
+            .is_some_and(|(p, _)| p == provider_id.trim())
+    }
+
+    /// True only when `(provider_id, model_id)` is the single globally active selection.
+    pub fn is_model_selected(&self, provider_id: &str, model_id: &str) -> bool {
+        self.active_selection()
+            .is_some_and(|(p, m)| p == provider_id.trim() && m == model_id.trim())
+    }
+
+    /// Set the single globally active model across all providers.
+    /// Empty provider or model clears selection and returns `false`.
+    pub fn select_model(&mut self, provider_id: &str, model_id: &str) -> bool {
+        let p = provider_id.trim();
+        let m = model_id.trim();
+        if p.is_empty() || m.is_empty() {
+            self.clear_selection();
+            return false;
+        }
+        self.active_provider = Some(p.to_string());
+        self.active_model = Some(m.to_string());
+        self.use_chatgpt_plan = p == "chatgpt";
+        true
+    }
+
+    /// Toggle `(provider_id, model_id)`:
+    /// - If already selected globally, deselects to `None` and returns `false`.
+    /// - Otherwise switches global selection to `(provider_id, model_id)` and returns `true`.
+    pub fn toggle_model(&mut self, provider_id: &str, model_id: &str) -> bool {
+        if self.is_model_selected(provider_id, model_id) {
+            self.clear_selection();
+            false
+        } else {
+            self.select_model(provider_id, model_id)
+        }
+    }
+
+    /// Clear any active provider/model selection and stale legacy ChatGPT plan flag.
+    pub fn clear_selection(&mut self) {
+        self.active_provider = None;
+        self.active_model = None;
+        self.use_chatgpt_plan = false;
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
@@ -567,7 +693,7 @@ impl Default for SurfaceController {
             prompt_text: String::new(),
             status_title: "Ready".into(),
             status_detail: String::new(),
-            model_label: "Gemini".into(),
+            model_label: String::new(),
             model_is_local: false,
             prefs: UiPreferences::default(),
             recents: Vec::new(),
@@ -914,9 +1040,12 @@ mod tests {
     fn mic_state_maps_exact_color_tokens_and_shares_single_source() {
         assert_eq!(MicState::Off.color_hex(), "#6B7280");
         assert_eq!(MicState::Listening.color_hex(), "#247BCB");
+        assert_eq!(MicState::Transcribing.color_hex(), "#06B6D4");
         assert_eq!(MicState::Thinking.color_hex(), "#7C3AED");
         assert_eq!(MicState::Asking.color_hex(), "#D97706");
+        assert_eq!(MicState::Speaking.color_hex(), "#0EA5E9");
         assert_eq!(MicState::Done.color_hex(), "#16A34A");
+        assert_eq!(MicState::Error.color_hex(), "#EF4444");
 
         let shared = SharedMicState::new(MicState::Off);
         let orb_view = shared.clone();
@@ -926,23 +1055,128 @@ mod tests {
         orb_view.set(MicState::Listening);
         assert_eq!(pill_view.get(), MicState::Listening);
         assert_eq!(main_view.get(), MicState::Listening);
+        assert!(MicState::Listening.is_wave_active());
+
+        pill_view.set(MicState::Transcribing);
+        assert_eq!(orb_view.get(), MicState::Transcribing);
+        assert!(MicState::Transcribing.is_wave_active());
 
         pill_view.set(MicState::Thinking);
         assert_eq!(orb_view.get(), MicState::Thinking);
         assert_eq!(main_view.get(), MicState::Thinking);
+        assert!(MicState::Thinking.is_wave_active());
 
         main_view.set(MicState::Asking);
         assert_eq!(orb_view.get(), MicState::Asking);
         assert_eq!(pill_view.get(), MicState::Asking);
+        assert!(!MicState::Asking.is_wave_active());
+
+        orb_view.set(MicState::Speaking);
+        assert_eq!(main_view.get(), MicState::Speaking);
+        assert!(MicState::Speaking.is_wave_active());
 
         orb_view.set(MicState::Done);
         assert_eq!(pill_view.get(), MicState::Done);
         assert!(!MicState::Done.is_active());
+        assert!(!MicState::Done.is_wave_active());
+
+        main_view.set(MicState::Error);
+        assert_eq!(orb_view.get(), MicState::Error);
+        assert!(!MicState::Error.is_active());
+        assert!(!MicState::Error.is_wave_active());
     }
 
     #[test]
     fn ui_preferences_defaults_silence_duration_to_600ms() {
         assert_eq!(UiPreferences::default().silence_duration_ms, 600);
+    }
+
+    #[test]
+    fn model_selection_enforces_single_global_choice_toggle_deselect_and_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui_state.json");
+
+        // Fresh default has no model selected and never defaults to ChatGPT or Gemini.
+        let mut prefs = UiPreferences::default();
+        assert!(!prefs.has_active_model());
+        assert_eq!(prefs.active_selection(), None);
+        assert!(!prefs.use_chatgpt_plan);
+
+        // Select Gemini -> active globally, ChatGPT plan false.
+        assert!(prefs.toggle_model("gemini", "gemini-3.5-flash-lite"));
+        assert_eq!(
+            prefs.active_selection(),
+            Some(("gemini", "gemini-3.5-flash-lite"))
+        );
+        assert!(prefs.is_provider_active("gemini"));
+        assert!(!prefs.is_provider_active("chatgpt"));
+        assert!(!prefs.use_chatgpt_plan);
+
+        // Switch to ChatGPT -> replaces Gemini globally, sets use_chatgpt_plan true.
+        assert!(prefs.toggle_model("chatgpt", "gpt-6-luna"));
+        assert_eq!(prefs.active_selection(), Some(("chatgpt", "gpt-6-luna")));
+        assert!(!prefs.is_provider_active("gemini"));
+        assert!(prefs.is_provider_active("chatgpt"));
+        assert!(prefs.use_chatgpt_plan);
+
+        // Switch to OpenAI -> replaces ChatGPT globally and clears use_chatgpt_plan.
+        assert!(prefs.toggle_model("openai", "gpt-4.1"));
+        assert_eq!(prefs.active_selection(), Some(("openai", "gpt-4.1")));
+        assert!(!prefs.is_provider_active("chatgpt"));
+        assert!(!prefs.use_chatgpt_plan);
+        prefs.save_to(&path).unwrap();
+        let reloaded = UiPreferences::load_from(&path);
+        assert_eq!(reloaded.active_selection(), Some(("openai", "gpt-4.1")));
+        assert!(!reloaded.use_chatgpt_plan);
+
+        // Clicking currently selected model again deselects it -> None, persisted across restart.
+        assert!(!prefs.toggle_model("openai", "gpt-4.1"));
+        assert_eq!(prefs.active_selection(), None);
+        assert!(!prefs.has_active_model());
+        assert!(!prefs.use_chatgpt_plan);
+        prefs.save_to(&path).unwrap();
+        let reloaded_none = UiPreferences::load_from(&path);
+        assert_eq!(reloaded_none.active_provider, None);
+        assert_eq!(reloaded_none.active_model, None);
+        assert!(!reloaded_none.use_chatgpt_plan);
+        assert!(!reloaded_none.has_active_model());
+    }
+
+    #[test]
+    fn load_from_normalizes_legacy_stale_chatgpt_flag_and_orphan_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui_state.json");
+
+        // Exact bug shape observed in real ui_state.json: gemini_live + use_chatgpt_plan=true.
+        std::fs::write(
+            &path,
+            r#"{"orb_x":null,"orb_y":null,"active_provider":"gemini_live","active_model":"gemini-live-1","use_chatgpt_plan":true}"#,
+        )
+        .unwrap();
+        let p = UiPreferences::load_from(&path);
+        assert_eq!(p.active_selection(), Some(("gemini_live", "gemini-live-1")));
+        assert!(
+            !p.use_chatgpt_plan,
+            "stale use_chatgpt_plan must be cleared when another provider is active"
+        );
+
+        // No active_provider but stale active_model and use_chatgpt_plan=true -> all cleared.
+        std::fs::write(
+            &path,
+            r#"{"orb_x":null,"orb_y":null,"active_provider":"   ","active_model":"gpt-6-luna","use_chatgpt_plan":true}"#,
+        )
+        .unwrap();
+        let p2 = UiPreferences::load_from(&path);
+        assert_eq!(p2.active_provider, None);
+        assert_eq!(p2.active_model, None);
+        assert!(!p2.use_chatgpt_plan);
+
+        // Select empty string clears cleanly.
+        let mut p3 = UiPreferences::default();
+        assert!(p3.select_model("chatgpt", "gpt-6-luna"));
+        assert!(!p3.select_model("chatgpt", "  "));
+        assert_eq!(p3.active_selection(), None);
+        assert!(!p3.use_chatgpt_plan);
     }
 }
 

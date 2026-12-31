@@ -75,7 +75,6 @@ pub(in crate::models) const HIGH_RES_JPEG_QUALITY: u8 = 80;
 
 const DEFAULT_JPEG_QUALITY: u8 = 88;
 const STANDARD_FILTER_MAX_QUALITY: u8 = 70;
-const REALTIME_MIN_EDGE: u32 = 1440;
 const REALTIME_MAX_BYTES: usize = 384 * 1024;
 const IMAGE_PATCH_SIZE: u32 = 28;
 
@@ -212,11 +211,11 @@ pub(in crate::models) async fn realtime_jpeg(
     frame: Arc<RgbaImage>,
     limit: u32,
 ) -> Result<String, ModelError> {
-    // Allow sharper desktop screenshots so small buttons/tabs stay legible
+    // Honor the caller-supplied maximum edge (default or explicit override)
     // while keeping payloads compact enough for Live WebSocket sessions.
     encode(
         frame,
-        limit.max(REALTIME_MIN_EDGE),
+        limit,
         REALTIME_MAX_BYTES,
         DEFAULT_JPEG_QUALITY,
         filter_for_quality(DEFAULT_JPEG_QUALITY),

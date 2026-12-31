@@ -152,6 +152,12 @@ impl LoopTracker {
         self.consecutive_failures
     }
 
+    /// Count a guard rejection (such as a replan check) toward the consecutive
+    /// halt budget without inserting a synthetic entry into `failed_pairs`.
+    pub fn record_guard_rejection(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+
     pub fn record_step(
         &mut self,
         state: StateFingerprint,
@@ -215,14 +221,9 @@ impl LoopTracker {
             ));
         }
 
-        // 4. General consecutive failure escalation hint.
-        if self.consecutive_failures >= STUCK_HINT_AFTER {
-            return LoopDecision::RetryWithHint(format!(
-                "The last {} tries failed. Only continue with a clearly different step, or stop and explain what is in the way.",
-                self.consecutive_failures
-            ));
-        }
-
+        // 4. Do not block genuinely distinct actions after STUCK_HINT_AFTER;
+        //    only exact repeats, stagnant cycles, and STUCK_HALT_AFTER block.
+        //    (Previously blocked all steps unconditionally, stalling even Autopilot.)
         LoopDecision::Proceed
     }
 
@@ -239,6 +240,14 @@ impl LoopTracker {
                     && (!recent[idx].screen_changed || recent[idx].failed)
             });
             if !same_win_and_stagnant {
+                continue;
+            }
+            // Require at least two distinct actions inside the period so plain
+            // identical repeats stay classified as 1-step repeats (RepeatGuard)
+            // rather than synthetic 2- or 3-step cycles.
+            let non_trivial =
+                (1..period).any(|i| recent[len - 1 - i].action_sig != recent[len - 1].action_sig);
+            if !non_trivial {
                 continue;
             }
             // Check if the candidate action repeats the action `period` steps earlier
@@ -334,5 +343,49 @@ mod tests {
             assert_eq!(tracker.check_before_step(&st, &upd), LoopDecision::Proceed);
             tracker.record_step(st.clone(), &upd, false, true);
         }
+    }
+
+    #[test]
+    fn identical_successful_repeats_defer_to_repeat_guard() {
+        let mut tracker = LoopTracker::default();
+        let st = win("Notepad", 1);
+        let a = click(0.25, 0.50);
+        for _ in 0..3 {
+            tracker.record_step(st.clone(), &a, false, false);
+        }
+        assert_eq!(tracker.check_before_step(&st, &a), LoopDecision::Proceed);
+    }
+
+    #[test]
+    fn allows_different_action_after_two_failures_until_halt() {
+        let mut tracker = LoopTracker::default();
+        let st = win("Chrome", 1);
+        tracker.record_step(st.clone(), &click(0.1, 0.1), true, false);
+        tracker.record_step(st.clone(), &click(0.2, 0.2), true, false);
+        assert_eq!(
+            tracker.check_before_step(&st, &click(0.8, 0.8)),
+            LoopDecision::Proceed
+        );
+        assert!(matches!(
+            tracker.check_before_step(&st, &click(0.1, 0.1)),
+            LoopDecision::RetryWithHint(_)
+        ));
+    }
+
+    #[test]
+    fn guard_rejections_escalate_to_halt_without_poisoning_failed_pairs() {
+        let mut tracker = LoopTracker::default();
+        let st = win("App", 1);
+        let a = click(0.4, 0.4);
+        for _ in 0..STUCK_HALT_AFTER {
+            tracker.record_guard_rejection();
+        }
+        assert!(matches!(
+            tracker.check_before_step(&st, &a),
+            LoopDecision::HaltAndExplain(_)
+        ));
+        let mut fresh = LoopTracker::default();
+        fresh.record_guard_rejection();
+        assert_eq!(fresh.check_before_step(&st, &a), LoopDecision::Proceed);
     }
 }

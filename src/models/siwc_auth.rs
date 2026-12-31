@@ -1,4 +1,4 @@
-//! "Continue with ChatGPT" (OpenAI Sign in with ChatGPT — token sharing for open-source apps).
+//! "Sign in with CodexOAuth" (OpenAI SIWC — token sharing for open-source apps).
 //! Implements dynamic OAuth 2.0 Authorization Code + PKCE (S256), OpenID discovery + JWKS
 //! ID-token signature/claim validation (`ring`), strict `chatgpt.tokens.use.direct` scope gating,
 //! single-flight rotating refresh tokens stored only in Windows Credential Manager (or owner-only

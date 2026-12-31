@@ -30,7 +30,7 @@ mod win32_impl {
         UI::{
             HiDpi::GetDpiForSystem,
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, RegisterClassW,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
                 SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow,
                 SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
                 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -41,13 +41,11 @@ mod win32_impl {
     use crate::overlay::{
         aries_cursor::{
             TRAIL_MAX_WIDTH, TrailPoint, composite_action_highlight, composite_motion_trail,
-            cursor_screen_origin, proximity_alpha, push_trail_point, render_aries_cursor,
-            tick_trail,
+            cursor_screen_origin, push_trail_point, render_aries_cursor, tick_trail,
         },
         hud_snapshot::{
             ActionHighlight, AriesCursorSnapshot, MAX_CURSOR_GLIDE_MS, action_highlight,
-            aries_cursor_for_overlay, borrowing_real_mouse, cursor_glide_ms,
-            cursor_motion_trails_enabled,
+            aries_cursor_for_overlay, cursor_glide_ms, cursor_motion_trails_enabled,
         },
     };
 
@@ -208,24 +206,10 @@ mod win32_impl {
                                 typing: raw_snap.typing,
                                 scale_factor: dpi_scale,
                             };
-                            let mut real_pt = POINT::default();
-                            let has_real_pt = GetCursorPos(&mut real_pt) != 0;
-                            let opacity = if borrowing_real_mouse() {
-                                0.0
-                            } else if has_real_pt {
-                                proximity_alpha((draw_x, draw_y), (real_pt.x, real_pt.y), false)
-                            } else {
-                                1.0
-                            };
-                            if opacity <= 0.01 {
-                                if visible {
-                                    ShowWindow(hwnd, SW_HIDE);
-                                    visible = false;
-                                }
-                                thread::sleep(Duration::from_millis(16));
-                                continue;
-                            }
-                            let alpha_byte = (opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+                            // Always overlay Aries's cursor at full opacity directly on top of the
+                            // real Windows cursor (never hide or fade out when sharing it).
+                            let opacity: f32 = 1.0;
+                            let alpha_byte: u8 = 255;
                             let draw_key = (snap, hl, trail.len(), alpha_byte);
                             if last_drawn != Some(draw_key)
                                 && let Some(pix) = render_aries_cursor(snap)

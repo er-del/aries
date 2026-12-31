@@ -603,6 +603,7 @@ fn exclusive_request(overlay: &NativeOverlay, dry_run: bool) -> BoxFuture<'_, Re
             TrustedPresentation::DesktopReview {
                 prompt,
                 preview: None,
+                ask_action: crate::control::AskAction::default(),
             },
         )
     }
@@ -935,6 +936,7 @@ fn explicit_review_reticle_is_static_even_without_compositing() {
                 point: (-130, 231),
                 bounds: None,
             })),
+            ask_action: crate::control::AskAction::default(),
         }),
         ..Default::default()
     };
@@ -3005,6 +3007,7 @@ fn trusted_drag_tracks_dpi_without_scaling_screen_coordinates() {
         presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             prompt: prompt.clone(),
             preview: Some(ConfirmPreview::drag((-300, 220), (-120, 220))),
+            ask_action: crate::control::AskAction::default(),
         }),
         ..Default::default()
     };
@@ -3319,7 +3322,11 @@ fn long_review(
             locale: Locale::En,
             ..Default::default()
         },
-        &HudPresentation::Trusted(TrustedPresentation::DesktopReview { prompt, preview }),
+        &HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+            prompt,
+            preview,
+            ask_action: crate::control::AskAction::default(),
+        }),
     );
     (review.pill, layout)
 }

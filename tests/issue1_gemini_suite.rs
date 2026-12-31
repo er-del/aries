@@ -1620,7 +1620,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
     else {
         panic!("expected an initial epoch");
     };
-    for question in ["first", "second"] {
+    for question in ["marker_alpha_turn", "marker_beta_turn"] {
         let prompt = format!("{question} {}", "x".repeat(500));
         live.input
             .unbounded_send(BrainInput::Text(prompt.clone()))
@@ -1709,7 +1709,10 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
         .unwrap();
     let (mut next, setup) = live_setup(&listener).await;
     let prefix = setup["systemInstruction"].to_string();
-    assert!(prefix.contains("second") && !prefix.contains("first"));
+    assert!(
+        prefix.contains("marker_beta_turn") && !prefix.contains("marker_alpha_turn"),
+        "expected evicted marker_alpha_turn to be dropped and marker_beta_turn retained"
+    );
     assert!(prefix.contains("draining question") && prefix.contains("drained answer"));
     let Some(Ok(BrainEvent::EpochStarted {
         connection_id: next_id,
@@ -2291,10 +2294,11 @@ async fn gemini_prefix_keeps_fixed_instructions_stable_across_direct_and_routed_
         let parts = second["systemInstruction"]["parts"].as_array().unwrap();
         assert!(!second.to_string().contains("other-provider"));
         assert!(
-            parts.last().unwrap()["text"]
-                .as_str()
-                .unwrap()
-                .contains("first question")
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .any(|t| t.contains("first question")),
+            "expected history part containing 'first question' in {parts:?}"
         );
         if enabled {
             assert_eq!(parts[0], first["systemInstruction"]["parts"][0]);

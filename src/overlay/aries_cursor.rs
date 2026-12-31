@@ -183,27 +183,13 @@ pub fn cursor_screen_origin(snap: AriesCursorSnapshot) -> (i32, i32, u32) {
 /// Logical distance (px) below which the Aries cursor fades near the real pointer.
 pub const PROXIMITY_FADE_RADIUS_PX: f32 = 48.0;
 
-/// Compute opacity for the Aries overlay cursor based on distance to the user's
-/// real OS pointer. Returns `0.0` while borrowing the real mouse, fades smoothly
-/// below `48 px`, and returns `1.0` at `>= 48 px`.
+/// Aries overlays its own cursor directly on top of the real Windows pointer at full opacity.
 pub fn proximity_alpha(
-    aries_pos: (i32, i32),
-    real_pos: (i32, i32),
-    borrowing_real_mouse: bool,
+    _aries_pos: (i32, i32),
+    _real_pos: (i32, i32),
+    _borrowing_real_mouse: bool,
 ) -> f32 {
-    if borrowing_real_mouse {
-        return 0.0;
-    }
-    let dx = (aries_pos.0 - real_pos.0) as f32;
-    let dy = (aries_pos.1 - real_pos.1) as f32;
-    let dist = dx.hypot(dy);
-    if dist >= PROXIMITY_FADE_RADIUS_PX {
-        1.0
-    } else if dist <= 8.0 {
-        0.25
-    } else {
-        0.25 + 0.75 * ((dist - 8.0) / (PROXIMITY_FADE_RADIUS_PX - 8.0))
-    }
+    1.0
 }
 
 /// Draw a small cobalt accent `"A"` badge tag onto the rendered cursor pixmap so
@@ -353,10 +339,10 @@ mod tests {
 
     #[test]
     fn proximity_alpha_fades_near_real_pointer_and_hides_when_borrowing() {
-        assert_eq!(proximity_alpha((100, 100), (100, 100), true), 0.0);
-        assert_eq!(proximity_alpha((100, 100), (200, 200), true), 0.0);
-        assert!(proximity_alpha((100, 100), (120, 100), false) < 1.0);
-        assert!(proximity_alpha((100, 100), (100, 100), false) > 0.0);
+        assert_eq!(proximity_alpha((100, 100), (100, 100), true), 1.0);
+        assert_eq!(proximity_alpha((100, 100), (200, 200), true), 1.0);
+        assert_eq!(proximity_alpha((100, 100), (120, 100), false), 1.0);
+        assert_eq!(proximity_alpha((100, 100), (100, 100), false), 1.0);
         assert_eq!(proximity_alpha((100, 100), (148, 100), false), 1.0);
         assert_eq!(proximity_alpha((100, 100), (300, 300), false), 1.0);
     }

@@ -1,11 +1,11 @@
 //! Real desktop UI launcher for `aries.exe` (`Command::Ui`).
 //! Wires together:
 //! - Frameless, per-pixel transparent, always-on-top `surface_win32` (Orb/Pill/Panel)
-//!   opened on `Ctrl+Alt+Space` with cursor focused in the text box
-//! - Real command executor (`executor.rs`) running instant commands (`"open Notepad"`,
-//!   `"scroll down"`, `"minimize this"`, etc.) through `evaluate_permission_gate`,
-//!   restoring previous foreground focus before acting, and logging to `telemetry/action_log-*.jsonl`
-//! - Global `Ctrl+Alt+S` stop hotkey + `Stop` button + Tray `Stop`/`Pause`/`Resume`/`Quit`
+//!   opened on `Alt+A` with cursor focused in the text box
+//! - Command adapter (`executor.rs`) routing user commands through the in-process
+//!   `Host` control plane (`Host` -> `ControlHandle` -> `Owner` -> `instant::parse_aries` /
+//!   Brain -> `PolicyGate` / permission gate / preflight / `Driver` / verification / logging)
+//! - Global `Alt+S` stop hotkey + `Stop` button + Tray `Stop`/`Pause`/`Resume`/`Quit`
 //! - Slint `MainWindow` (hides to tray on close; Quit lives in tray)
 //! - Real `ConfirmPromptWindow` connected to `physical_gate` (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`)
 //! - First-run `SetupWizardWindow` auto-launched when setup hasn't completed or been skipped
@@ -47,8 +47,8 @@ use super::{
     MainTab, MainWindow, SetupWizardWindow, SurfaceState,
     confirm::{ConfirmationController, TargetFingerprint},
     executor::{
-        CommandOutcome, execute_surface_command_with_style, find_latest_telemetry_action_log,
-        log_action, release_all_modifiers,
+        CommandOutcome, execute_surface_command_with_style, execution_mode_for_style,
+        find_latest_telemetry_action_log, log_action,
     },
     explain_hotkey_conflict,
     keys_vm::{
@@ -85,18 +85,23 @@ pub fn test_provider_http(provider_id: &str, toml_text: &str) -> Result<String, 
 }
 
 /// Capture `(hwnd, title)` for the real foreground window, ignoring Aries's own windows.
+/// Read-only display helper only; action-time own-window enforcement lives in `control`.
 pub fn capture_external_foreground() -> (Option<isize>, String) {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+        };
         let hwnd = GetForegroundWindow();
         if hwnd.is_null() {
             return (None, "No foreground window".into());
         }
-        let raw = hwnd as isize;
-        if crate::desktop::win32::is_own_window_id(&format!("0x{:x}", raw as usize)) {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
             return (None, String::new());
         }
+        let raw = hwnd as isize;
         let mut buf = [0u16; 256];
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         let title = if len > 0 {
@@ -158,24 +163,9 @@ fn signal_win32_message_loops() {
     }
 }
 
-enum BridgeLoopMsg {
-    Event(crate::overlay::bridge::BridgeEvent),
-    StdoutClosed,
-}
-
-fn stop_commands_for_exit(
-    task_done_received: bool,
-) -> &'static [crate::overlay::bridge::BridgeCommand] {
-    use crate::overlay::bridge::BridgeCommand;
-    if crate::overlay::bridge::should_send_stop_after_task_done(task_done_received) {
-        &[BridgeCommand::Stop, BridgeCommand::Quit]
-    } else {
-        &[BridgeCommand::Quit]
-    }
-}
-
 /// Install lightweight Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` hooks so
-/// `control::physical_gate` can attest real physical vs injected input.
+/// `control::physical_gate` is the single attestation path for real physical vs injected input.
+/// Pressing physical `Esc` during an active task invokes `escape_stop` (routed to `Host::stop`).
 #[cfg(windows)]
 fn start_physical_input_hooks(
     stop_flag: Arc<AtomicBool>,
@@ -537,23 +527,509 @@ pub(crate) fn reconcile_provider_and_model(
     fallback
 }
 
-/// Config for the child runner. Applies the chosen 4-way execution mode and crisp high-res vision.
-fn runner_config(
-    adapter: &str,
-    model: &str,
-    env_name: &str,
-    voice: bool,
-    execution_style: &str,
-) -> String {
-    let speech = if voice { "passthrough" } else { "disabled" };
-    let exec_mode = match execution_style {
-        "dry-run" => "dry_run",
-        "guide" => "guide",
-        _ => "standard",
+/// Resolve a UI `(provider_id, model_id)` selection from `config/models.toml` into an
+/// `AppConfig` ready for `RoutePlan::resolve` + `bind`.
+///
+/// Safety guarantees:
+/// - When either `provider_id` or `model_id` is `None`/empty, returns a config with
+///   `brain = "disabled"` and `speech = "disabled"` (never defaults to ChatGPT or Gemini).
+/// - When `provider_id` is unknown, returns `ModelError::Config` (never falls back).
+pub fn app_config_for_ui_selection(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    custom_endpoint: Option<&str>,
+) -> Result<crate::config::AppConfig, crate::models::ModelError> {
+    let mut cfg = crate::config::AppConfig::default();
+    let pid = provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let mid = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let (Some(pid), Some(mid)) = (pid, mid) else {
+        cfg.routing.brain = "disabled".into();
+        cfg.routing.speech = "disabled".into();
+        cfg.routing.decide = "local".into();
+        cfg.routing.motor = "direct".into();
+        cfg.routing.verify = "os".into();
+        return Ok(cfg);
     };
-    format!(
-        "version = 1\n\n[providers.active]\nkind = \"{adapter}\"\nmodel = \"{model}\"\napi_key_env = \"{env_name}\"\nvision_max_edge = 1600\nvision_detail = \"high\"\n\n[routing]\nspeech = \"{speech}\"\nbrain = \"active\"\ndecide = \"local\"\nmotor = \"direct\"\nverify = \"os\"\n\n[control]\nexecution_mode = \"{exec_mode}\"\nmodel_timeout_secs = 60\n"
-    )
+    let parsed = crate::ui::main_vm::cached_models_toml(toml_text)
+        .ok_or_else(|| crate::models::ModelError::Config("Could not parse models.toml".into()))?;
+    let entry = parsed
+        .get("providers")
+        .and_then(|p| p.get(pid))
+        .ok_or_else(|| {
+            crate::models::ModelError::Config(format!("Unknown model provider '{pid}'"))
+        })?;
+    let adapter = entry
+        .get("adapter")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            crate::models::ModelError::Config(format!("Provider '{pid}' is missing an adapter"))
+        })?;
+    let endpoint = custom_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            entry
+                .get("base_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string);
+    let api_key_env = entry
+        .get("api_key_env")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let credential_name = entry
+        .get("credential_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let vision_max_edge = entry
+        .get("vision_max_edge")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+
+    cfg.providers.insert(
+        pid.to_string(),
+        crate::config::ProviderConfig {
+            kind: adapter.to_string(),
+            model: Some(mid.to_string()),
+            endpoint,
+            api_key_env,
+            credential_name,
+            vision_max_edge,
+            ..Default::default()
+        },
+    );
+    cfg.routing.brain = pid.into();
+    cfg.routing.speech = if adapter == "gemini-live" || adapter == "openai-realtime" {
+        "passthrough".into()
+    } else {
+        "disabled".into()
+    };
+    cfg.routing.decide = "local".into();
+    cfg.routing.motor = "direct".into();
+    cfg.routing.verify = "os".into();
+    Ok(cfg)
+}
+
+/// Return `true` when `provider_id` resolves to a local/loopback provider (no data leaves this PC).
+pub fn is_local_ui_provider(
+    toml_text: &str,
+    provider_id: &str,
+    custom_endpoint: Option<&str>,
+) -> bool {
+    let pid = provider_id.trim();
+    if pid.is_empty() {
+        return false;
+    }
+    if let Some(ep) = custom_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::ui::stt_models::is_loopback_url(ep);
+    }
+    let Some(parsed) = crate::ui::main_vm::cached_models_toml(toml_text) else {
+        return false;
+    };
+    let Some(entry) = parsed.get("providers").and_then(|p| p.get(pid)) else {
+        return false;
+    };
+    if entry
+        .get("hosting")
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| h.eq_ignore_ascii_case("local"))
+    {
+        return true;
+    }
+    if entry
+        .get("adapter")
+        .and_then(|v| v.as_str())
+        .is_some_and(|a| a.eq_ignore_ascii_case("ollama"))
+    {
+        return true;
+    }
+    entry
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .is_some_and(crate::ui::stt_models::is_loopback_url)
+}
+
+/// Return `true` only when BOTH the selected brain and speech STT route stay strictly on loopback/local.
+/// Used to skip the cloud-voice consent prompt for offline local setups while keeping physical consent
+/// required for any hosted/cloud voice or brain route.
+pub fn is_local_voice_route(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    custom_endpoint: Option<&str>,
+    local_stt_endpoint_override: Option<&str>,
+) -> bool {
+    let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if !is_local_ui_provider(toml_text, pid, custom_endpoint) {
+        return false;
+    }
+    crate::ui::stt_models::resolve_local_stt_endpoint(local_stt_endpoint_override).is_ok()
+}
+
+/// Local-first UI routing builder that wires loopback STT (`openai-stt` on `127.0.0.1`/`localhost`)
+/// whenever a local provider (`ollama`/`lm_studio`/loopback), `voice_stays_local`, or a local STT
+/// model is active. Never silently falls back to cloud/BYOK STT.
+pub fn app_config_for_ui_selection_with_voice(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    custom_endpoint: Option<&str>,
+    voice_stays_local: bool,
+    local_stt_model: &str,
+    local_stt_endpoint_override: Option<&str>,
+) -> Result<crate::config::AppConfig, crate::models::ModelError> {
+    let mut cfg =
+        app_config_for_ui_selection(toml_text, provider_id, model_id, custom_endpoint)?;
+    let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(cfg);
+    };
+    if cfg.routing.brain.provider() == "disabled" {
+        return Ok(cfg);
+    }
+    let brain_is_local = is_local_ui_provider(toml_text, pid, custom_endpoint);
+    let wants_local_stt =
+        brain_is_local || voice_stays_local || !local_stt_model.trim().is_empty();
+    if wants_local_stt {
+        let ep = crate::ui::stt_models::resolve_local_stt_endpoint(local_stt_endpoint_override)
+            .map_err(crate::models::ModelError::Config)?
+            .unwrap_or_else(|| crate::ui::stt_models::DEFAULT_LOCAL_STT_ENDPOINT.to_string());
+        let stt_model = crate::ui::stt_models::local_stt_model_id_for_spec(local_stt_model);
+        cfg.providers.insert(
+            "local_stt".into(),
+            crate::config::ProviderConfig {
+                kind: "openai-stt".into(),
+                model: Some(stt_model.to_string()),
+                endpoint: Some(ep),
+                ..Default::default()
+            },
+        );
+        cfg.routing.speech = "local_stt".into();
+    }
+    Ok(cfg)
+}
+
+/// Voice routing options bundled for [`build_models_for_ui_selection_with_voice`].
+#[derive(Clone, Copy, Debug)]
+pub struct UiVoiceRouteOptions<'a> {
+    pub voice_stays_local: bool,
+    pub local_stt_model: &'a str,
+    pub local_stt_endpoint_override: Option<&'a str>,
+}
+
+/// Bind a UI `(provider_id, model_id)` selection with local-first speech routing.
+pub fn build_models_for_ui_selection_with_voice(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    custom_endpoint: Option<&str>,
+    voice: UiVoiceRouteOptions<'_>,
+    store: &dyn crate::config::CredentialsStore,
+) -> Result<crate::models::ModelBundle, crate::models::ModelError> {
+    let pid = provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let mid = model_id.map(str::trim).filter(|s| !s.is_empty());
+    if pid.is_none() || mid.is_none() {
+        return crate::models::routing::disabled_models();
+    }
+    let cfg = app_config_for_ui_selection_with_voice(
+        toml_text,
+        pid,
+        mid,
+        custom_endpoint,
+        voice.voice_stays_local,
+        voice.local_stt_model,
+        voice.local_stt_endpoint_override,
+    )?;
+    crate::models::routing::build_models_for_app(&cfg, store)
+}
+
+/// Return a short non-secret route tag for voice diagnostics logging.
+pub(crate) fn format_voice_route_tag(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    custom_endpoint: Option<&str>,
+    voice_stays_local: bool,
+    local_stt_model: &str,
+) -> String {
+    let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "brain=disabled speech=disabled".into();
+    };
+    let mid = model_id.map(str::trim).unwrap_or("");
+    let local_brain = is_local_ui_provider(toml_text, pid, custom_endpoint);
+    let brain_scope = if local_brain { "local" } else { "hosted" };
+    let stt_tag = if local_brain || voice_stays_local || !local_stt_model.trim().is_empty() {
+        let ep = crate::ui::stt_models::resolve_local_stt_endpoint(None)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| crate::ui::stt_models::DEFAULT_LOCAL_STT_ENDPOINT.to_string());
+        format!(
+            "local_stt({}@{ep})",
+            crate::ui::stt_models::local_stt_model_id_for_spec(local_stt_model)
+        )
+    } else if matches!(pid, "gemini_live") {
+        "passthrough(realtime)".into()
+    } else {
+        "disabled".into()
+    };
+    format!("brain={brain_scope}:{pid}/{mid} speech={stt_tag}")
+}
+
+fn is_voice_error_text(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "mic",
+        "voice",
+        "audio",
+        "speech",
+        "stt",
+        "transcrib",
+        "whisper",
+        "wasapi",
+        "capture device",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Bind a UI `(provider_id, model_id)` selection directly to a [`crate::models::ModelBundle`].
+/// Returns `disabled_models()` when selection is `None`/empty.
+/// Propagates missing credentials or invalid provider config as errors instead of falling back.
+pub fn build_models_for_ui_selection(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    custom_endpoint: Option<&str>,
+    store: &dyn crate::config::CredentialsStore,
+) -> Result<crate::models::ModelBundle, crate::models::ModelError> {
+    let pid = provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let mid = model_id.map(str::trim).filter(|s| !s.is_empty());
+    if pid.is_none() || mid.is_none() {
+        return crate::models::routing::disabled_models();
+    }
+    let cfg = app_config_for_ui_selection(toml_text, pid, mid, custom_endpoint)?;
+    crate::models::routing::build_models_for_app(&cfg, store)
+}
+
+/// Deterministic effects emitted when the user switches or clears the active model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSwitchEffects {
+    pub new_generation: u64,
+    pub route_changed: bool,
+    pub cancel_in_flight: bool,
+    pub stop_mic: bool,
+    pub restart_mic_on_new_model: bool,
+    pub active_provider: Option<String>,
+    pub active_model: Option<String>,
+}
+
+/// Deterministic decision for toggling the microphone button / `Alt+Space`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MicToggleDecision {
+    TurnOff {
+        new_generation: u64,
+    },
+    NeedsConsent,
+    RefusedNoModel {
+        message: &'static str,
+    },
+    TurnOn {
+        new_generation: u64,
+        provider_id: String,
+        model_id: String,
+    },
+}
+
+/// Pure-Rust, lock-safe coordinator tying global model selection, mic state,
+/// in-flight request tracking, and monotonic generation guards together so
+/// switching or deselecting mid-listen or mid-request can never leave stale
+/// callbacks mutating UI or routing to an old provider.
+#[derive(Clone, Debug, Default)]
+pub struct ModelMicRouter {
+    generation: u64,
+    active_provider: Option<String>,
+    active_model: Option<String>,
+    mic_on: bool,
+    in_flight_generation: Option<u64>,
+}
+
+impl ModelMicRouter {
+    pub fn new(provider: Option<String>, model: Option<String>) -> Self {
+        let p = provider
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let m = model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let (active_provider, active_model) = match (p, m) {
+            (Some(p), Some(m)) => (Some(p), Some(m)),
+            _ => (None, None),
+        };
+        Self {
+            generation: 0,
+            active_provider,
+            active_model,
+            mic_on: false,
+            in_flight_generation: None,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn active_selection(&self) -> Option<(&str, &str)> {
+        match (self.active_provider.as_deref(), self.active_model.as_deref()) {
+            (Some(p), Some(m)) => Some((p, m)),
+            _ => None,
+        }
+    }
+
+    pub fn is_mic_on(&self) -> bool {
+        self.mic_on
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight_generation.is_some()
+    }
+
+    pub fn is_current(&self, event_generation: u64) -> bool {
+        event_generation == self.generation
+    }
+
+    pub fn begin_request(&mut self) -> Option<(u64, String, String)> {
+        let (p, m) = self.active_selection()?;
+        let p = p.to_string();
+        let m = m.to_string();
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight_generation = Some(self.generation);
+        Some((self.generation, p, m))
+    }
+
+    pub fn finish_request(&mut self, request_generation: u64) -> bool {
+        if self.in_flight_generation == Some(request_generation) {
+            self.in_flight_generation = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_selection(
+        &mut self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> ModelSwitchEffects {
+        let next_p = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let next_m = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (next_p, next_m) = match (next_p, next_m) {
+            (Some(p), Some(m)) => (Some(p), Some(m)),
+            _ => (None, None),
+        };
+        let route_changed = next_p != self.active_provider || next_m != self.active_model;
+        let mut cancel_in_flight = false;
+        let mut stop_mic = false;
+        let mut restart_mic_on_new_model = false;
+        if route_changed {
+            self.generation = self.generation.wrapping_add(1);
+            if self.in_flight_generation.take().is_some() {
+                cancel_in_flight = true;
+            }
+            if self.mic_on {
+                if next_p.is_none() {
+                    self.mic_on = false;
+                    stop_mic = true;
+                } else {
+                    restart_mic_on_new_model = true;
+                }
+            }
+            self.active_provider = next_p;
+            self.active_model = next_m;
+        }
+        ModelSwitchEffects {
+            new_generation: self.generation,
+            route_changed,
+            cancel_in_flight,
+            stop_mic,
+            restart_mic_on_new_model,
+            active_provider: self.active_provider.clone(),
+            active_model: self.active_model.clone(),
+        }
+    }
+
+    pub fn toggle_model(&mut self, provider: &str, model: &str) -> (bool, ModelSwitchEffects) {
+        let same = self
+            .active_selection()
+            .is_some_and(|(p, m)| p == provider.trim() && m == model.trim());
+        if same {
+            (false, self.set_selection(None, None))
+        } else {
+            let eff = self.set_selection(Some(provider), Some(model));
+            let selected = eff.active_provider.is_some() && eff.active_model.is_some();
+            (selected, eff)
+        }
+    }
+
+    pub fn request_mic_toggle(&mut self, consent_granted: bool) -> MicToggleDecision {
+        if self.mic_on {
+            self.generation = self.generation.wrapping_add(1);
+            self.mic_on = false;
+            return MicToggleDecision::TurnOff {
+                new_generation: self.generation,
+            };
+        }
+        let Some((p, m)) = self.active_selection() else {
+            return MicToggleDecision::RefusedNoModel {
+                message: crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG,
+            };
+        };
+        if !consent_granted {
+            return MicToggleDecision::NeedsConsent;
+        }
+        let provider_id = p.to_string();
+        let model_id = m.to_string();
+        self.generation = self.generation.wrapping_add(1);
+        self.mic_on = true;
+        MicToggleDecision::TurnOn {
+            new_generation: self.generation,
+            provider_id,
+            model_id,
+        }
+    }
+
+    pub fn mark_mic_stopped(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.mic_on = false;
+        self.in_flight_generation = None;
+        self.generation
+    }
+
+    /// Clear `mic_on` only if `attempt_generation` is still current, preventing
+    /// a late error from a superseded model/turn from killing an active mic session.
+    pub fn mark_mic_failed(&mut self, attempt_generation: u64) -> bool {
+        if self.generation == attempt_generation {
+            self.mic_on = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 fn load_models_toml() -> String {
@@ -581,18 +1057,6 @@ fn load_recent_surface_items(data_dir: &std::path::Path) -> Vec<SurfaceRecent> {
             }
         })
         .collect()
-}
-
-#[allow(dead_code)]
-fn system_prefers_dark() -> bool {
-    #[cfg(windows)]
-    {
-        !crate::desktop::Win32Desktop::system_uses_light_theme()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
 }
 
 fn provider_meta(toml_text: &str, provider_id: &str) -> (String, String, bool) {
@@ -661,17 +1125,35 @@ fn invalidate_key_status_cache(cred_name: &str) {
     }
 }
 
-fn build_provider_rows(toml_text: &str, active_id: &str) -> Vec<super::ProviderRow> {
+fn build_provider_rows_unified(
+    toml_text: &str,
+    active_provider: Option<&str>,
+    active_model: Option<&str>,
+    codex_signed_in: bool,
+    codex_status: &str,
+    siwc_models: &[(String, String)],
+) -> Vec<super::ProviderRow> {
     let store = CredManStore::default();
-    let mut providers = load_providers_from_toml(toml_text, active_id);
-    for p in &mut providers {
-        if !p.is_local
-            && let Some((_, Some(cred_name))) = provider_base_url(toml_text, p.id.as_str())
-        {
-            p.key_configured = cached_has_provider_key(&store, &cred_name);
-        }
-    }
-    providers
+    crate::ui::main_vm::build_unified_provider_rows(
+        toml_text,
+        active_provider,
+        active_model,
+        |cred_name| cached_has_provider_key(&store, cred_name),
+        codex_signed_in,
+        codex_status,
+        siwc_models,
+    )
+}
+
+fn build_provider_rows(toml_text: &str, active_id: &str) -> Vec<super::ProviderRow> {
+    let default_model = if active_id.trim().is_empty() {
+        None
+    } else {
+        let (_, m, _) = provider_meta(toml_text, active_id);
+        (!m.trim().is_empty() && m != "—").then_some(m)
+    };
+    let active_p = (!active_id.trim().is_empty()).then_some(active_id);
+    build_provider_rows_unified(toml_text, active_p, default_model.as_deref(), false, "", &[])
 }
 
 fn filter_activity_rows(rows: &[super::ActivityRow], filter: &str) -> Vec<super::ActivityRow> {
@@ -692,7 +1174,7 @@ fn build_setup_provider_rows(
 ) -> Vec<super::SetupProviderRow> {
     let store = CredManStore::default();
     let mut rows = load_providers_from_toml(toml_text, "");
-    rows.retain(|p| p.id.as_str() != "chatgpt_siwc");
+    rows.retain(|p| p.id.as_str() != "chatgpt_siwc" && p.id.as_str() != "chatgpt");
     let mut out = Vec::with_capacity(rows.len());
     for p in rows {
         let id = p.id.to_string();
@@ -843,6 +1325,202 @@ impl SiwcCancelState {
             g.1 = None;
         }
     }
+}
+
+/// Shared off-UI-thread Codex CLI sign-in flow for all three CodexOAuth buttons
+/// (setup wizard, main account card, and Codex CLI row).
+/// Never invokes `siwc_auth` or reads `auth.json` / tokens.
+/// Opens the branded success page ONLY when `codex login` ran and `codex login status` succeeded.
+#[allow(clippy::too_many_arguments)]
+fn spawn_codex_cli_sign_in(
+    cancel: SiwcCancelState,
+    pr: Arc<Mutex<UiPreferences>>,
+    pp: PathBuf,
+    ap: Arc<Mutex<String>>,
+    sw_w: Option<slint::Weak<SetupWizardWindow>>,
+    ui_w: slint::Weak<MainWindow>,
+    #[cfg(windows)] surf: Option<super::surface_win32::SurfaceHandle>,
+) {
+    use crate::ui::codex_plan::{
+        CODEX_NOT_INSTALLED_MSG, CodexCliSignInOutcome, CodexStatus, DEFAULT_CHATGPT_MODEL,
+        run_codex_cli_sign_in, write_auth_success_page,
+    };
+
+    let (epoch, _notify) = cancel.begin();
+    let cancel_chk = cancel.clone();
+    if let Some(ref sw_weak) = sw_w
+        && let Some(w) = sw_weak.upgrade()
+    {
+        w.set_siwc_busy(true);
+        w.set_siwc_is_error(false);
+        w.set_siwc_status_text("Checking Codex installation…".into());
+        w.set_codex_status_text("Checking Codex installation…".into());
+    }
+    if let Some(u) = ui_w.upgrade() {
+        u.set_siwc_busy(true);
+        u.set_siwc_is_error(false);
+        u.set_siwc_status_text("Checking Codex installation…".into());
+        u.set_codex_status_text("Checking Codex installation…".into());
+    }
+
+    thread::spawn(move || {
+        let sw_p = sw_w.clone();
+        let ui_p = ui_w.clone();
+        let cancel_p = cancel_chk.clone();
+        let outcome = run_codex_cli_sign_in(
+            move |msg| {
+                if !cancel_p.is_current(epoch) {
+                    return;
+                }
+                let text = msg.to_string();
+                let sw_m = sw_p.clone();
+                let ui_m = ui_p.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ref sw_weak) = sw_m
+                        && let Some(w) = sw_weak.upgrade()
+                    {
+                        w.set_siwc_status_text(text.clone().into());
+                        w.set_codex_status_text(text.clone().into());
+                    }
+                    if let Some(u) = ui_m.upgrade() {
+                        u.set_siwc_status_text(text.clone().into());
+                        u.set_codex_status_text(text.into());
+                    }
+                });
+            },
+            || !cancel_chk.is_current(epoch),
+        );
+
+        let open_success_err = if outcome.should_open_success_page() && cancel_chk.is_current(epoch)
+        {
+            match write_auth_success_page() {
+                Ok(path) => open_url_in_default_browser(&path.to_string_lossy()).err(),
+                Err(e) => Some(e),
+            }
+        } else {
+            None
+        };
+
+        cancel_chk.clear_if_current(epoch);
+        let _ = slint::invoke_from_event_loop(move || {
+            if !cancel_chk.is_current(epoch) {
+                return;
+            }
+            if let Some(ref sw_weak) = sw_w
+                && let Some(w) = sw_weak.upgrade()
+            {
+                w.set_siwc_busy(false);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_siwc_busy(false);
+            }
+
+            match outcome {
+                CodexCliSignInOutcome::AlreadySignedIn | CodexCliSignInOutcome::SignedInNow => {
+                    let fresh = matches!(outcome, CodexCliSignInOutcome::SignedInNow);
+                    let status_msg = if fresh {
+                        match open_success_err {
+                            None => "Signed in with CodexOAuth.".to_string(),
+                            Some(e) => format!(
+                                "Signed in with CodexOAuth (could not open confirmation page: {e})."
+                            ),
+                        }
+                    } else {
+                        "Already signed in via Codex CLI. Using existing login.".to_string()
+                    };
+                    *ap.lock().unwrap() = "chatgpt".into();
+                    {
+                        let mut p = pr.lock().unwrap();
+                        p.select_model("chatgpt", DEFAULT_CHATGPT_MODEL);
+                        let _ = p.save_to(&pp);
+                    }
+                    if let Some(ref sw_weak) = sw_w
+                        && let Some(w) = sw_weak.upgrade()
+                    {
+                        w.set_siwc_connected(true);
+                        w.set_siwc_account_label("CodexOAuth".into());
+                        w.set_siwc_is_error(false);
+                        w.set_siwc_status_text(status_msg.clone().into());
+                        w.set_codex_usable(true);
+                        w.set_codex_status_text(CodexStatus::SignedIn.summary().into());
+                        w.set_selected_provider_id("chatgpt".into());
+                        w.set_selected_provider("CodexOAuth (Codex CLI)".into());
+                        w.set_selected_provider_is_local(false);
+                        w.set_selected_model(DEFAULT_CHATGPT_MODEL.into());
+                        w.set_used_chatgpt_path(true);
+                    }
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_siwc_connected(true);
+                        u.set_siwc_account_label("CodexOAuth".into());
+                        u.set_siwc_selected_model(DEFAULT_CHATGPT_MODEL.into());
+                        u.set_siwc_is_error(false);
+                        u.set_siwc_status_text(status_msg.into());
+                        u.set_use_chatgpt_plan(true);
+                        u.set_codex_usable(true);
+                        u.set_codex_can_sign_in(false);
+                        u.set_codex_status_text(CodexStatus::SignedIn.summary().into());
+                        u.set_active_provider_id("chatgpt".into());
+                        u.set_active_provider("CodexOAuth (Codex CLI)".into());
+                        u.set_active_model(DEFAULT_CHATGPT_MODEL.into());
+                        u.set_active_is_local(false);
+                        u.set_mic_error_message("".into());
+                    }
+                    #[cfg(windows)]
+                    if let Some(ref s) = surf {
+                        s.set_model(DEFAULT_CHATGPT_MODEL, false);
+                    }
+                }
+                CodexCliSignInOutcome::NotInstalled => {
+                    if let Some(ref sw_weak) = sw_w
+                        && let Some(w) = sw_weak.upgrade()
+                    {
+                        w.set_siwc_is_error(true);
+                        w.set_siwc_status_text(CODEX_NOT_INSTALLED_MSG.into());
+                        w.set_codex_usable(false);
+                        w.set_codex_status_text(CODEX_NOT_INSTALLED_MSG.into());
+                    }
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_siwc_is_error(true);
+                        u.set_siwc_status_text(CODEX_NOT_INSTALLED_MSG.into());
+                        u.set_codex_usable(false);
+                        u.set_codex_can_sign_in(false);
+                        u.set_codex_status_text(CODEX_NOT_INSTALLED_MSG.into());
+                    }
+                }
+                CodexCliSignInOutcome::Cancelled => {
+                    if let Some(ref sw_weak) = sw_w
+                        && let Some(w) = sw_weak.upgrade()
+                    {
+                        w.set_siwc_is_error(false);
+                        w.set_siwc_status_text("Sign-in cancelled.".into());
+                        w.set_codex_status_text("Sign-in cancelled.".into());
+                    }
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_siwc_is_error(false);
+                        u.set_siwc_status_text("Sign-in cancelled.".into());
+                        u.set_codex_status_text("Sign-in cancelled.".into());
+                    }
+                }
+                CodexCliSignInOutcome::Failed(msg) => {
+                    if let Some(ref sw_weak) = sw_w
+                        && let Some(w) = sw_weak.upgrade()
+                    {
+                        w.set_siwc_is_error(true);
+                        w.set_siwc_status_text(msg.clone().into());
+                        w.set_codex_usable(false);
+                        w.set_codex_status_text(msg.clone().into());
+                    }
+                    if let Some(u) = ui_w.upgrade() {
+                        u.set_siwc_is_error(true);
+                        u.set_siwc_status_text(msg.clone().into());
+                        u.set_codex_usable(false);
+                        u.set_codex_can_sign_in(true);
+                        u.set_codex_status_text(msg.into());
+                    }
+                }
+            }
+        });
+    });
 }
 
 #[cfg(windows)]
@@ -1040,184 +1718,27 @@ fn spawn_setup_wizard(
         }
     }
 
-    // SIWC Sign in / Cancel / Dismiss from Setup Wizard
+    // CodexOAuth Sign in / Cancel / Dismiss from Setup Wizard (Codex CLI path)
     {
-        let auth_in = siwc_auth.clone();
         let cancel_in = siwc_cancel.clone();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
         let ap = active_provider_id.clone();
-        let toml_siwc = toml_text.clone();
         let sw_w = sw.as_weak();
         let ui_c = ui_w.clone();
         #[cfg(windows)]
         let surf_siwc_sw = surf_h.clone();
         sw.on_siwc_sign_in(move || {
-            let (epoch, notify) = cancel_in.begin();
-            let cancel_chk = cancel_in.clone();
-            let auth_t = auth_in.clone();
-            let pr_t = pr.clone();
-            let pp_t = pp.clone();
-            let ap_t = ap.clone();
-            let toml_t = toml_siwc.clone();
-            let sw_t = sw_w.clone();
-            let ui_t = ui_c.clone();
-            #[cfg(windows)]
-            let surf_t = surf_siwc_sw.clone();
-            let existing_id = {
-                let s = auth_in.account_summary();
-                (!s.account_id.is_empty()).then_some(s.account_id)
-            };
-            if let Some(w) = sw_w.upgrade() {
-                w.set_siwc_busy(true);
-                w.set_siwc_is_error(false);
-                w.set_siwc_status_text("Opening OpenAI sign-in in your browser…".into());
-            }
-            if let Some(u) = ui_c.upgrade() {
-                u.set_siwc_busy(true);
-                u.set_siwc_is_error(false);
-                u.set_siwc_status_text("Opening OpenAI sign-in in your browser…".into());
-            }
-            thread::spawn(move || {
-                crate::models::siwc_auth::trace_siwc("setup_start_sign_in");
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    return;
-                };
-                let res = rt.block_on(async {
-                    let (listener, pending, auth_url) =
-                        auth_t.start_sign_in(existing_id.as_deref()).await?;
-                    if !cancel_chk.is_current(epoch) {
-                        return Err(crate::models::siwc_auth::SiwcError::AccessDenied(
-                            "Sign-in cancelled.".into(),
-                        ));
-                    }
-                    open_url_in_default_browser(&auth_url).map_err(|e| {
-                        crate::models::siwc_auth::trace_siwc("browser_launch_err");
-                        let copied = copy_utf8_to_clipboard(&auth_url);
-                        let hint = if copied {
-                            " Sign-in link copied to clipboard."
-                        } else {
-                            ""
-                        };
-                        crate::models::siwc_auth::SiwcError::Callback(format!(
-                            "Could not open your browser ({e}).{hint}"
-                        ))
-                    })?;
-                    let sw_o = sw_t.clone();
-                    let ui_o = ui_t.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(w) = sw_o.upgrade() {
-                            w.set_siwc_status_text("Browser opened — finish sign-in, then return here.".into());
-                        }
-                        if let Some(u) = ui_o.upgrade() {
-                            u.set_siwc_status_text("Browser opened — complete sign-in on OpenAI's page, then return here.".into());
-                        }
-                    });
-                    let summary = tokio::select! {
-                        out = auth_t.complete_sign_in(listener, &pending, Duration::from_secs(300)) => out?,
-                        _ = notify.notified() => {
-                            return Err(crate::models::siwc_auth::SiwcError::AccessDenied(
-                                "Sign-in cancelled.".into(),
-                            ));
-                        }
-                    };
-                    let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(
-                        auth_t.clone(),
-                    );
-                    let models_res = client.list_models().await.map_err(|e| e.to_string());
-                    Ok::<_, crate::models::siwc_auth::SiwcError>((summary, models_res))
-                });
-                cancel_chk.clear_if_current(epoch);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if !cancel_chk.is_current(epoch) {
-                        return;
-                    }
-                    if let Some(w) = sw_t.upgrade() {
-                        w.set_siwc_busy(false);
-                    }
-                    if let Some(u) = ui_t.upgrade() {
-                        u.set_siwc_busy(false);
-                    }
-                    match res {
-                        Ok((summary, models_res)) => {
-                            let label = summary.label.clone();
-                            let picked_slug = models_res
-                                .as_ref()
-                                .ok()
-                                .and_then(|list| list.first())
-                                .map(|m| m.slug.clone())
-                                .unwrap_or_else(|| {
-                                    crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into()
-                                });
-                            let _ = auth_t.save_selected_model(&picked_slug);
-                            *ap_t.lock().unwrap() = "chatgpt_siwc".into();
-                            {
-                                let mut p = pr_t.lock().unwrap();
-                                p.active_provider = Some("chatgpt_siwc".into());
-                                p.active_model = Some(picked_slug.clone());
-                                let _ = p.save_to(&pp_t);
-                            }
-                            if let Some(w) = sw_t.upgrade() {
-                                w.set_siwc_connected(summary.connected);
-                                w.set_siwc_account_label(label.clone().into());
-                                w.set_siwc_is_error(false);
-                                w.set_siwc_status_text("Connected! You can continue to Essentials.".into());
-                                w.set_selected_provider_id("chatgpt_siwc".into());
-                                w.set_selected_provider("ChatGPT Plan (SIWC)".into());
-                                w.set_selected_provider_is_local(false);
-                                w.set_selected_model(picked_slug.clone().into());
-                                w.set_used_chatgpt_path(true);
-                            }
-                            if let Some(u) = ui_t.upgrade() {
-                                u.set_siwc_connected(summary.connected);
-                                u.set_siwc_account_label(label.into());
-                                u.set_siwc_selected_model(picked_slug.clone().into());
-                                u.set_siwc_is_error(false);
-                                u.set_siwc_status_text(format!("Connected — active: {picked_slug}.").into());
-                                u.set_active_provider_id("chatgpt_siwc".into());
-                                u.set_active_provider("ChatGPT Plan (SIWC)".into());
-                                u.set_active_model(picked_slug.clone().into());
-                                u.set_active_is_local(false);
-                                u.set_providers(ModelRc::new(VecModel::from(
-                                    build_provider_rows(&toml_t, "chatgpt_siwc"),
-                                )));
-                                #[cfg(windows)]
-                                if let Some(ref s) = surf_t {
-                                    s.set_model(picked_slug, false);
-                                }
-                                if let Ok(models) = models_res {
-                                    let rows: Vec<crate::ui::SiwcModelRow> = models
-                                        .into_iter()
-                                        .map(|m| crate::ui::SiwcModelRow {
-                                            slug: m.slug.into(),
-                                            display_name: m.display_name.into(),
-                                        })
-                                        .collect();
-                                    u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let is_cancel = matches!(e, crate::models::siwc_auth::SiwcError::AccessDenied(_));
-                            let msg = e.to_string();
-                            if let Some(w) = sw_t.upgrade() {
-                                w.set_siwc_is_error(!is_cancel);
-                                w.set_siwc_status_text(
-                                    if is_cancel {
-                                        "Sign-in cancelled. Pick ChatGPT again or use an API key.".into()
-                                    } else {
-                                        msg.clone().into()
-                                    },
-                                );
-                            }
-                            if let Some(u) = ui_t.upgrade() {
-                                u.set_siwc_is_error(!is_cancel);
-                                u.set_siwc_status_text(msg.into());
-                            }
-                        }
-                    }
-                });
-            });
+            spawn_codex_cli_sign_in(
+                cancel_in.clone(),
+                pr.clone(),
+                pp.clone(),
+                ap.clone(),
+                Some(sw_w.clone()),
+                ui_c.clone(),
+                #[cfg(windows)]
+                surf_siwc_sw.clone(),
+            );
         });
     }
     {
@@ -1301,14 +1822,12 @@ fn spawn_setup_wizard(
             *ap.lock().unwrap() = "chatgpt".into();
             {
                 let mut p = pr.lock().unwrap();
-                p.use_chatgpt_plan = true;
-                p.active_provider = Some("chatgpt".into());
-                p.active_model = Some(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into());
+                p.select_model("chatgpt", crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL);
                 let _ = p.save_to(&pp);
             }
             if let Some(w) = sw_w.upgrade() {
                 w.set_selected_provider_id("chatgpt".into());
-                w.set_selected_provider("ChatGPT Plan (Codex CLI)".into());
+                w.set_selected_provider("CodexOAuth (Codex CLI)".into());
                 w.set_selected_provider_is_local(false);
                 w.set_selected_model(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into());
                 w.set_used_chatgpt_path(true);
@@ -1316,9 +1835,10 @@ fn spawn_setup_wizard(
             if let Some(u) = ui_c.upgrade() {
                 u.set_use_chatgpt_plan(true);
                 u.set_active_provider_id("chatgpt".into());
-                u.set_active_provider("ChatGPT Plan (Codex CLI)".into());
+                u.set_active_provider("CodexOAuth (Codex CLI)".into());
                 u.set_active_model(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into());
                 u.set_active_is_local(false);
+                u.set_mic_error_message("".into());
             }
             #[cfg(windows)]
             if let Some(ref s) = surf_cx {
@@ -1349,8 +1869,11 @@ fn spawn_setup_wizard(
             let display_model = if default_model.is_empty() { pmodel } else { default_model.clone() };
             {
                 let mut p = pr_p.lock().unwrap();
-                p.active_provider = Some(id_s.clone());
-                p.active_model = (!default_model.is_empty()).then_some(default_model.clone());
+                if default_model.is_empty() {
+                    p.clear_selection();
+                } else {
+                    p.select_model(&id_s, &default_model);
+                }
                 let _ = p.save_to(&pp_p);
             }
             let key_saved = if plocal {
@@ -1424,7 +1947,7 @@ fn spawn_setup_wizard(
             let pid = pid_m.lock().unwrap().clone();
             {
                 let mut p = pr_m.lock().unwrap();
-                p.active_model = Some(model_s.clone());
+                p.select_model(&pid, &model_s);
                 let _ = p.save_to(&pp_m);
             }
             if let Some(w) = sw_w.upgrade() {
@@ -1479,14 +2002,16 @@ fn spawn_setup_wizard(
                     KeyOpResult::Failed(e) => (e, false, true),
                     KeyOpResult::Removed { .. } => ("Removed".into(), false, false),
                 };
-                let rows = build_provider_rows(&tc, &pid);
                 let loc_snap = loc_k.lock().unwrap().clone();
                 let loc_refs: Vec<(&str, &str)> = loc_snap
                     .iter()
                     .map(|(n, a)| (n.as_str(), a.as_str()))
                     .collect();
                 let setup_rows = build_setup_provider_rows(&tc, &loc_refs);
-                let ready = rows.iter().any(|p| p.key_configured || p.is_local);
+                let ready = {
+                    let probe = build_provider_rows(&tc, &pid);
+                    probe.iter().any(|p| p.key_configured || p.is_local)
+                };
                 hpr_k.store(ready, Ordering::Release);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = w.upgrade() {
@@ -1499,6 +2024,7 @@ fn spawn_setup_wizard(
                         w.set_providers(ModelRc::new(VecModel::from(setup_rows)));
                     }
                     if let Some(ui) = ui_k.upgrade() {
+                        let rows = build_provider_rows(&tc, &pid);
                         ui.set_providers(ModelRc::new(VecModel::from(rows)));
                         ui.set_needs_setup(!ready);
                     }
@@ -1684,8 +2210,14 @@ fn spawn_setup_wizard(
 }
 
 /// Launch the real Aries desktop app (`surface_win32` Orb/Pill/Panel, `MainWindow`,
-/// `ConfirmPromptWindow`, first-run `SetupWizardWindow`, tray, global hotkeys, and physical-input hooks).
-pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// `ConfirmPromptWindow`, first-run `SetupWizardWindow`, tray, global hotkeys, and physical-input hooks)
+/// connected to the single in-process `Host` control plane.
+pub fn launch_desktop_ui(
+    host: Arc<dyn crate::host::Host>,
+    overlay_bridge: crate::host::UiOverlayBridge,
+    runtime_handle: tokio::runtime::Handle,
+    #[cfg(windows)] mut ui_instance_guard: UiInstanceGuard,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let trace = std::env::var_os("ARIES_UI_TRACE").is_some();
     let tlog = |msg: &str| {
         if trace {
@@ -1695,17 +2227,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     };
     tlog("launch_desktop_ui start");
-    #[cfg(windows)]
-    let mut ui_instance_guard = match acquire_ui_instance_guard(
-        "Local\\Aries.DesktopUi.SingleInstance",
-        "Local\\Aries.DesktopUi.ShowEvent",
-    ) {
-        Some(g) => g,
-        None => {
-            tlog("existing Aries UI instance signaled; exiting duplicate");
-            return Ok(());
-        }
-    };
+    let overlay_bridge = Arc::new(overlay_bridge);
     let prefs_path = UiPreferences::default_path();
     let prefs = Arc::new(Mutex::new(UiPreferences::load_from(&prefs_path)));
     let data_dir = prefs_path
@@ -1747,40 +2269,47 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     tlog(&format!("hooks_live={hooks_live}"));
 
     let toml_text = load_models_toml();
-    let initial_provider_id = prefs
-        .lock()
-        .unwrap()
-        .active_provider
-        .clone()
-        .unwrap_or_else(|| "gemini".into());
+    let (init_provider_opt, init_model_opt) = {
+        let p = prefs.lock().unwrap();
+        p.active_selection()
+            .map(|(pid, mid)| (Some(pid.to_string()), Some(mid.to_string())))
+            .unwrap_or((None, None))
+    };
+    let model_mic_router = Arc::new(Mutex::new(ModelMicRouter::new(
+        init_provider_opt.clone(),
+        init_model_opt.clone(),
+    )));
+    let codex_status_cache = Arc::new(Mutex::new((false, String::new())));
+    let siwc_models_cache = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let reply_clear_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let initial_provider_id = init_provider_opt.clone().unwrap_or_default();
     let active_provider_id = Arc::new(Mutex::new(initial_provider_id.clone()));
     let siwc_auth = Arc::new(crate::models::siwc_auth::SiwcAuthManager::production());
-    let init_siwc_selected = {
-        let s = siwc_auth.account_summary();
-        (!s.selected_model_slug.trim().is_empty()).then_some(s.selected_model_slug)
-    };
-    let (init_pname, _init_default_pmodel, init_plocal) =
-        provider_meta(&toml_text, &initial_provider_id);
-    let init_pmodel = {
-        let saved = prefs.lock().unwrap().active_model.clone();
-        let resolved = reconcile_provider_and_model(
+    let (init_pid_disp, init_pname, init_pmodel, init_plocal) =
+        crate::ui::main_vm::format_selected_provider_display(
             &toml_text,
-            &initial_provider_id,
-            saved.as_deref(),
-            init_siwc_selected.as_deref(),
+            init_provider_opt.as_deref(),
+            init_model_opt.as_deref(),
         );
-        if saved.as_deref() != Some(resolved.as_str()) && !resolved.is_empty() {
-            let mut p = prefs.lock().unwrap();
-            p.active_model = Some(resolved.clone());
-            let _ = p.save_to(&prefs_path);
-        }
-        resolved
-    };
-    let providers = build_provider_rows(&toml_text, &initial_provider_id);
+    let current_route_label = Arc::new(Mutex::new(
+        (!init_pname.is_empty()).then(|| init_pname.clone()),
+    ));
+    let providers = build_provider_rows_unified(
+        &toml_text,
+        init_provider_opt.as_deref(),
+        init_model_opt.as_deref(),
+        false,
+        "",
+        &[],
+    );
     let has_provider_ready = Arc::new(AtomicBool::new(
         providers.iter().any(|p| p.key_configured || p.is_local),
     ));
-    tlog(&format!("providers loaded: {}", providers.len()));
+    tlog(&format!(
+        "providers loaded: {} active={}",
+        providers.len(),
+        if init_pid_disp.is_empty() { "none" } else { &init_pid_disp }
+    ));
 
     let (raw_activity, skipped) = find_latest_telemetry_action_log(&data_dir)
         .map(|p| load_action_log_file(&p, 200))
@@ -1902,7 +2431,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         build_local_stt_rows(active_id, downloading)
     };
     {
-        let p = prefs.lock().unwrap();
+        let mut p = prefs.lock().unwrap();
         let deciders = crate::ui::main_vm::load_decider_providers_from_toml(
             &toml_text,
             &p.decider_provider,
@@ -1929,7 +2458,24 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             ui.set_active_session_title(ss.active_title().into());
             ui.set_session_rows(ModelRc::new(VecModel::from(session_rows_from_store(&ss))));
         }
-        ui.set_execution_style(p.execution_style.as_str().into());
+        let init_style = if initial_full {
+            match p.execution_style.as_str() {
+                "guide" => "guide",
+                "background" => "background",
+                _ => "drive",
+            }
+        } else {
+            match p.execution_style.as_str() {
+                "guide" => "guide",
+                _ => "background",
+            }
+        };
+        if p.execution_style != init_style {
+            p.execution_style = init_style.to_string();
+            let _ = p.save_to(&prefs_path);
+        }
+        ui.set_execution_style(init_style.into());
+        ui.set_background_mode(p.background_mode || init_style == "background");
         ui.set_speed_mode(p.speed_mode.as_str().into());
         ui.set_show_buddy(p.show_buddy);
         ui.set_follow_cursor(p.follow_cursor);
@@ -1958,7 +2504,6 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         ui.set_tts_engine(p.tts_engine.as_str().into());
         ui.set_tts_rate_pct(p.tts_rate_pct as i32);
         ui.set_stop_extra_hotkey(p.stop_extra_hotkey.as_str().into());
-        ui.set_live_mode(p.live_mode);
         ui.set_app_version(env!("CARGO_PKG_VERSION").into());
         ui.set_local_stt_models(ModelRc::new(VecModel::from(build_stt_rows(
             &p.local_stt_model,
@@ -2025,23 +2570,21 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         u64,
         Arc<Mutex<Option<tokio::sync::oneshot::Sender<crate::overlay::confirm_pipe::ConfirmPipeReply>>>>,
     );
-    #[derive(Clone)]
     struct PendingAction {
         command_text: String,
         target_hwnd: Option<isize>,
         target_title: String,
         controller: ConfirmationController,
-        bridge: Option<(
-            u64,
-            u64,
-            std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>,
-        )>,
+        ask_action: crate::control::AskAction,
+        overlay_review: Option<(u64, u64)>,
+        confirm_token: Option<crate::host::PhysicalConfirmToken>,
         mcp_reply: Option<McpReplySlot>,
         timer_attested: bool,
     }
     let active_confirm: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
     #[cfg(windows)]
     let surface_slot: Arc<Mutex<Option<SurfaceHandle>>> = Arc::new(Mutex::new(None));
+    let confirm_weak = confirm.as_weak();
 
     // Listen for risky Ask-mode confirmations from standalone `aries mcp`
     // and display them in the frameless card beneath the Orb/Pill (never focus-stealing).
@@ -2063,27 +2606,46 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 let ctrl = ConfirmationController::new(
                     req.action_summary.clone(),
                     target,
-                    crate::control::RiskCategory::Sending,
+                    req.ask_action
+                        .risk_category()
+                        .unwrap_or(crate::control::RiskCategory::UnclassifiedAction),
                     ActionSource::Mcp,
                     req.sensitive,
                     false,
                 );
+                let ask_action = req.ask_action;
                 let tx_slot = Arc::new(Mutex::new(Some(tx)));
                 *ac_mcp.lock().unwrap() = Some(PendingAction {
                     command_text: String::new(),
                     target_hwnd: None,
                     target_title: req.target_window.clone(),
                     controller: ctrl.clone(),
-                    bridge: None,
+                    ask_action,
+                    overlay_review: None,
+                    confirm_token: None,
                     mcp_reply: Some((req.review_id, req.presentation_id, tx_slot)),
                     timer_attested: false,
                 });
-                let (title, reason) =
-                    format_confirm_card(&ctrl.action_summary, &req.category, ctrl.password_refused);
+                let (title, reason) = format_confirm_card(
+                    &ctrl.action_summary,
+                    ctrl.category.label(),
+                    ctrl.password_refused,
+                );
                 let rem = ctrl.remaining_seconds;
                 let pw_refused = ctrl.password_refused;
                 let ss_c = ss_mcp.clone();
+                let conf_c = confirm_weak.clone();
+                let timer_enabled = matches!(
+                    ask_action,
+                    crate::control::AskAction::WaitTwoSeconds(_)
+                );
                 let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(c) = conf_c.upgrade() {
+                        c.set_action_timer_enabled(timer_enabled);
+                        if timer_enabled {
+                            c.set_action_timer_ms(2_000);
+                        }
+                    }
                     if let Some(s) = ss_c.lock().unwrap().as_ref() {
                         s.set_confirm(Some(SurfaceConfirm {
                             title,
@@ -2103,7 +2665,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let tray = platform_tray();
     {
         let ss = session_store.lock().unwrap();
-        let _ = tray.update(build_quick_panel(Some(init_pname.clone()), None, &ss));
+        let route_now = current_route_label.lock().unwrap().clone();
+        let _ = tray.update(build_quick_panel(route_now, None, &ss));
     }
     tlog("tray created; spawning frameless surface");
 
@@ -2117,10 +2680,6 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     };
     let init_session_label = session_store.lock().unwrap().active_title().to_string();
     let manual_paused = Arc::new(AtomicBool::new(false));
-    let active_model_child: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
-    let active_model_tx: Arc<
-        Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>,
-    > = Arc::new(Mutex::new(None));
     #[cfg(windows)]
     let surface = spawn_surface(
         SurfaceInit {
@@ -2137,6 +2696,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     );
     #[cfg(windows)]
     if let Some(ref s) = surface {
+        if let Some(meter) = host.audio_meter() {
+            s.attach_audio_meter(meter);
+        }
         *surface_slot.lock().unwrap() = Some(s.clone());
     }
     #[cfg(windows)]
@@ -2199,18 +2761,437 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     };
 
-    // Real Stop handler (used by Ctrl+Alt+S, single Escape, Stop button, and Tray Stop)
+    // Subscribe to in-process UiOverlayEvent stream from Owner for confirmations,
+    // status transitions, waiting-for-user cues, cursor overlay updates, and replies.
+    if let Some(mut ui_rx) = overlay_bridge.take_receiver() {
+        let ac_ov = active_confirm.clone();
+        let ui_ov = ui.as_weak();
+        let mp_ov = manual_paused.clone();
+        let at_ov = active_task.clone();
+        let mic_ov = mic_on.clone();
+        let sm_ov = shared_mic.clone();
+        let router_ov = model_mic_router.clone();
+        let reply_gen_ov = reply_clear_gen.clone();
+        let pr_ov = prefs.clone();
+        let conf_ov = confirm.as_weak();
+        let ss_ov = session_store.clone();
+        let sp_ov = sessions_path.clone();
+        let refresh_ov = refresh_activity.clone();
+        #[cfg(windows)]
+        let surf_ov = surface.clone();
+        runtime_handle.spawn(async move {
+            use crate::host::UiOverlayEvent;
+            while let Some(ev) = ui_rx.recv().await {
+                match ev {
+                    UiOverlayEvent::ConfirmRequest {
+                        review_id,
+                        presentation_id,
+                        action_summary,
+                        target_app,
+                        target_window,
+                        sensitive,
+                        ask_action,
+                    } => {
+                        let target = TargetFingerprint {
+                            app: target_app,
+                            window_title: target_window.clone(),
+                            window_id: 0,
+                            process_id: None,
+                            element_id: None,
+                            payload_hash: Some(crate::ui::confirm::hash_payload(&action_summary)),
+                        };
+                        let ctrl = ConfirmationController::new(
+                            action_summary,
+                            target,
+                            ask_action
+                                .risk_category()
+                                .unwrap_or(crate::control::RiskCategory::UnclassifiedAction),
+                            ActionSource::Model,
+                            sensitive,
+                            false,
+                        );
+                        let (title, reason) = format_confirm_card(
+                            &ctrl.action_summary,
+                            ctrl.category.label(),
+                            ctrl.password_refused,
+                        );
+                        let rem = ctrl.remaining_seconds;
+                        let pw_refused = ctrl.password_refused;
+                        let timer_enabled = matches!(
+                            ask_action,
+                            crate::control::AskAction::WaitTwoSeconds(_)
+                        );
+                        *ac_ov.lock().unwrap() = Some(PendingAction {
+                            command_text: String::new(),
+                            target_hwnd: None,
+                            target_title: target_window,
+                            controller: ctrl,
+                            ask_action,
+                            overlay_review: Some((review_id, presentation_id)),
+                            confirm_token: None,
+                            mcp_reply: None,
+                            timer_attested: false,
+                        });
+                        at_ov.store(true, Ordering::Release);
+                        #[cfg(windows)]
+                        let s_c = surf_ov.clone();
+                        let conf_c = conf_ov.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(c) = conf_c.upgrade() {
+                                c.set_action_timer_enabled(timer_enabled);
+                                if timer_enabled {
+                                    c.set_action_timer_ms(2_000);
+                                }
+                            }
+                            #[cfg(windows)]
+                            if let Some(ref s) = s_c {
+                                s.set_confirm(Some(SurfaceConfirm {
+                                    title,
+                                    reason,
+                                    password_refused: pw_refused,
+                                    remaining_seconds: rem,
+                                }));
+                                s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
+                            }
+                            #[cfg(not(windows))]
+                            let _ = (title, reason, pw_refused, rem);
+                        });
+                    }
+                    UiOverlayEvent::ConfirmClear { presentation_id } => {
+                        let mut slot = ac_ov.lock().unwrap();
+                        let matches = slot.as_ref().is_some_and(|p| {
+                            p.overlay_review
+                                .is_some_and(|(_, pid)| pid == presentation_id)
+                        });
+                        if matches {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        if matches {
+                            let (timer_enabled, timer_ms) = {
+                                let preferences = pr_ov.lock().unwrap();
+                                (preferences.action_timer_enabled, preferences.action_timer_ms)
+                            };
+                            let conf_c = conf_ov.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(c) = conf_c.upgrade() {
+                                    c.set_action_timer_enabled(timer_enabled);
+                                    c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
+                                }
+                            });
+                            #[cfg(windows)]
+                            let s_c = surf_ov.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                #[cfg(windows)]
+                                if let Some(ref s) = s_c {
+                                    s.set_confirm(None);
+                                }
+                            });
+                        }
+                    }
+                    UiOverlayEvent::Status { state, message } => {
+                        let is_active = matches!(
+                            state.as_str(),
+                            "planning"
+                                | "acting"
+                                | "confirm"
+                                | "waiting"
+                                | "listening"
+                                | "transcribing"
+                                | "speaking"
+                        );
+                        at_ov.store(is_active, Ordering::Release);
+                        let is_error = matches!(state.as_str(), "error" | "failed");
+                        let ended = matches!(state.as_str(), "stopped" | "muted") || is_error;
+                        if mic_ov.load(Ordering::Acquire) || is_error {
+                            let mic_st = map_control_status_to_mic_state(&state);
+                            if ended {
+                                mic_ov.store(false, Ordering::Release);
+                                router_ov.lock().unwrap().mark_mic_stopped();
+                            }
+                            sm_ov.set(mic_st);
+                            #[cfg(windows)]
+                            if let Some(ref s) = surf_ov {
+                                s.set_mic_state(mic_st);
+                            }
+                            let label = match state.as_str() {
+                                "listening" => "Listening",
+                                "ready" => "Ready",
+                                "transcribing" => "Transcribing…",
+                                "speaking" => "Speaking…",
+                                "muted" => "Off",
+                                "planning" => "Thinking",
+                                "acting" => "Acting",
+                                "confirm" => "Waiting for your confirmation",
+                                "waiting" => "Waiting for you",
+                                "paused" => "Paused",
+                                "done" => "Done",
+                                "error" | "failed" => "Error",
+                                _ => "Stopped",
+                            };
+                            crate::models::speech::log_voice_debug(
+                                "status",
+                                &format!("state={state} mic_state={label} detail={message}"),
+                            );
+                            let err_for_ui = is_error.then(|| message.clone());
+                            let w = ui_ov.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = w.upgrade() {
+                                    if ended {
+                                        ui.set_mic_on(false);
+                                    }
+                                    ui.set_mic_state(label.into());
+                                    if let Some(err_msg) = err_for_ui {
+                                        ui.set_mic_error_message(err_msg.into());
+                                    }
+                                }
+                            });
+                        }
+                        let mapped = match state.as_str() {
+                            "listening" => (SurfaceState::Idle, "Listening"),
+                            "transcribing" => (SurfaceState::Planning, "Transcribing…"),
+                            "speaking" => (SurfaceState::Acting, "Speaking…"),
+                            "ready" => (SurfaceState::Idle, "Ready"),
+                            "muted" => (SurfaceState::Idle, "Mic off"),
+                            "planning" => (SurfaceState::Planning, "Planning"),
+                            "acting" => (SurfaceState::Acting, "Working…"),
+                            "waiting" => (SurfaceState::WaitingForUser, "Waiting for you"),
+                            "confirm" => (
+                                SurfaceState::WaitingConfirmation,
+                                "Waiting for confirmation",
+                            ),
+                            "paused" => (SurfaceState::Paused, "Paused"),
+                            "stopped" => (SurfaceState::Stopped, "Stopped"),
+                            "error" | "failed" => (SurfaceState::Failed, "Voice error"),
+                            "done" => (SurfaceState::Done, "Done"),
+                            _ => (SurfaceState::Acting, "Working…"),
+                        };
+                        #[cfg(windows)]
+                        let s_c = surf_ov.clone();
+                        let w = ui_ov.clone();
+                        let ref_fn = refresh_ov.clone();
+                        let refresh_now = matches!(state.as_str(), "ready" | "done" | "stopped");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = w.upgrade() {
+                                u.set_status_label(mapped.1.into());
+                            }
+                            #[cfg(windows)]
+                            if let Some(ref s) = s_c {
+                                s.set_status(mapped.0, mapped.1, message);
+                            }
+                            #[cfg(not(windows))]
+                            let _ = (mapped, message);
+                            if refresh_now {
+                                ref_fn();
+                            }
+                        });
+                    }
+                    UiOverlayEvent::WaitingForUser(waiting) => {
+                        if mp_ov.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        #[cfg(windows)]
+                        if let Some(ref s) = surf_ov {
+                            if waiting {
+                                s.set_status(
+                                    SurfaceState::WaitingForUser,
+                                    "Waiting for you",
+                                    "Will continue automatically when safe.",
+                                );
+                            } else {
+                                s.set_status(SurfaceState::Acting, "Working…", "Continuing…");
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        let _ = waiting;
+                    }
+                    UiOverlayEvent::Cursor {
+                        visible,
+                        x,
+                        y,
+                        click,
+                    } => {
+                        if visible {
+                            crate::overlay::hud_snapshot::set_aries_cursor(Some(
+                                crate::overlay::hud_snapshot::AriesCursorSnapshot {
+                                    x,
+                                    y,
+                                    clicking: click,
+                                    typing: false,
+                                    scale_factor: 1.0,
+                                },
+                            ));
+                        } else {
+                            crate::overlay::hud_snapshot::set_aries_cursor(None);
+                        }
+                    }
+                    UiOverlayEvent::Reply { text, is_final } => {
+                        let trimmed = text.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if is_final {
+                            let mut store = ss_ov.lock().unwrap();
+                            let active_id = store.active_id().to_string();
+                            store.record_turn_for_session(&active_id, "assistant", &trimmed);
+                            if let Err(e) = store.save_to(&sp_ov) {
+                                tracing::warn!(
+                                    error = %e,
+                                    path = %sp_ov.display(),
+                                    "failed to save sessions.json"
+                                );
+                            }
+                        }
+                        let speak_replies = pr_ov.lock().unwrap().speak_replies;
+                        let mic_active = mic_ov.load(Ordering::Acquire);
+                        let show_under_pill = !speak_replies || !mic_active;
+                        let my_reply_gen = reply_gen_ov.fetch_add(1, Ordering::AcqRel) + 1;
+                        let rgen_check = reply_gen_ov.clone();
+                        #[cfg(windows)]
+                        let s_c = surf_ov.clone();
+                        let w = ui_ov.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = w.upgrade() {
+                                u.set_answer_text(trimmed.as_str().into());
+                                u.set_answer_is_error(false);
+                            }
+                            #[cfg(windows)]
+                            if let Some(ref s) = s_c {
+                                if mic_active {
+                                    if is_final {
+                                        s.set_live_caption(&trimmed, "");
+                                    } else {
+                                        s.set_live_caption("", &trimmed);
+                                    }
+                                }
+                                if show_under_pill {
+                                    s.set_reply(Some(trimmed));
+                                    if is_final {
+                                        let s_clear = s_c.clone();
+                                        thread::spawn(move || {
+                                            thread::sleep(Duration::from_secs(4));
+                                            if rgen_check.load(Ordering::Acquire) != my_reply_gen {
+                                                return;
+                                            }
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                if let Some(ref sc) = s_clear {
+                                                    sc.set_reply(None);
+                                                }
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = (mic_active, show_under_pill, is_final, rgen_check, my_reply_gen);
+                        });
+                    }
+                    UiOverlayEvent::Clear => {
+                        crate::overlay::hud_snapshot::set_aries_cursor(None);
+                        crate::overlay::hud_snapshot::set_action_highlight(None);
+                    }
+                }
+            }
+        });
+    }
+
+    // Subscribe to control SessionEvent stream so tray state and active_task stay synced with Owner.
+    {
+        let h_ev = host.clone();
+        let tray_ev = tray.clone();
+        let route_ev = current_route_label.clone();
+        let ss_ev = session_store.clone();
+        let at_ev = active_task.clone();
+        let mic_ev = mic_on.clone();
+        let sm_ev = shared_mic.clone();
+        let router_ev = model_mic_router.clone();
+        #[cfg(windows)]
+        let surf_ev = surface.clone();
+        let ui_ev = ui.as_weak();
+        runtime_handle.spawn(async move {
+            let Ok(mut rx) = h_ev.subscribe_events().await else {
+                return;
+            };
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    crate::control::SessionEvent::State(state) => {
+                        let running = matches!(
+                            state,
+                            crate::control::SessionState::Running
+                                | crate::control::SessionState::Reviewing
+                                | crate::control::SessionState::Listening
+                                | crate::control::SessionState::Editing
+                        );
+                        at_ev.store(running, Ordering::Release);
+                        let _ = tray_ev.update(build_quick_panel(
+                            route_ev.lock().unwrap().clone(),
+                            Some(state),
+                            &ss_ev.lock().unwrap(),
+                        ));
+                    }
+                    crate::control::SessionEvent::Text(text) => {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            let w = ui_ev.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(u) = w.upgrade() {
+                                    u.set_answer_text(trimmed.as_str().into());
+                                    u.set_answer_is_error(false);
+                                }
+                            });
+                        }
+                    }
+                    crate::control::SessionEvent::Error(err) => {
+                        let voice_err = mic_ev.load(Ordering::Acquire) || is_voice_error_text(&err);
+                        if voice_err {
+                            mic_ev.store(false, Ordering::Release);
+                            router_ev.lock().unwrap().mark_mic_stopped();
+                            sm_ev.set(super::state::MicState::Error);
+                            crate::models::speech::log_voice_debug(
+                                "session_error",
+                                &format!("err={err}"),
+                            );
+                        }
+                        #[cfg(windows)]
+                        let s_err = surf_ev.clone();
+                        let w = ui_ev.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            #[cfg(windows)]
+                            if voice_err
+                                && let Some(ref s) = s_err
+                            {
+                                s.set_mic_state(super::state::MicState::Error);
+                                s.set_status(SurfaceState::Failed, "Voice error", err.as_str());
+                            }
+                            if let Some(u) = w.upgrade() {
+                                u.set_answer_text(err.as_str().into());
+                                u.set_answer_is_error(true);
+                                if voice_err {
+                                    u.set_mic_on(false);
+                                    u.set_mic_state("Error".into());
+                                    u.set_mic_error_message(err.into());
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    // Real Stop handler (used by Alt+S, single Escape, Stop button, and Tray Stop)
     let trigger_stop = {
         let tsf = task_stop_flag.clone();
         let at = active_task.clone();
         let mp = manual_paused.clone();
-        let mc = active_model_child.clone();
-        let mtx = active_model_tx.clone();
+        let h_stop = host.clone();
+        let rt_stop = runtime_handle.clone();
+        let ov_stop = overlay_bridge.clone();
         let ac_stop = active_confirm.clone();
         let conf_stop = confirm.as_weak();
         let dd = data_dir.clone();
         let tray_stop = tray.clone();
-        let init_route = init_pname.clone();
+        let route_stop = current_route_label.clone();
         #[cfg(windows)]
         let surf_h = surface.clone();
         let ui_w = ui.as_weak();
@@ -2218,9 +3199,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let mic_stop = mic_on.clone();
         let shared_mic_stop = shared_mic.clone();
         let gen_stop = mic_generation.clone();
+        let router_stop = model_mic_router.clone();
         let ss_stop = session_store.clone();
         Arc::new(move || {
-            gen_stop.fetch_add(1, Ordering::AcqRel);
+            let next_gen = router_stop.lock().unwrap().mark_mic_stopped();
+            gen_stop.store(next_gen, Ordering::Release);
             mic_stop.store(false, Ordering::Release);
             shared_mic_stop.set(super::state::MicState::Off);
             tsf.store(true, Ordering::Release);
@@ -2229,12 +3212,15 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             super::executor::set_manual_paused(false);
             crate::control::physical_gate::clear_physical_key();
             crate::control::physical_gate::set_waiting_for_user(false);
-            // Stop the child runner asynchronously so Stop/Esc never stalls the Slint UI thread.
-            let mc_bg = mc.clone();
-            let mtx_bg = mtx.clone();
-            thread::spawn(move || stop_model_child_gracefully(&mc_bg, &mtx_bg));
+            // Route Stop (including physical Esc) strictly through Host::stop asynchronously
+            // so Stop/Esc never stalls the Slint UI thread.
+            let h = h_stop.clone();
+            rt_stop.spawn(async move {
+                let _ = h.stop().await;
+                let _ = h.set_muted(true).await;
+            });
             let _ = tray_stop.update(build_quick_panel(
-                Some(init_route.clone()),
+                route_stop.lock().unwrap().clone(),
                 Some(crate::control::SessionState::Ready),
                 &ss_stop.lock().unwrap(),
             ));
@@ -2250,19 +3236,13 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                             "Stopped by user",
                         ));
                     }
-                    if let Some((rid, pid, tx)) = pending.bridge {
-                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
-                            review_id: rid,
-                            presentation_id: pid,
-                            allow: false,
-                            verified_physical: false,
-                        });
+                    if let Some((rid, _pid)) = pending.overlay_review {
+                        ov_stop.cancel_review(rid);
                     }
                 }
             }
             crate::overlay::hud_snapshot::set_aries_cursor(None);
             crate::overlay::hud_snapshot::set_action_highlight(None);
-            release_all_modifiers();
             let mode = load_authorized_mode();
             log_action(
                 &dd,
@@ -2310,9 +3290,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let trigger_pause = {
         let at = active_task.clone();
         let mp = manual_paused.clone();
-        let mtx = active_model_tx.clone();
+        let h_p = host.clone();
+        let rt_p = runtime_handle.clone();
         let tray_p = tray.clone();
-        let route_p = init_pname.clone();
+        let route_p = current_route_label.clone();
         let ss_p = session_store.clone();
         #[cfg(windows)]
         let surf_p = surface.clone();
@@ -2322,11 +3303,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
             mp.store(true, Ordering::Release);
             super::executor::set_manual_paused(true);
-            if let Some(tx) = mtx.lock().unwrap().as_ref() {
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::Pause);
-            }
+            let h = h_p.clone();
+            rt_p.spawn(async move {
+                let _ = h.pause().await;
+            });
             let _ = tray_p.update(build_quick_panel(
-                Some(route_p.clone()),
+                route_p.lock().unwrap().clone(),
                 Some(crate::control::SessionState::Paused),
                 &ss_p.lock().unwrap(),
             ));
@@ -2344,23 +3326,23 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let trigger_resume = {
         let at = active_task.clone();
         let mp = manual_paused.clone();
-        let mtx = active_model_tx.clone();
+        let h_r = host.clone();
+        let rt_r = runtime_handle.clone();
         let tray_r = tray.clone();
-        let route_r = init_pname.clone();
+        let route_r = current_route_label.clone();
         let ss_r = session_store.clone();
         #[cfg(windows)]
         let surf_r = surface.clone();
         Arc::new(move || {
-            let had_child = if let Some(tx) = mtx.lock().unwrap().as_ref() {
-                tx.send(crate::overlay::bridge::BridgeCommand::Resume).is_ok()
-            } else {
-                false
-            };
+            let h = h_r.clone();
+            rt_r.spawn(async move {
+                let _ = h.resume().await;
+            });
             mp.store(false, Ordering::Release);
             super::executor::set_manual_paused(false);
-            let running = had_child || at.load(Ordering::Acquire);
+            let running = at.load(Ordering::Acquire);
             let _ = tray_r.update(build_quick_panel(
-                Some(route_r.clone()),
+                route_r.lock().unwrap().clone(),
                 Some(if running {
                     crate::control::SessionState::Running
                 } else {
@@ -2379,21 +3361,23 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         })
     };
 
-    // Helper: create/switch/clear isolated session and stop any running child so zero context leaks.
+    // Helper: create/switch/clear isolated session and reset the control session so zero context leaks.
     let apply_session_change = {
         let ss = session_store.clone();
         let sp = sessions_path.clone();
-        let mc = active_model_child.clone();
-        let mtx = active_model_tx.clone();
+        let h_s = host.clone();
+        let rt_s = runtime_handle.clone();
+        let ov_s = overlay_bridge.clone();
         let at = active_task.clone();
         let tsf = task_stop_flag.clone();
         let mp = manual_paused.clone();
         let mic_s = mic_on.clone();
         let shared_mic_s = shared_mic.clone();
         let gen_s = mic_generation.clone();
+        let router_s = model_mic_router.clone();
         let ac_s = active_confirm.clone();
         let tray_s = tray.clone();
-        let route_s = init_pname.clone();
+        let route_s = current_route_label.clone();
         let ui_s = ui.as_weak();
         #[cfg(windows)]
         let surf_s = surface.clone();
@@ -2421,20 +3405,26 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     store.last_assistant_reply().unwrap_or("").to_string(),
                 )
             };
-            // Terminate any active model runner and reset mic/pause state so old context NEVER bleeds over.
-            gen_s.fetch_add(1, Ordering::AcqRel);
+            // Reset control session and mic/pause state so old context NEVER bleeds over.
+            let next_gen = router_s.lock().unwrap().mark_mic_stopped();
+            gen_s.store(next_gen, Ordering::Release);
             mic_s.store(false, Ordering::Release);
             shared_mic_s.set(super::state::MicState::Off);
             mp.store(false, Ordering::Release);
             super::executor::set_manual_paused(false);
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
-            *ac_s.lock().unwrap() = None;
-            let mc_bg = mc.clone();
-            let mtx_bg = mtx.clone();
-            thread::spawn(move || stop_model_child_gracefully(&mc_bg, &mtx_bg));
+            if let Some(pending) = ac_s.lock().unwrap().take()
+                && let Some((rid, _)) = pending.overlay_review
+            {
+                ov_s.cancel_review(rid);
+            }
+            let h = h_s.clone();
+            rt_s.spawn(async move {
+                let _ = h.reset_session().await;
+            });
             let _ = tray_s.update(build_quick_panel(
-                Some(route_s.clone()),
+                route_s.lock().unwrap().clone(),
                 Some(crate::control::SessionState::Ready),
                 &ss.lock().unwrap(),
             ));
@@ -2442,6 +3432,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             if let Some(ref s) = surf_s {
                 s.set_confirm(None);
                 s.set_reply(None);
+                s.set_mic_state(super::state::MicState::Off);
                 s.set_session_label(title.clone());
                 s.set_status(SurfaceState::Idle, "Ready", "");
             }
@@ -2454,6 +3445,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     u.set_answer_text(last_reply.into());
                     u.set_answer_is_error(false);
                     u.set_status_label("Ready".into());
+                    u.set_mic_on(false);
+                    u.set_mic_state("Off".into());
                 }
             });
         })
@@ -2464,6 +3457,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     #[cfg(windows)]
     {
         let ac_t = active_confirm.clone();
+        let ov_t = overlay_bridge.clone();
         let surf_t = surface.clone();
         _confirm_timer.start(
             slint::TimerMode::Repeated,
@@ -2509,13 +3503,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 "Confirmation timed out",
                             ));
                         }
-                        if let Some((rid, pid, tx)) = expired.bridge {
-                            let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
-                                review_id: rid,
-                                presentation_id: pid,
-                                allow: false,
-                                verified_physical: false,
-                            });
+                        if let Some((rid, _pid)) = expired.overlay_review {
+                            ov_t.cancel_review(rid);
                         }
                         if let Some(ref s) = surf_t {
                             s.set_confirm(None);
@@ -2531,7 +3520,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         );
     }
 
-    // Real command dispatch worker (instant offline commands + delegated full model loop)
+    // Real command dispatch worker routing all Pill/Panel/MainWindow commands
+    // through the single in-process Host control plane (zero child process spawn).
     #[cfg(windows)]
     let dispatch_cmd = {
         let surf_h = surface.clone();
@@ -2541,62 +3531,30 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let hk = hotkey_label.clone();
         let tsf = task_stop_flag.clone();
         let at = active_task.clone();
-        let mc = active_model_child.clone();
-        let mtx = active_model_tx.clone();
+        let h_d = host.clone();
+        let rt_d = runtime_handle.clone();
         let hpr = has_provider_ready.clone();
-        let ap_d = active_provider_id.clone();
-        let toml_d = toml_text.clone();
         let pr_d = prefs.clone();
         let ss_d = session_store.clone();
         let sp_d = sessions_path.clone();
         let refresh = refresh_activity.clone();
         let ui_d = ui.as_weak();
-        let mic_d = mic_on.clone();
-        let shared_mic_d = shared_mic.clone();
         let gen_d = mic_generation.clone();
+        let router_d = model_mic_router.clone();
         move |text: String,
               target_hwnd: Option<isize>,
               target_title: String,
               approved_once: bool,
               voice: bool| {
-            let my_generation = gen_d.fetch_add(1, Ordering::AcqRel) + 1;
-            mic_d.store(voice, Ordering::Release);
-            let next_mic = if voice {
-                super::state::MicState::Listening
-            } else {
-                super::state::MicState::Off
-            };
-            shared_mic_d.set(next_mic);
-            if let Some(ref s) = surf_h {
-                s.set_confirm(None);
-                if !voice {
-                    s.set_reply(None);
+            if voice {
+                if let Some(ui) = ui_d.upgrade() {
+                    ui.invoke_toggle_mic();
                 }
-                s.set_mic_state(next_mic);
+                return;
             }
-            if let Some(ui) = ui_d.upgrade() {
-                ui.set_mic_on(voice);
-                ui.set_mic_state(if voice { "Starting…" } else { "" }.into());
-            }
-            // Signal any in-flight model task to stop immediately WITHOUT blocking the UI thread.
-            // The worker thread waits for clean teardown before spawning the replacement runner.
-            if let Some(tx) = mtx.lock().unwrap().take() {
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::Stop);
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::Quit);
-            }
-            tsf.store(false, Ordering::Release);
-            at.store(true, Ordering::Release);
-            if let Some(ref s) = surf_h {
-                s.set_status(
-                    SurfaceState::Acting,
-                    if voice { "Starting mic…" } else { "Working…" },
-                    &text,
-                );
-            }
-            let ui_bg = ui_d.clone();
-            let mic_bg = mic_d.clone();
-            let shared_mic_bg = shared_mic_d.clone();
-            let gen_bg = gen_d.clone();
+            let req_meta = router_d.lock().unwrap().begin_request();
+            let req_gen = req_meta.as_ref().map(|(g, _, _)| *g);
+            let my_generation = gen_d.fetch_add(1, Ordering::AcqRel) + 1;
             let s_bg = surf_h.clone();
             let c_bg = conf_w.clone();
             let ac_bg = ac.clone();
@@ -2604,309 +3562,62 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let hk_bg = hk.clone();
             let tsf_bg = tsf.clone();
             let at_bg = at.clone();
-            let mc_bg = mc.clone();
-            let mtx_bg = mtx.clone();
+            let h_bg = h_d.clone();
+            let rt_bg = rt_d.clone();
+            let gen_bg = gen_d.clone();
+            let router_bg = router_d.clone();
+            let ui_bg = ui_d.clone();
             let ready = hpr.load(Ordering::Relaxed);
-            let ap_bg = ap_d.clone();
-            let toml_bg = toml_d.clone();
             let pr_bg = pr_d.clone();
             let ss_bg = ss_d.clone();
             let sp_bg = sp_d.clone();
             let ref_bg = refresh.clone();
+            if let Some(ref s) = surf_h {
+                s.set_confirm(None);
+                s.set_reply(None);
+            }
+            tsf.store(false, Ordering::Release);
+            at.store(true, Ordering::Release);
+            if let Some(ref s) = surf_h {
+                s.set_status(SurfaceState::Acting, "Working…", text.as_str());
+            }
             thread::spawn(move || {
-                // Ensure any previous child exits before launching the replacement runner
-                // (runs on the worker thread so the UI thread never blocks).
-                stop_model_child_gracefully(&mc_bg, &mtx_bg);
                 if gen_bg.load(Ordering::Acquire) != my_generation {
-                    return;
-                }
-                // Snapshot the 4-way execution style, active model, and isolated session context.
-                let (exec_style, active_model_opt, custom_instructions, silence_duration_ms, speak_replies) = {
-                    let p = pr_bg.lock().unwrap();
-                    (
-                        p.execution_style.clone(),
-                        p.active_model.clone(),
-                        p.custom_instructions.clone(),
-                        p.silence_duration_ms,
-                        p.speak_replies,
-                    )
-                };
-                let (session_id, session_context) = {
-                    let mut store = ss_bg.lock().unwrap();
-                    let ctx = store.context_prefix_for_active();
-                    if !voice && !text.trim().is_empty() {
-                        store.record_turn("user", &text);
-                        let _ = store.save_to(&sp_bg);
+                    if let Some(rg) = req_gen {
+                        router_bg.lock().unwrap().finish_request(rg);
                     }
-                    (store.active_id().to_string(), ctx)
-                };
-                let full_authorized =
-                    exec_style == "drive" && load_authorized_mode() == PermissionMode::Full;
-                let outcome = if voice {
-                    CommandOutcome::DelegateModel {
-                        prompt: String::new(),
-                    }
-                } else {
-                    execute_surface_command_with_style(
-                        &text,
-                        target_hwnd,
-                        &target_title,
-                        &hk_bg,
-                        DEFAULT_STOP_HOTKEY,
-                        &dd_bg,
-                        &tsf_bg,
-                        approved_once,
-                        ready,
-                        &exec_style,
-                    )
-                };
-                if let CommandOutcome::DelegateModel { prompt } = outcome {
-                    let s_ev = s_bg.clone();
-                    let ac_ev = ac_bg.clone();
-                    let cmd_tx_cb = mtx_bg.clone();
-                    let ui_ev = ui_bg.clone();
-                    let sm_ev = shared_mic_bg.clone();
-                    let ss_ev = ss_bg.clone();
-                    let sp_ev = sp_bg.clone();
-                    let provider = if voice {
-                        "gemini_live".to_string()
-                    } else {
-                        ap_bg.lock().unwrap().clone()
-                    };
-                    let model_override = if voice {
-                        None
-                    } else {
-                        active_model_opt.as_deref()
-                    };
-                    let prompt_with_session = if session_context.is_empty() {
-                        prompt
-                    } else {
-                        format!("{session_context}\nUser request: {prompt}")
-                    };
-                    let session_id_ev = session_id.clone();
-                    let res = run_model_task_from_pill(
-                        &prompt_with_session,
-                        voice,
-                        &provider,
-                        model_override,
-                        &exec_style,
-                        full_authorized,
-                        &session_id,
-                        &toml_bg,
-                        &custom_instructions,
-                        silence_duration_ms,
-                        &dd_bg,
-                        &tsf_bg,
-                        &mc_bg,
-                        &mtx_bg,
-                        move |ev| {
-                            use crate::overlay::bridge::BridgeEvent;
-                            match ev {
-                                BridgeEvent::ConfirmRequest {
-                                    review_id,
-                                    presentation_id,
-                                    action_summary,
-                                    target_app,
-                                    target_window,
-                                    sensitive,
-                                } => {
-                                    let reply_tx = cmd_tx_cb.lock().unwrap().clone();
-                                    let Some(tx) = reply_tx else { return };
-                                    let target = TargetFingerprint {
-                                        app: target_app,
-                                        window_title: target_window.clone(),
-                                        window_id: 0,
-                                        process_id: None,
-                                        element_id: None,
-                                        payload_hash: Some(crate::ui::confirm::hash_payload(&action_summary)),
-                                    };
-                                    let ctrl = ConfirmationController::new(
-                                        action_summary,
-                                        target,
-                                        crate::control::RiskCategory::Sending,
-                                        ActionSource::Model,
-                                        sensitive,
-                                        false,
-                                    );
-                                    let (title, reason) = format_confirm_card(
-                                        &ctrl.action_summary,
-                                        "Sending",
-                                        ctrl.password_refused,
-                                    );
-                                    let rem = ctrl.remaining_seconds;
-                                    let pw_refused = ctrl.password_refused;
-                                    *ac_ev.lock().unwrap() = Some(PendingAction {
-                                        command_text: String::new(),
-                                        target_hwnd: None,
-                                        target_title: target_window,
-                                        controller: ctrl,
-                                        bridge: Some((review_id, presentation_id, tx)),
-                                        mcp_reply: None,
-                                        timer_attested: false,
-                                    });
-                                    let s_c = s_ev.clone();
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(ref s) = s_c {
-                                            s.set_confirm(Some(SurfaceConfirm {
-                                                title,
-                                                reason,
-                                                password_refused: pw_refused,
-                                                remaining_seconds: rem,
-                                            }));
-                                            s.set_status(
-                                                SurfaceState::WaitingConfirmation,
-                                                "Ask",
-                                                "",
-                                            );
-                                        }
-                                    });
-                                }
-                                BridgeEvent::ConfirmClear { presentation_id } => {
-                                    let mut slot = ac_ev.lock().unwrap();
-                                    let matches = slot.as_ref().is_some_and(|p| {
-                                        p.bridge.as_ref().is_some_and(|(_, pid, _)| *pid == presentation_id)
-                                    });
-                                    if matches {
-                                        *slot = None;
-                                    }
-                                    drop(slot);
-                                    if matches {
-                                        let s_c = s_ev.clone();
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            if let Some(ref s) = s_c {
-                                                s.set_confirm(None);
-                                            }
-                                        });
-                                    }
-                                }
-                                BridgeEvent::Reply {
-                                    text: reply_text,
-                                    is_final,
-                                } => {
-                                    let trimmed = reply_text.trim().to_string();
-                                    if trimmed.is_empty() {
-                                        return;
-                                    }
-                                    if is_final {
-                                        let mut store = ss_ev.lock().unwrap();
-                                        store.record_turn_for_session(&session_id_ev, "assistant", &trimmed);
-                                        if let Err(e) = store.save_to(&sp_ev) {
-                                            tracing::warn!(error = %e, path = %sp_ev.display(), "failed to save sessions.json");
-                                        }
-                                    }
-                                    let s_c = s_ev.clone();
-                                    let w = ui_ev.clone();
-                                    let show_under_pill = !speak_replies || !voice;
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(u) = w.upgrade() {
-                                            u.set_answer_text(trimmed.as_str().into());
-                                            u.set_answer_is_error(false);
-                                        }
-                                        if show_under_pill && let Some(ref s) = s_c {
-                                            s.set_reply(Some(trimmed));
-                                        }
-                                    });
-                                }
-                                BridgeEvent::Status { state, message } => {
-                                    if voice {
-                                        let mic_st = map_bridge_status_to_mic_state(&state);
-                                        sm_ev.set(mic_st);
-                                        if let Some(ref s) = s_ev {
-                                            s.set_mic_state(mic_st);
-                                        }
-                                        let label = match state.as_str() {
-                                            "listening" | "ready" | "done" => "Listening",
-                                            "muted" => "Off",
-                                            "planning" => "Thinking",
-                                            "acting" => "Acting",
-                                            "confirm" => "Waiting for your confirmation",
-                                            "waiting" => "Waiting for you",
-                                            "paused" => "Paused",
-                                            _ => "Stopped",
-                                        };
-                                        let w = ui_ev.clone();
-                                        let _ = slint::invoke_from_event_loop(move || {
-                                            if let Some(ui) = w.upgrade() {
-                                                ui.set_mic_state(label.into());
-                                            }
-                                        });
-                                    }
-                                    let mapped = match state.as_str() {
-                                        "listening" => (SurfaceState::Idle, "Listening"),
-                                        "ready" => (SurfaceState::Idle, "Ready"),
-                                        "muted" => (SurfaceState::Idle, "Mic off"),
-                                        "planning" => (SurfaceState::Planning, "Planning"),
-                                        "acting" => (SurfaceState::Acting, "Working…"),
-                                        "waiting" => (SurfaceState::WaitingForUser, "Waiting for you"),
-                                        "confirm" => (SurfaceState::WaitingConfirmation, "Waiting for confirmation"),
-                                        "paused" => (SurfaceState::Paused, "Paused"),
-                                        "stopped" => (SurfaceState::Stopped, "Stopped"),
-                                        "done" => (SurfaceState::Done, "Done"),
-                                        _ => (SurfaceState::Acting, "Working…"),
-                                    };
-                                    let s_c = s_ev.clone();
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(ref s) = s_c {
-                                            s.set_status(mapped.0, mapped.1, message);
-                                        }
-                                    });
-                                }
-                                BridgeEvent::Cursor {
-                                    visible,
-                                    x,
-                                    y,
-                                    click,
-                                } => {
-                                    if visible {
-                                        crate::overlay::hud_snapshot::set_aries_cursor(Some(
-                                            crate::overlay::hud_snapshot::AriesCursorSnapshot {
-                                                x,
-                                                y,
-                                                clicking: click,
-                                                typing: false,
-                                                scale_factor: 1.0,
-                                            },
-                                        ));
-                                    } else {
-                                        crate::overlay::hud_snapshot::set_aries_cursor(None);
-                                    }
-                                }
-                                BridgeEvent::TaskDone { .. } => {}
-                            }
-                        },
-                    );
                     at_bg.store(false, Ordering::Release);
-                    crate::overlay::hud_snapshot::set_aries_cursor(None);
-                    crate::overlay::hud_snapshot::set_action_highlight(None);
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if voice && gen_bg.load(Ordering::Acquire) == my_generation {
-                            mic_bg.store(false, Ordering::Release);
-                            shared_mic_bg.set(super::state::MicState::Off);
-                            if let Some(ref s) = s_bg {
-                                s.set_mic_state(super::state::MicState::Off);
-                            }
-                            if let Some(ui) = ui_bg.upgrade() {
-                                ui.set_mic_on(false);
-                                ui.set_mic_state("Off".into());
-                                if let Err(reason) = &res {
-                                    ui.set_key_feedback(reason.as_str().into());
-                                }
-                            }
-                        }
-                        if let Some(ref s) = s_bg {
-                            match res {
-                                Ok(msg) => s.set_status(SurfaceState::Done, "Done", msg),
-                                Err(msg) if tsf_bg.load(Ordering::Acquire) => {
-                                    s.set_status(SurfaceState::Stopped, "Stopped", msg)
-                                }
-                                Err(msg) => s.set_status(SurfaceState::Failed, "Task failed", msg),
-                            }
-                        }
-                        ref_bg();
-                    });
                     return;
                 }
-                at_bg.store(false, Ordering::Release);
+                let exec_style = pr_bg.lock().unwrap().execution_style.clone();
+                if !text.trim().is_empty() {
+                    let mut store = ss_bg.lock().unwrap();
+                    store.record_turn("user", &text);
+                    let _ = store.save_to(&sp_bg);
+                }
+                // All parsing (`instant::parse_aries`), model routing, permission gating,
+                // preflight, verification, focus handling, and logging run inside control.
+                let outcome = execute_surface_command_with_style(
+                    h_bg.as_ref(),
+                    &rt_bg,
+                    &text,
+                    target_hwnd,
+                    &target_title,
+                    &hk_bg,
+                    DEFAULT_STOP_HOTKEY,
+                    &dd_bg,
+                    &tsf_bg,
+                    approved_once,
+                    ready,
+                    &exec_style,
+                );
+                let delegated = matches!(outcome, CommandOutcome::DelegateModel { .. });
+                if !delegated {
+                    if let Some(rg) = req_gen {
+                        router_bg.lock().unwrap().finish_request(rg);
+                    }
+                    at_bg.store(false, Ordering::Release);
+                }
                 crate::overlay::hud_snapshot::set_aries_cursor(None);
                 let _ = slint::invoke_from_event_loop(move || {
                     match outcome {
@@ -2925,7 +3636,44 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 s.set_status(SurfaceState::Stopped, title, detail);
                             }
                         }
-                        CommandOutcome::DelegateModel { .. } => {}
+                        CommandOutcome::DelegateModel { prompt } => {
+                            let h = h_bg.clone();
+                            let at_del = at_bg.clone();
+                            let router_del = router_bg.clone();
+                            let s_del = s_bg.clone();
+                            let ui_del = ui_bg.clone();
+                            let ref_del = ref_bg.clone();
+                            rt_bg.spawn(async move {
+                                let res = h
+                                    .command(crate::control::CommandOrigin::LocalText, prompt)
+                                    .await;
+                                let still_current = req_gen
+                                    .map(|rg| router_del.lock().unwrap().finish_request(rg))
+                                    .unwrap_or(true);
+                                at_del.store(false, Ordering::Release);
+                                if !still_current {
+                                    return;
+                                }
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Err(err) = res {
+                                        let msg = if h.is_brain_disabled() {
+                                            crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG
+                                                .replace("before using the mic", "first")
+                                        } else {
+                                            err.to_string()
+                                        };
+                                        if let Some(ref s) = s_del {
+                                            s.set_status(SurfaceState::Failed, "Failed", msg.as_str());
+                                        }
+                                        if let Some(u) = ui_del.upgrade() {
+                                            u.set_answer_text(msg.into());
+                                            u.set_answer_is_error(true);
+                                        }
+                                    }
+                                    ref_del();
+                                });
+                            });
+                        }
                         CommandOutcome::NeedsConfirmation {
                             command_text,
                             action_summary,
@@ -2963,7 +3711,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 target_hwnd,
                                 target_title: target_window,
                                 controller: ctrl,
-                                bridge: None,
+                                ask_action: crate::control::AskAction::Allow,
+                                overlay_review: None,
+                                confirm_token: None,
                                 mcp_reply: None,
                                 timer_attested: false,
                             });
@@ -2998,9 +3748,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let disp = dispatch_cmd.clone();
         let tray_ev = tray.clone();
         let surf_h = surface.clone();
-        let mtx_ev = active_model_tx.clone();
+        let h_ev = host.clone();
+        let rt_ev = runtime_handle.clone();
         let ss_ev = session_store.clone();
-        let route_ev = init_pname.clone();
+        let route_ev = current_route_label.clone();
         let conf_ev = confirm.as_weak();
         let _ = thread::Builder::new()
             .name("aries-surface-events".into())
@@ -3018,7 +3769,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let disp = disp.clone();
                     let tray_ev = tray_ev.clone();
                     let surf_h = surf_h.clone();
-                    let mtx_ev = mtx_ev.clone();
+                    let h_ev = h_ev.clone();
+                    let rt_ev = rt_ev.clone();
                     let ss_ev = ss_ev.clone();
                     let route_ev = route_ev.clone();
                     let conf_ev = conf_ev.clone();
@@ -3064,14 +3816,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 }
                                 p.execution_style.clone()
                             };
-                            if let Some(tx) = mtx_ev.lock().unwrap().as_ref() {
-                                let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetExecutionMode {
-                                    mode: next_style.clone(),
-                                    full_mode: false,
-                                });
-                            }
+                            let mode = execution_mode_for_style(&next_style);
+                            let h = h_ev.clone();
+                            rt_ev.spawn(async move {
+                                let _ = h.set_permission_mode_ask().await;
+                                let _ = h.set_execution_mode(mode).await;
+                            });
                             let _ = tray_ev.update(build_quick_panel(
-                                Some(route_ev.clone()),
+                                route_ev.lock().unwrap().clone(),
                                 None,
                                 &ss_ev.lock().unwrap(),
                             ));
@@ -3107,6 +3859,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let conf_w = confirm.as_weak();
         let ac = active_confirm.clone();
+        let ov_t = overlay_bridge.clone();
         let hb_timer = std::sync::Arc::clone(&ui_heartbeat);
         confirm.on_allow_timer_triggered(move || {
             hb_timer.beat("on_allow_timer_triggered");
@@ -3117,10 +3870,26 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let mut probe = pending.controller.clone();
                     match probe.try_allow_once_with_physical_gate(&current) {
                         Ok(()) => {
-                            pending.timer_attested = true;
-                            Ok(())
+                            if let Some((rid, pid)) = pending.overlay_review {
+                                match ov_t.begin_physical_confirm(rid, pid) {
+                                    Some(token) => {
+                                        pending.confirm_token = Some(token);
+                                        pending.timer_attested = true;
+                                        Ok(())
+                                    }
+                                    None => {
+                                        pending.confirm_token = None;
+                                        pending.timer_attested = false;
+                                        Err("Blocked: confirmation requires a real click or keypress on the active prompt.")
+                                    }
+                                }
+                            } else {
+                                pending.timer_attested = true;
+                                Ok(())
+                            }
                         }
                         Err(err) => {
+                            pending.confirm_token = None;
                             pending.timer_attested = false;
                             Err(err.plain_message())
                         }
@@ -3147,25 +3916,28 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         confirm.on_allow_timer_cancelled(move || {
             let mut slot = ac.lock().unwrap();
             if let Some(pending) = slot.as_mut() {
+                pending.confirm_token = None;
                 pending.timer_attested = false;
             }
         });
     }
 
     // Confirmation Allow once -> strictly verified by physical_gate (or bound t=0 timer attestation),
-    // then dispatches the approved action once!
+    // then delivers the approved review activation in-process via UiOverlayBridge.
     let conf_w = confirm.as_weak();
     let ac = active_confirm.clone();
+    let ov_allow = overlay_bridge.clone();
     #[cfg(windows)]
     let disp_conf = dispatch_cmd.clone();
     #[cfg(windows)]
     let surf_allow = surface.clone();
     let hb_allow = std::sync::Arc::clone(&ui_heartbeat);
+    let pr_allow = prefs.clone();
     confirm.on_allow_once_clicked(move || {
         hb_allow.beat("on_allow_once_clicked");
         enum AllowAction {
             Mcp(u64, u64, Arc<Mutex<Option<tokio::sync::oneshot::Sender<crate::overlay::confirm_pipe::ConfirmPipeReply>>>>),
-            Bridge(u64, u64, std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>),
+            Overlay(u64, u64, Option<crate::host::PhysicalConfirmToken>),
             #[cfg(windows)]
             Dispatch(String, Option<isize>, String),
             #[cfg(not(windows))]
@@ -3179,6 +3951,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             };
             let current = pending.controller.target.clone();
             let attested = pending.timer_attested;
+            let token = pending.confirm_token.take();
             pending.timer_attested = false;
             let result = if attested {
                 pending
@@ -3195,9 +3968,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     if let Some((review_id, presentation_id, tx_slot)) = pending.mcp_reply.clone() {
                         *slot = None;
                         AllowAction::Mcp(review_id, presentation_id, tx_slot)
-                    } else if let Some((review_id, presentation_id, tx)) = pending.bridge.clone() {
+                    } else if let Some((review_id, presentation_id)) = pending.overlay_review {
                         *slot = None;
-                        AllowAction::Bridge(review_id, presentation_id, tx)
+                        AllowAction::Overlay(review_id, presentation_id, token)
                     } else {
                         #[cfg(windows)]
                         let act = AllowAction::Dispatch(
@@ -3214,6 +3987,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 Err(err) => AllowAction::Notice(err.plain_message().to_string()),
             }
         };
+        if !matches!(&action, AllowAction::Notice(_)) {
+            let (timer_enabled, timer_ms) = {
+                let preferences = pr_allow.lock().unwrap();
+                (preferences.action_timer_enabled, preferences.action_timer_ms)
+            };
+            if let Some(c) = conf_w.upgrade() {
+                c.set_action_timer_enabled(timer_enabled);
+                c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
+            }
+        }
         match action {
             AllowAction::Mcp(review_id, presentation_id, tx_slot) => {
                 if let Some(tx) = tx_slot.lock().unwrap().take() {
@@ -3234,20 +4017,34 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     let _ = c.hide();
                 }
             }
-            AllowAction::Bridge(review_id, presentation_id, tx) => {
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
-                    review_id,
-                    presentation_id,
-                    allow: true,
-                    verified_physical: true,
-                });
-                #[cfg(windows)]
-                if let Some(ref s) = surf_allow {
-                    s.set_confirm(None);
-                    s.set_status(SurfaceState::Acting, "Working…", "");
-                }
-                if let Some(c) = conf_w.upgrade() {
-                    let _ = c.hide();
+            AllowAction::Overlay(review_id, presentation_id, token) => {
+                let confirmed = match token {
+                    Some(tok) => ov_allow.confirm_with_token(tok),
+                    None => ov_allow.confirm_if_physical(review_id, presentation_id),
+                };
+                if confirmed {
+                    #[cfg(windows)]
+                    if let Some(ref s) = surf_allow {
+                        s.set_confirm(None);
+                        s.set_status(SurfaceState::Acting, "Working…", "");
+                    }
+                    if let Some(c) = conf_w.upgrade() {
+                        let _ = c.hide();
+                    }
+                } else {
+                    let msg = "Try clicking Allow again — physical input check expired or prompt changed.";
+                    #[cfg(windows)]
+                    if let Some(ref s) = surf_allow {
+                        s.set_confirm(Some(SurfaceConfirm {
+                            title: "Try clicking Allow again".into(),
+                            reason: msg.into(),
+                            password_refused: false,
+                            remaining_seconds: 25,
+                        }));
+                    }
+                    if let Some(c) = conf_w.upgrade() {
+                        c.set_decision_notice(msg.into());
+                    }
                 }
             }
             #[cfg(windows)]
@@ -3285,10 +4082,12 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
 
     let conf_w = confirm.as_weak();
     let ac = active_confirm.clone();
+    let ov_deny = overlay_bridge.clone();
+    let pr_deny = prefs.clone();
     #[cfg(windows)]
     let surf_deny = surface.clone();
     confirm.on_deny_clicked(move || {
-        let was_bridge = {
+        let was_review = {
             let mut slot = ac.lock().unwrap();
             if let Some(pending) = slot.take() {
                 let mut ctrl = pending.controller;
@@ -3302,13 +4101,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         ));
                     }
                     true
-                } else if let Some((review_id, presentation_id, tx)) = pending.bridge {
-                    let _ = tx.send(crate::overlay::bridge::BridgeCommand::ConfirmResponse {
-                        review_id,
-                        presentation_id,
-                        allow: false,
-                        verified_physical: false,
-                    });
+                } else if let Some((review_id, _presentation_id)) = pending.overlay_review {
+                    ov_deny.cancel_review(review_id);
                     true
                 } else {
                     false
@@ -3318,15 +4112,23 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
         };
         if let Some(c) = conf_w.upgrade() {
+            let (timer_enabled, timer_ms) = {
+                let preferences = pr_deny.lock().unwrap();
+                (preferences.action_timer_enabled, preferences.action_timer_ms)
+            };
+            c.set_action_timer_enabled(timer_enabled);
+            c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
             let _ = c.hide();
         }
         #[cfg(windows)]
         if let Some(ref s) = surf_deny {
             s.set_confirm(None);
-            if !was_bridge {
+            if !was_review {
                 s.set_status(SurfaceState::Stopped, "Denied", "Action was denied.");
             }
         }
+        #[cfg(not(windows))]
+        let _ = was_review;
     });
 
     // Main window button opens the Pill surface with input focused.
@@ -3341,28 +4143,68 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
 
-    // Mic button and Ctrl+Alt+M. Audio leaves the PC only after a physical "Allow".
+    // Mic button and Alt+Space. Refuses cleanly if no model is selected;
+    // audio leaves the PC only after a physical "Allow" (offline loopback routes stay local).
     #[cfg(windows)]
     {
-        let disp_mic = dispatch_cmd.clone();
         let mic = mic_on.clone();
         let gen_mic = mic_generation.clone();
+        let router_mic = model_mic_router.clone();
         let tsf_mic = task_stop_flag.clone();
         let shared_mic_cb = shared_mic.clone();
         let surf_mic = surface.clone();
-        let mtx_mic = active_model_tx.clone();
+        let h_mic = host.clone();
+        let rt_mic = runtime_handle.clone();
         let consent = voice_consent.clone();
+        let pr_mic = prefs.clone();
+        let toml_mic = toml_text.clone();
         let ui_w = ui.as_weak();
         ui.on_toggle_mic(move || {
-            let currently_on = mic.load(Ordering::Acquire);
-            let runner_tx = mtx_mic.lock().unwrap().clone();
-            match decide_voice_toggle(runner_tx.is_some(), currently_on) {
-                VoiceToggleAction::MuteInPlace => {
-                    if let Some(tx) = runner_tx {
-                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetMicEnabled {
-                            enabled: false,
-                        });
-                    }
+            let (custom_ep, voice_local, stt_model) = {
+                let p = pr_mic.lock().unwrap();
+                let ep = p.custom_endpoint.trim().to_string();
+                (
+                    (!ep.is_empty()).then_some(ep),
+                    p.voice_stays_local,
+                    p.local_stt_model.clone(),
+                )
+            };
+            let (sel_pid, sel_mid) = router_mic
+                .lock()
+                .unwrap()
+                .active_selection()
+                .map(|(p, m)| (Some(p.to_string()), Some(m.to_string())))
+                .unwrap_or((None, None));
+            let local_route = is_local_voice_route(
+                &toml_mic,
+                sel_pid.as_deref(),
+                custom_ep.as_deref(),
+                None,
+            );
+            let route_tag = format_voice_route_tag(
+                &toml_mic,
+                sel_pid.as_deref(),
+                sel_mid.as_deref(),
+                custom_ep.as_deref(),
+                voice_local,
+                &stt_model,
+            );
+            let decision = router_mic
+                .lock()
+                .unwrap()
+                .request_mic_toggle(local_route || consent.load(Ordering::Acquire));
+            match decision {
+                MicToggleDecision::TurnOff { new_generation } => {
+                    gen_mic.store(new_generation, Ordering::Release);
+                    tsf_mic.store(false, Ordering::Release);
+                    crate::models::speech::log_voice_debug(
+                        "mic_off",
+                        &format!("route={route_tag}"),
+                    );
+                    let h = h_mic.clone();
+                    rt_mic.spawn(async move {
+                        let _ = h.set_muted(true).await;
+                    });
                     mic.store(false, Ordering::Release);
                     shared_mic_cb.set(super::state::MicState::Off);
                     if let Some(ref s) = surf_mic {
@@ -3373,63 +4215,147 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         ui.set_mic_state("Off".into());
                     }
                 }
-                VoiceToggleAction::ResumeInPlace => {
-                    if !consent.load(Ordering::Acquire) {
-                        if let Some(ui) = ui_w.upgrade() {
-                            ui.set_active_tab(MainTab::Home);
-                            ui.set_show_voice_consent(true);
-                            let _ = ui.show();
-                        }
-                        return;
-                    }
-                    if let Some(tx) = runner_tx {
-                        let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetMicEnabled {
-                            enabled: true,
-                        });
-                    }
-                    mic.store(true, Ordering::Release);
-                    shared_mic_cb.set(super::state::MicState::Listening);
+                MicToggleDecision::RefusedNoModel { message } => {
+                    mic.store(false, Ordering::Release);
+                    shared_mic_cb.set(super::state::MicState::Off);
                     if let Some(ref s) = surf_mic {
-                        s.set_mic_state(super::state::MicState::Listening);
+                        s.set_mic_state(super::state::MicState::Off);
+                        s.set_status(
+                            SurfaceState::Failed,
+                            "No model selected",
+                            "Open Models to choose a model first.",
+                        );
                     }
                     if let Some(ui) = ui_w.upgrade() {
-                        ui.set_mic_on(true);
-                        ui.set_mic_state("Listening".into());
+                        ui.set_mic_on(false);
+                        ui.set_mic_state("Off".into());
+                        ui.set_mic_error_message(message.into());
                     }
                 }
-                VoiceToggleAction::StartRunner => {
-                    // User toggled mic off while the runner was still booting up: cancel startup cleanly.
-                    if currently_on {
-                        gen_mic.fetch_add(1, Ordering::AcqRel);
-                        tsf_mic.store(true, Ordering::Release);
-                        mic.store(false, Ordering::Release);
-                        shared_mic_cb.set(super::state::MicState::Off);
-                        if let Some(ref s) = surf_mic {
-                            s.set_mic_state(super::state::MicState::Off);
-                            s.set_status(SurfaceState::Idle, "Ready", "");
-                        }
-                        if let Some(ui) = ui_w.upgrade() {
-                            ui.set_mic_on(false);
-                            ui.set_mic_state("Off".into());
-                        }
-                        return;
-                    }
-                    if consent.load(Ordering::Acquire) {
-                        disp_mic(String::new(), None, String::new(), false, true);
-                    } else if let Some(ui) = ui_w.upgrade() {
+                MicToggleDecision::NeedsConsent => {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_mic_error_message("".into());
                         ui.set_active_tab(MainTab::Home);
                         ui.set_show_voice_consent(true);
                         let _ = ui.show();
                     }
                 }
+                MicToggleDecision::TurnOn {
+                    new_generation,
+                    provider_id: _,
+                    model_id: _,
+                } => {
+                    gen_mic.store(new_generation, Ordering::Release);
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_mic_error_message("".into());
+                        ui.set_mic_state("Starting…".into());
+                    }
+                    let h = h_mic.clone();
+                    let router_res = router_mic.clone();
+                    let mic_res = mic.clone();
+                    let sm_res = shared_mic_cb.clone();
+                    let s_res = surf_mic.clone();
+                    let w_res = ui_w.clone();
+                    rt_mic.spawn(async move {
+                        match h.set_muted(false).await {
+                            Ok(()) => {
+                                if !router_res.lock().unwrap().is_current(new_generation) {
+                                    let _ = h.set_muted(true).await;
+                                    return;
+                                }
+                                mic_res.store(true, Ordering::Release);
+                                sm_res.set(super::state::MicState::Listening);
+                                let diag_summary = h
+                                    .audio_diagnostics()
+                                    .map(|d| {
+                                        format!(
+                                            "device={:?} rate_hz={} ch={} peak_rms={:.4} dropped={} xruns={}",
+                                            d.device_name,
+                                            d.sample_rate_hz,
+                                            d.channels,
+                                            d.peak_rms,
+                                            d.dropped_frames,
+                                            d.xrun_count
+                                        )
+                                    })
+                                    .unwrap_or_else(|| "audio_diagnostics=unavailable".into());
+                                crate::models::speech::log_voice_debug(
+                                    "mic_on",
+                                    &format!("local_route={local_route} {route_tag} {diag_summary}"),
+                                );
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ref s) = s_res {
+                                        s.set_mic_state(super::state::MicState::Listening);
+                                    }
+                                    if let Some(ui) = w_res.upgrade() {
+                                        ui.set_mic_on(true);
+                                        ui.set_mic_state("Listening".into());
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                let reverted = router_res
+                                    .lock()
+                                    .unwrap()
+                                    .mark_mic_failed(new_generation);
+                                if !reverted {
+                                    return;
+                                }
+                                mic_res.store(false, Ordering::Release);
+                                sm_res.set(super::state::MicState::Error);
+                                let msg = if h.is_brain_disabled() {
+                                    let sel = router_res
+                                        .lock()
+                                        .unwrap()
+                                        .active_selection()
+                                        .map(|(p, m)| (p.to_string(), m.to_string()));
+                                    if let Some((p, m)) = sel {
+                                        format!(
+                                            "{p} · {m} is selected, but isn't ready yet. Check its API key or sign-in in Models."
+                                        )
+                                    } else {
+                                        crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG.to_string()
+                                    }
+                                } else {
+                                    format!("Could not start mic: {err}")
+                                };
+                                crate::models::speech::log_voice_debug(
+                                    "mic_error",
+                                    &format!("route={route_tag} err={msg}"),
+                                );
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(ref s) = s_res {
+                                        s.set_mic_state(super::state::MicState::Error);
+                                        s.set_status(
+                                            SurfaceState::Failed,
+                                            "Voice error",
+                                            msg.as_str(),
+                                        );
+                                    }
+                                    if let Some(ui) = w_res.upgrade() {
+                                        ui.set_mic_on(false);
+                                        ui.set_mic_state("Error".into());
+                                        ui.set_mic_error_message(msg.into());
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
             }
         });
         let consent = voice_consent.clone();
+        let router_allow = model_mic_router.clone();
         let ui_w = ui.as_weak();
         ui.on_allow_voice(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             if !(is_hook_active() && is_recent_physical_input(PHYSICAL_INPUT_WINDOW_MS)) {
                 ui.set_key_feedback("Blocked: allowing voice needs a real click or keypress.".into());
+                return;
+            }
+            if router_allow.lock().unwrap().active_selection().is_none() {
+                ui.set_show_voice_consent(false);
+                ui.set_mic_error_message(crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG.into());
                 return;
             }
             consent.store(true, Ordering::Release);
@@ -3438,7 +4364,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
 
-    // Global Ctrl+Alt+Space (open centered Pill with caret focused) & Ctrl+Alt+S (stop)!
+    // Global Alt+A (open centered Pill with caret focused), Alt+S (stop), & Alt+Space (mic)!
     tlog("registering global hotkeys");
     #[cfg(windows)]
     {
@@ -3483,8 +4409,9 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let ss_tray = session_store.clone();
     let pr_tray = prefs.clone();
     let pp_tray = prefs_path.clone();
-    let mtx_tray = active_model_tx.clone();
-    let route_tray = init_pname.clone();
+    let h_tray = host.clone();
+    let rt_tray = runtime_handle.clone();
+    let route_tray = current_route_label.clone();
     let _ = thread::Builder::new()
         .name("aries-tray-events".into())
         .spawn(move || {
@@ -3547,14 +4474,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 }
                                 p.execution_style.clone()
                             };
-                            if let Some(tx) = mtx_tray.lock().unwrap().as_ref() {
-                                let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetExecutionMode {
-                                    mode: next_style.clone(),
-                                    full_mode: false,
-                                });
-                            }
+                            let mode = execution_mode_for_style(&next_style);
+                            let h = h_tray.clone();
+                            rt_tray.spawn(async move {
+                                let _ = h.set_permission_mode_ask().await;
+                                let _ = h.set_execution_mode(mode).await;
+                            });
                             let _ = tray_for_loop.update(build_quick_panel(
-                                Some(route_tray.clone()),
+                                route_tray.lock().unwrap().clone(),
                                 None,
                                 &ss_tray.lock().unwrap(),
                             ));
@@ -3719,13 +4646,29 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let refresh_quota = {
         let dd = data_dir.clone();
         let toml_q = toml_text.clone();
-        let ap_q = active_provider_id.clone();
-        let pr_q = prefs.clone();
+        let router_q = model_mic_router.clone();
         let ui_q = ui.as_weak();
         Arc::new(move || {
-            let pid = ap_q.lock().unwrap().clone();
-            let saved = pr_q.lock().unwrap().active_model.clone();
-            let model_id = reconcile_provider_and_model(&toml_q, &pid, saved.as_deref(), None);
+            let sel = router_q
+                .lock()
+                .unwrap()
+                .active_selection()
+                .map(|(p, m)| (p.to_string(), m.to_string()));
+            let Some((pid, model_id)) = sel else {
+                if let Some(u) = ui_q.upgrade() {
+                    u.set_quota_provider_label("No model selected".into());
+                    u.set_quota_model_label("—".into());
+                    u.set_quota_requests_label("0".into());
+                    u.set_quota_tokens_label("0".into());
+                    u.set_quota_cost_label("$0.00".into());
+                    u.set_quota_limits_label("—".into());
+                    u.set_quota_status_note("Choose a model in Models to see usage.".into());
+                    u.set_quota_rpd_fraction(0.0);
+                    u.set_quota_has_cap(false);
+                    u.set_quota_has_external_url(false);
+                }
+                return;
+            };
             let dd_bg = dd.clone();
             let toml_bg = toml_q.clone();
             let w = ui_q.clone();
@@ -3756,61 +4699,395 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         ui.on_refresh_quota(move || rq());
     }
 
-    // Select active provider (persisted in ui_state.json and synced to surface)
-    {
+    // Helper: rebuild unified provider rows from cached key/Codex status (no extra blocking).
+    let refresh_provider_rows = {
+        let toml_r = toml_text.clone();
+        let router_r = model_mic_router.clone();
+        let cx_stat = codex_status_cache.clone();
+        let cx_models = siwc_models_cache.clone();
+        let hpr_r = has_provider_ready.clone();
+        let ui_r = ui.as_weak();
+        Arc::new(move || {
+            let sel = router_r
+                .lock()
+                .unwrap()
+                .active_selection()
+                .map(|(p, m)| (p.to_string(), m.to_string()));
+            let (codex_signed_in, codex_status) = cx_stat.lock().unwrap().clone();
+            let live_models = cx_models.lock().unwrap().clone();
+            let rows = build_provider_rows_unified(
+                &toml_r,
+                sel.as_ref().map(|(p, _)| p.as_str()),
+                sel.as_ref().map(|(_, m)| m.as_str()),
+                codex_signed_in,
+                &codex_status,
+                &live_models,
+            );
+            let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+            hpr_r.store(ready, Ordering::Release);
+            if let Some(u) = ui_r.upgrade() {
+                u.set_providers(ModelRc::new(VecModel::from(rows)));
+                u.set_needs_setup(!ready);
+            }
+        })
+    };
+
+    // Unified single-selection applier: updates UiPreferences, ModelMicRouter, UI, surface,
+    // tray label, quota card, and hot-swaps the live ModelBundle in ControlHandle off UI thread.
+    let apply_model_selection = {
         let toml_sel = toml_text.clone();
         let ap_sel = active_provider_id.clone();
         let pr_sel = prefs.clone();
         let pp_sel = prefs_path.clone();
+        let router_sel = model_mic_router.clone();
+        let route_lbl = current_route_label.clone();
+        let gen_sel = mic_generation.clone();
+        let mic_sel = mic_on.clone();
+        let sm_sel = shared_mic.clone();
+        let tsf_sel = task_stop_flag.clone();
+        let at_sel = active_task.clone();
+        let h_sel = host.clone();
+        let rt_sel = runtime_handle.clone();
+        let dd_sel = data_dir.clone();
+        let tray_sel = tray.clone();
+        let ss_sel = session_store.clone();
         let ui_w = ui.as_weak();
         let rq_sel = refresh_quota.clone();
+        let rpr_sel = refresh_provider_rows.clone();
         #[cfg(windows)]
         let surf_sel = surface.clone();
-        ui.on_select_provider(move |provider_id| {
-            let id = provider_id.to_string();
-            *ap_sel.lock().unwrap() = id.clone();
-            let (pname, pmodel_meta, plocal) = provider_meta(&toml_sel, &id);
-            let resolved_model = reconcile_provider_and_model(&toml_sel, &id, None, None);
-            let display_model = if resolved_model.is_empty() {
-                pmodel_meta
-            } else {
-                resolved_model.clone()
-            };
-            {
+        Arc::new(move |next: Option<(String, String)>, feedback_override: Option<String>| {
+            let effects = router_sel.lock().unwrap().set_selection(
+                next.as_ref().map(|(p, _)| p.as_str()),
+                next.as_ref().map(|(_, m)| m.as_str()),
+            );
+            let active_p = effects.active_provider.clone();
+            let active_m = effects.active_model.clone();
+            gen_sel.store(effects.new_generation, Ordering::Release);
+            *ap_sel.lock().unwrap() = active_p.clone().unwrap_or_default();
+
+            let custom_ep = {
                 let mut p = pr_sel.lock().unwrap();
-                p.active_provider = Some(id.clone());
-                p.active_model = (!resolved_model.is_empty()).then_some(resolved_model);
+                match (&active_p, &active_m) {
+                    (Some(pid), Some(mid)) => {
+                        p.select_model(pid, mid);
+                    }
+                    _ => {
+                        p.clear_selection();
+                    }
+                }
                 let _ = p.save_to(&pp_sel);
-            }
-            let rows = build_provider_rows(&toml_sel, &id);
-            if let Some(ui) = ui_w.upgrade() {
-                ui.set_active_provider_id(id.as_str().into());
-                ui.set_active_provider(pname.as_str().into());
-                ui.set_active_model(display_model.as_str().into());
-                ui.set_active_is_local(plocal);
-                ui.set_providers(ModelRc::new(VecModel::from(rows)));
-                ui.set_key_feedback(
-                    format!("Active provider switched to {pname} ({display_model}).").into(),
+                let ep = p.custom_endpoint.trim().to_string();
+                (!ep.is_empty()).then_some(ep)
+            };
+
+            let (disp_pid, disp_pname, disp_model, disp_local) =
+                crate::ui::main_vm::format_selected_provider_display(
+                    &toml_sel,
+                    active_p.as_deref(),
+                    active_m.as_deref(),
                 );
+            *route_lbl.lock().unwrap() = (!disp_pname.is_empty()).then(|| disp_pname.clone());
+            let _ = tray_sel.update(build_quick_panel(
+                (!disp_pname.is_empty()).then(|| disp_pname.clone()),
+                None,
+                &ss_sel.lock().unwrap(),
+            ));
+
+            if effects.cancel_in_flight {
+                tsf_sel.store(true, Ordering::Release);
+                at_sel.store(false, Ordering::Release);
+            }
+            if effects.stop_mic {
+                mic_sel.store(false, Ordering::Release);
+                sm_sel.set(super::state::MicState::Off);
+            }
+
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_active_provider_id(disp_pid.as_str().into());
+                ui.set_active_provider(disp_pname.as_str().into());
+                ui.set_active_model(disp_model.as_str().into());
+                ui.set_active_is_local(disp_local);
+                ui.set_use_chatgpt_plan(disp_pid == "chatgpt");
+                if disp_pid == "chatgpt" {
+                    ui.set_siwc_selected_model(disp_model.as_str().into());
+                } else {
+                    ui.set_siwc_selected_model("".into());
+                }
+                if effects.stop_mic {
+                    ui.set_mic_on(false);
+                    ui.set_mic_state("Off".into());
+                    ui.set_mic_error_message(crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG.into());
+                } else if !disp_pid.is_empty() {
+                    ui.set_mic_error_message("".into());
+                }
+                let fb = feedback_override.unwrap_or_else(|| {
+                    if disp_pid.is_empty() {
+                        "Model deselected. Choose a model in Models before using the mic."
+                            .to_string()
+                    } else {
+                        format!("Active model set to {disp_pname} · {disp_model}.")
+                    }
+                });
+                ui.set_key_feedback(fb.into());
             }
             #[cfg(windows)]
             if let Some(ref s) = surf_sel {
-                s.set_model(display_model, plocal);
+                s.set_model(disp_model.clone(), disp_local);
+                if effects.stop_mic {
+                    s.set_mic_state(super::state::MicState::Off);
+                    s.set_status(
+                        SurfaceState::Idle,
+                        "No model selected",
+                        "Open Models to choose a model first.",
+                    );
+                }
             }
+            rpr_sel();
             rq_sel();
+
+            // Build & install the replacement ModelBundle off the UI thread.
+            let target_gen = effects.new_generation;
+            let restart_mic = effects.restart_mic_on_new_model;
+            let stop_mic_now = effects.stop_mic;
+            let (voice_local, stt_model) = {
+                let p = pr_sel.lock().unwrap();
+                (p.voice_stays_local, p.local_stt_model.clone())
+            };
+            let toml_bg = toml_sel.clone();
+            let dd_bg = dd_sel.clone();
+            let h_bg = h_sel.clone();
+            let rt_bg = rt_sel.clone();
+            let router_bg = router_sel.clone();
+            let mic_bg = mic_sel.clone();
+            let sm_bg = sm_sel.clone();
+            let w_bg = ui_w.clone();
+            #[cfg(windows)]
+            let s_bg = surf_sel.clone();
+            thread::spawn(move || {
+                let store = crate::config::LayeredCredentialsStore::new(
+                    CredManStore::default(),
+                    crate::config::EnvFileStore::new(dd_bg.join("env")),
+                );
+                let build_res = build_models_for_ui_selection_with_voice(
+                    &toml_bg,
+                    active_p.as_deref(),
+                    active_m.as_deref(),
+                    custom_ep.as_deref(),
+                    UiVoiceRouteOptions {
+                        voice_stays_local: voice_local,
+                        local_stt_model: &stt_model,
+                        local_stt_endpoint_override: None,
+                    },
+                    &store,
+                );
+                if !router_bg.lock().unwrap().is_current(target_gen) {
+                    return;
+                }
+                match build_res {
+                    Ok(bundle) => {
+                        let is_none = active_p.is_none();
+                        rt_bg.spawn(async move {
+                            if !router_bg.lock().unwrap().is_current(target_gen) {
+                                return;
+                            }
+                            if stop_mic_now || is_none {
+                                let _ = h_bg.set_muted(true).await;
+                            }
+                            if !router_bg.lock().unwrap().is_current(target_gen) {
+                                return;
+                            }
+                            if let Err(err) = h_bg.replace_models(bundle).await {
+                                let msg = format!("Could not apply selected model: {err}");
+                                tracing::warn!(error = %err, "replace_models failed");
+                                crate::models::speech::log_voice_debug("replace_models_error", &msg);
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    #[cfg(windows)]
+                                    if let Some(ref s) = s_bg {
+                                        s.set_status(
+                                            SurfaceState::Failed,
+                                            "Model error",
+                                            msg.as_str(),
+                                        );
+                                    }
+                                    if let Some(u) = w_bg.upgrade() {
+                                        u.set_key_feedback(msg.into());
+                                    }
+                                });
+                                return;
+                            }
+                            if restart_mic
+                                && router_bg.lock().unwrap().is_current(target_gen)
+                                && let Err(err) = h_bg.set_muted(false).await
+                                && router_bg.lock().unwrap().mark_mic_failed(target_gen)
+                            {
+                                mic_bg.store(false, Ordering::Release);
+                                sm_bg.set(super::state::MicState::Off);
+                                let msg = format!("Switched model, but mic could not restart: {err}");
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    #[cfg(windows)]
+                                    if let Some(ref s) = s_bg {
+                                        s.set_mic_state(super::state::MicState::Off);
+                                    }
+                                    if let Some(u) = w_bg.upgrade() {
+                                        u.set_mic_on(false);
+                                        u.set_mic_state("Off".into());
+                                        u.set_mic_error_message(msg.into());
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let disabled = crate::models::routing::disabled_models().ok();
+                        let msg = format!(
+                            "Model selected, but not ready to run: {err}"
+                        );
+                        let failed_mic = restart_mic
+                            && router_bg.lock().unwrap().mark_mic_failed(target_gen);
+                        if failed_mic {
+                            mic_bg.store(false, Ordering::Release);
+                            sm_bg.set(super::state::MicState::Off);
+                        }
+                        rt_bg.spawn(async move {
+                            if !router_bg.lock().unwrap().is_current(target_gen) {
+                                return;
+                            }
+                            let _ = h_bg.set_muted(true).await;
+                            if router_bg.lock().unwrap().is_current(target_gen)
+                                && let Some(b) = disabled
+                            {
+                                let _ = h_bg.replace_models(b).await;
+                            }
+                        });
+                        let _ = slint::invoke_from_event_loop(move || {
+                            #[cfg(windows)]
+                            if failed_mic
+                                && let Some(ref s) = s_bg
+                            {
+                                s.set_mic_state(super::state::MicState::Off);
+                            }
+                            if let Some(u) = w_bg.upgrade() {
+                                u.set_key_feedback(msg.clone().into());
+                                if failed_mic {
+                                    u.set_mic_on(false);
+                                    u.set_mic_state("Off".into());
+                                    u.set_mic_error_message(msg.into());
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        })
+    };
+
+    // Global atomic model toggle (click selected model to deselect to None; click another to switch).
+    {
+        let router_t = model_mic_router.clone();
+        let apply_t = apply_model_selection.clone();
+        ui.on_toggle_model(move |provider_id, model_id| {
+            let pid = provider_id.trim().to_string();
+            let mid = model_id.trim().to_string();
+            let already = router_t
+                .lock()
+                .unwrap()
+                .active_selection()
+                .is_some_and(|(p, m)| p == pid && m == mid);
+            if already || pid.is_empty() || mid.is_empty() {
+                apply_t(None, None);
+            } else {
+                apply_t(Some((pid, mid)), None);
+            }
         });
     }
 
-    // Save/remove API key in real Windows Credential Manager (off UI thread, dynamic provider!).
+    // Explicit global deselect.
+    {
+        let apply_c = apply_model_selection.clone();
+        ui.on_clear_model_selection(move || {
+            apply_c(None, None);
+        });
+    }
+
+    // Open API Keys & Advanced targeting a provider WITHOUT changing active model selection.
+    {
+        let toml_mk = toml_text.clone();
+        let ui_mk = ui.as_weak();
+        ui.on_manage_provider_key(move |provider_id| {
+            let pid = provider_id.trim().to_string();
+            let (pname, _, _) = provider_meta(&toml_mk, &pid);
+            if let Some(u) = ui_mk.upgrade() {
+                u.set_key_target_provider_id(pid.into());
+                u.set_key_target_provider_name(pname.into());
+                u.set_models_sub_tab(2);
+            }
+        });
+    }
+
+    // Backward-compatible provider selector delegates to unified single-selection applier.
+    {
+        let toml_sel = toml_text.clone();
+        let router_sel = model_mic_router.clone();
+        let cx_models = siwc_models_cache.clone();
+        let apply_sel = apply_model_selection.clone();
+        ui.on_select_provider(move |provider_id| {
+            let id = provider_id.trim().to_string();
+            if id.is_empty() {
+                apply_sel(None, None);
+                return;
+            }
+            let default_model = if id == "chatgpt" {
+                cx_models
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .map(|(m, _)| m.clone())
+                    .unwrap_or_else(|| crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string())
+            } else {
+                reconcile_provider_and_model(&toml_sel, &id, None, None)
+            };
+            if default_model.is_empty() {
+                apply_sel(None, None);
+                return;
+            }
+            let already = router_sel
+                .lock()
+                .unwrap()
+                .active_selection()
+                .is_some_and(|(p, m)| p == id && m == default_model);
+            if already {
+                apply_sel(None, None);
+            } else {
+                apply_sel(Some((id, default_model)), None);
+            }
+        });
+    }
+
+    // Save/remove API key in real Windows Credential Manager (off UI thread, never changes active selection!).
     let toml_save = toml_text.clone();
     let ui_w = ui.as_weak();
+    let router_save = model_mic_router.clone();
+    let cx_stat_save = codex_status_cache.clone();
+    let cx_models_save = siwc_models_cache.clone();
     let hpr_save = has_provider_ready.clone();
+    let h_save = host.clone();
+    let rt_save = runtime_handle.clone();
+    let dd_save = data_dir.clone();
+    let pr_save = prefs.clone();
     ui.on_save_provider_key(move |provider, raw_key| {
         let toml_c = toml_save.clone();
         let pid = provider.to_string();
         let raw = raw_key.to_string();
         let w = ui_w.clone();
-        let hpr = hpr_save.clone();
+        let router_s = router_save.clone();
+        let cx_stat_s = cx_stat_save.clone();
+        let cx_models_s = cx_models_save.clone();
+        let hpr_s = hpr_save.clone();
+        let h_s = h_save.clone();
+        let rt_s = rt_save.clone();
+        let dd_s = dd_save.clone();
+        let pr_s = pr_save.clone();
         thread::spawn(move || {
             let cred_name = provider_base_url(&toml_c, &pid)
                 .and_then(|(_, c)| c)
@@ -3825,10 +5102,58 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 KeyOpResult::Failed(e) => e,
                 KeyOpResult::Removed { .. } => "Removed".into(),
             };
-            let rows = build_provider_rows(&toml_c, &pid);
-            let ready = rows.iter().any(|p| p.key_configured || p.is_local);
-            hpr.store(ready, Ordering::Release);
+            let active_sel = router_s
+                .lock()
+                .unwrap()
+                .active_selection()
+                .map(|(p, m)| (p.to_string(), m.to_string()));
+            let same_active = active_sel.as_ref().is_some_and(|(p, _)| p == &pid);
+            if same_active
+                && let Some((ap, am)) = active_sel.clone()
+            {
+                let (custom_ep, voice_local, stt_model) = {
+                    let p = pr_s.lock().unwrap();
+                    let ep = p.custom_endpoint.trim().to_string();
+                    (
+                        (!ep.is_empty()).then_some(ep),
+                        p.voice_stays_local,
+                        p.local_stt_model.clone(),
+                    )
+                };
+                let layered = crate::config::LayeredCredentialsStore::new(
+                    CredManStore::default(),
+                    crate::config::EnvFileStore::new(dd_s.join("env")),
+                );
+                if let Ok(bundle) = build_models_for_ui_selection_with_voice(
+                    &toml_c,
+                    Some(&ap),
+                    Some(&am),
+                    custom_ep.as_deref(),
+                    UiVoiceRouteOptions {
+                        voice_stays_local: voice_local,
+                        local_stt_model: &stt_model,
+                        local_stt_endpoint_override: None,
+                    },
+                    &layered,
+                ) {
+                    rt_s.spawn(async move {
+                        let _ = h_s.replace_models(bundle).await;
+                    });
+                }
+            }
             let _ = slint::invoke_from_event_loop(move || {
+                let (codex_signed_in, codex_status) = cx_stat_s.lock().unwrap().clone();
+                let live_models = cx_models_s.lock().unwrap().clone();
+                let rows = build_provider_rows_unified(
+                    &toml_c,
+                    active_sel.as_ref().map(|(p, _)| p.as_str()),
+                    active_sel.as_ref().map(|(_, m)| m.as_str()),
+                    codex_signed_in,
+                    &codex_status,
+                    &live_models,
+                );
+                let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+                hpr_s.store(ready, Ordering::Release);
                 if let Some(ui) = w.upgrade() {
                     ui.set_key_feedback(msg.into());
                     ui.set_providers(ModelRc::new(VecModel::from(rows)));
@@ -3840,12 +5165,30 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
 
     let toml_rm = toml_text.clone();
     let ui_w = ui.as_weak();
+    let router_rm = model_mic_router.clone();
+    let mic_rm = mic_on.clone();
+    let sm_rm = shared_mic.clone();
+    let cx_stat_rm = codex_status_cache.clone();
+    let cx_models_rm = siwc_models_cache.clone();
     let hpr_rm = has_provider_ready.clone();
+    let h_rm = host.clone();
+    let rt_rm = runtime_handle.clone();
+    #[cfg(windows)]
+    let surf_rm = surface.clone();
     ui.on_remove_provider_key(move |provider| {
         let toml_c = toml_rm.clone();
         let pid = provider.to_string();
         let w = ui_w.clone();
-        let hpr = hpr_rm.clone();
+        let router_r = router_rm.clone();
+        let mic_r = mic_rm.clone();
+        let sm_r = sm_rm.clone();
+        let cx_stat_r = cx_stat_rm.clone();
+        let cx_models_r = cx_models_rm.clone();
+        let hpr_r = hpr_rm.clone();
+        let h_r = h_rm.clone();
+        let rt_r = rt_rm.clone();
+        #[cfg(windows)]
+        let s_r = surf_rm.clone();
         thread::spawn(move || {
             let cred_name = provider_base_url(&toml_c, &pid)
                 .and_then(|(_, c)| c)
@@ -3859,14 +5202,50 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 KeyOpResult::Failed(e) => e,
                 _ => "Done.".into(),
             };
-            let rows = build_provider_rows(&toml_c, &pid);
-            let ready = rows.iter().any(|p| p.key_configured || p.is_local);
-            hpr.store(ready, Ordering::Release);
+            let active_sel = router_r
+                .lock()
+                .unwrap()
+                .active_selection()
+                .map(|(p, m)| (p.to_string(), m.to_string()));
+            let same_active = active_sel.as_ref().is_some_and(|(p, _)| p == &pid);
+            if same_active
+                && let Ok(disabled) = crate::models::routing::disabled_models()
+            {
+                let _ = router_r.lock().unwrap().mark_mic_stopped();
+                mic_r.store(false, Ordering::Release);
+                sm_r.set(super::state::MicState::Off);
+                rt_r.spawn(async move {
+                    let _ = h_r.set_muted(true).await;
+                    let _ = h_r.replace_models(disabled).await;
+                });
+            }
             let _ = slint::invoke_from_event_loop(move || {
+                let (codex_signed_in, codex_status) = cx_stat_r.lock().unwrap().clone();
+                let live_models = cx_models_r.lock().unwrap().clone();
+                let rows = build_provider_rows_unified(
+                    &toml_c,
+                    active_sel.as_ref().map(|(p, _)| p.as_str()),
+                    active_sel.as_ref().map(|(_, m)| m.as_str()),
+                    codex_signed_in,
+                    &codex_status,
+                    &live_models,
+                );
+                let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+                hpr_r.store(ready, Ordering::Release);
+                #[cfg(windows)]
+                if same_active
+                    && let Some(ref s) = s_r
+                {
+                    s.set_mic_state(super::state::MicState::Off);
+                }
                 if let Some(ui) = w.upgrade() {
                     ui.set_key_feedback(msg.into());
                     ui.set_providers(ModelRc::new(VecModel::from(rows)));
                     ui.set_needs_setup(!ready);
+                    if same_active {
+                        ui.set_mic_on(false);
+                        ui.set_mic_state("Off".into());
+                    }
                 }
             });
         });
@@ -3913,12 +5292,13 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         }
     });
 
-    // "What interrupts Aries" toggles (saved to ui_state.json, applied live to Pill, aries run & running child).
+    // "What interrupts Aries" toggles (saved to ui_state.json, applied live to physical_gate & control plane).
     {
         let ui_w = ui.as_weak();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
-        let mtx = active_model_tx.clone();
+        let h_i = host.clone();
+        let rt_i = runtime_handle.clone();
         ui.on_toggle_mouse_pauses(move || {
             let (mouse, keyboard) = {
                 let mut p = pr.lock().unwrap();
@@ -3927,12 +5307,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 (p.mouse_pauses, p.keyboard_pauses)
             };
             crate::control::physical_gate::set_pause_settings(mouse, keyboard);
-            if let Some(tx) = mtx.lock().unwrap().as_ref() {
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::InterruptSettings {
-                    mouse_pauses: mouse,
-                    keyboard_pauses: keyboard,
-                });
-            }
+            let h = h_i.clone();
+            rt_i.spawn(async move {
+                let _ = h.set_interrupt_prefs(mouse, keyboard).await;
+            });
             if let Some(u) = ui_w.upgrade() {
                 u.set_mouse_pauses(mouse);
             }
@@ -3942,7 +5320,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let ui_w = ui.as_weak();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
-        let mtx = active_model_tx.clone();
+        let h_i = host.clone();
+        let rt_i = runtime_handle.clone();
         ui.on_toggle_keyboard_pauses(move || {
             let (mouse, keyboard) = {
                 let mut p = pr.lock().unwrap();
@@ -3951,12 +5330,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 (p.mouse_pauses, p.keyboard_pauses)
             };
             crate::control::physical_gate::set_pause_settings(mouse, keyboard);
-            if let Some(tx) = mtx.lock().unwrap().as_ref() {
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::InterruptSettings {
-                    mouse_pauses: mouse,
-                    keyboard_pauses: keyboard,
-                });
-            }
+            let h = h_i.clone();
+            rt_i.spawn(async move {
+                let _ = h.set_interrupt_prefs(mouse, keyboard).await;
+            });
             if let Some(u) = ui_w.upgrade() {
                 u.set_keyboard_pauses(keyboard);
             }
@@ -3990,9 +5367,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let tray_ask = tray.clone();
     let pr_ask = prefs.clone();
     let pp_ask = prefs_path.clone();
-    let mtx_ask = active_model_tx.clone();
+    let h_ask = host.clone();
+    let rt_ask = runtime_handle.clone();
     let ss_ask = session_store.clone();
-    let route_ask = init_pname.clone();
+    let route_ask = current_route_label.clone();
     ui.on_switch_to_ask(move || {
         let _ = store_ask_mode();
         set_full_mode_indicator(false);
@@ -4004,14 +5382,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
             p.execution_style.clone()
         };
-        if let Some(tx) = mtx_ask.lock().unwrap().as_ref() {
-            let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetExecutionMode {
-                mode: next_style.clone(),
-                full_mode: false,
-            });
-        }
+        let mode = execution_mode_for_style(&next_style);
+        let h = h_ask.clone();
+        rt_ask.spawn(async move {
+            let _ = h.set_permission_mode_ask().await;
+            let _ = h.set_execution_mode(mode).await;
+        });
         let _ = tray_ask.update(build_quick_panel(
-            Some(route_ask.clone()),
+            route_ask.lock().unwrap().clone(),
             None,
             &ss_ask.lock().unwrap(),
         ));
@@ -4038,17 +5416,19 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let ss = session_store.clone();
         let sp = sessions_path.clone();
-        let mc = active_model_child.clone();
-        let mtx = active_model_tx.clone();
+        let h_d = host.clone();
+        let rt_d = runtime_handle.clone();
+        let ov_d = overlay_bridge.clone();
         let at = active_task.clone();
         let tsf = task_stop_flag.clone();
         let mp = manual_paused.clone();
         let mic_d = mic_on.clone();
         let shared_mic_d = shared_mic.clone();
         let gen_d = mic_generation.clone();
+        let router_d = model_mic_router.clone();
         let ac_d = active_confirm.clone();
         let tray_d = tray.clone();
-        let route_d = init_pname.clone();
+        let route_d = current_route_label.clone();
         let ui_w = ui.as_weak();
         #[cfg(windows)]
         let surf_d = surface.clone();
@@ -4072,20 +5452,26 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 )
             };
             if deleted_active {
-                gen_d.fetch_add(1, Ordering::AcqRel);
+                let next_gen = router_d.lock().unwrap().mark_mic_stopped();
+                gen_d.store(next_gen, Ordering::Release);
                 mic_d.store(false, Ordering::Release);
                 shared_mic_d.set(super::state::MicState::Off);
                 mp.store(false, Ordering::Release);
                 super::executor::set_manual_paused(false);
                 tsf.store(true, Ordering::Release);
                 at.store(false, Ordering::Release);
-                *ac_d.lock().unwrap() = None;
-                let mc_bg = mc.clone();
-                let mtx_bg = mtx.clone();
-                thread::spawn(move || stop_model_child_gracefully(&mc_bg, &mtx_bg));
+                if let Some(pending) = ac_d.lock().unwrap().take()
+                    && let Some((rid, _)) = pending.overlay_review
+                {
+                    ov_d.cancel_review(rid);
+                }
+                let h = h_d.clone();
+                rt_d.spawn(async move {
+                    let _ = h.reset_session().await;
+                });
             }
             let _ = tray_d.update(build_quick_panel(
-                Some(route_d.clone()),
+                route_d.lock().unwrap().clone(),
                 Some(crate::control::SessionState::Ready),
                 &ss.lock().unwrap(),
             ));
@@ -4097,6 +5483,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                     u.set_answer_text(last_reply.into());
                     u.set_answer_is_error(false);
                     u.set_status_label("Ready".into());
+                    u.set_mic_on(false);
+                    u.set_mic_state("Off".into());
                 }
             }
             #[cfg(windows)]
@@ -4105,6 +5493,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             {
                 s.set_confirm(None);
                 s.set_reply(None);
+                s.set_mic_state(super::state::MicState::Off);
                 s.set_session_label(title);
                 s.set_status(SurfaceState::Idle, "Ready", "");
             }
@@ -4114,7 +5503,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let ss = session_store.clone();
         let sp = sessions_path.clone();
         let tray_r = tray.clone();
-        let route_r = init_pname.clone();
+        let route_r = current_route_label.clone();
         let ui_w = ui.as_weak();
         #[cfg(windows)]
         let surf_r = surface.clone();
@@ -4130,7 +5519,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 (store.active_title().to_string(), session_rows_from_store(&store))
             };
             let _ = tray_r.update(build_quick_panel(
-                Some(route_r.clone()),
+                route_r.lock().unwrap().clone(),
                 Some(crate::control::SessionState::Ready),
                 &ss.lock().unwrap(),
             ));
@@ -4147,17 +5536,19 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let ss = session_store.clone();
         let sp = sessions_path.clone();
-        let mc = active_model_child.clone();
-        let mtx = active_model_tx.clone();
+        let h_c = host.clone();
+        let rt_c = runtime_handle.clone();
+        let ov_c = overlay_bridge.clone();
         let at = active_task.clone();
         let tsf = task_stop_flag.clone();
         let mp = manual_paused.clone();
         let mic_c = mic_on.clone();
         let shared_mic_c = shared_mic.clone();
         let gen_c = mic_generation.clone();
+        let router_c = model_mic_router.clone();
         let ac_c = active_confirm.clone();
         let tray_c = tray.clone();
-        let route_c = init_pname.clone();
+        let route_c = current_route_label.clone();
         let ui_w = ui.as_weak();
         #[cfg(windows)]
         let surf_c = surface.clone();
@@ -4170,19 +5561,25 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 }
                 (store.active_title().to_string(), session_rows_from_store(&store))
             };
-            gen_c.fetch_add(1, Ordering::AcqRel);
+            let next_gen = router_c.lock().unwrap().mark_mic_stopped();
+            gen_c.store(next_gen, Ordering::Release);
             mic_c.store(false, Ordering::Release);
             shared_mic_c.set(super::state::MicState::Off);
             mp.store(false, Ordering::Release);
             super::executor::set_manual_paused(false);
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
-            *ac_c.lock().unwrap() = None;
-            let mc_bg = mc.clone();
-            let mtx_bg = mtx.clone();
-            thread::spawn(move || stop_model_child_gracefully(&mc_bg, &mtx_bg));
+            if let Some(pending) = ac_c.lock().unwrap().take()
+                && let Some((rid, _)) = pending.overlay_review
+            {
+                ov_c.cancel_review(rid);
+            }
+            let h = h_c.clone();
+            rt_c.spawn(async move {
+                let _ = h.reset_session().await;
+            });
             let _ = tray_c.update(build_quick_panel(
-                Some(route_c.clone()),
+                route_c.lock().unwrap().clone(),
                 Some(crate::control::SessionState::Ready),
                 &ss.lock().unwrap(),
             ));
@@ -4192,11 +5589,14 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 u.set_answer_text("".into());
                 u.set_answer_is_error(false);
                 u.set_status_label("Ready".into());
+                u.set_mic_on(false);
+                u.set_mic_state("Off".into());
             }
             #[cfg(windows)]
             if let Some(ref s) = surf_c {
                 s.set_confirm(None);
                 s.set_reply(None);
+                s.set_mic_state(super::state::MicState::Off);
                 s.set_session_label(title);
                 s.set_status(SurfaceState::Idle, "Ready", "");
             }
@@ -4256,7 +5656,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let conf_w = confirm.as_weak();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
+        let ac_timer = active_confirm.clone();
         ui.on_toggle_action_timer(move || {
+            if ac_timer.lock().unwrap().as_ref().is_some_and(|pending| {
+                matches!(
+                    pending.ask_action,
+                    crate::control::AskAction::WaitTwoSeconds(_)
+                )
+            }) {
+                return;
+            }
             let next = {
                 let mut p = pr.lock().unwrap();
                 p.action_timer_enabled = !p.action_timer_enabled;
@@ -4513,9 +5922,10 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     let tray_full = tray.clone();
     let pr_full = prefs.clone();
     let pp_full = prefs_path.clone();
-    let mtx_full = active_model_tx.clone();
+    let h_full = host.clone();
+    let rt_full = runtime_handle.clone();
     let ss_full = session_store.clone();
-    let route_full = init_pname.clone();
+    let route_full = current_route_label.clone();
     ui.on_confirm_enable_full(move || {
         let physical_ok = is_hook_active() && is_recent_physical_input(PHYSICAL_INPUT_WINDOW_MS);
         if !physical_ok {
@@ -4527,40 +5937,43 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             }
             return;
         }
-        match authorize_full_mode_from_ui(true, true)
-            .and_then(|token| store_full_mode_consent(&token))
-        {
-            Ok(()) => {
-                set_full_mode_indicator(true);
-                {
-                    let mut p = pr_full.lock().unwrap();
-                    p.execution_style = "drive".into();
-                    let _ = p.save_to(&pp_full);
-                }
-                if let Some(tx) = mtx_full.lock().unwrap().as_ref() {
-                    let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetExecutionMode {
-                        mode: "drive".into(),
-                        full_mode: true,
+        match authorize_full_mode_from_ui(true, true) {
+            Ok(token) => match store_full_mode_consent(&token) {
+                Ok(()) => {
+                    set_full_mode_indicator(true);
+                    {
+                        let mut p = pr_full.lock().unwrap();
+                        p.execution_style = "drive".into();
+                        let _ = p.save_to(&pp_full);
+                    }
+                    let h = h_full.clone();
+                    rt_full.spawn(async move {
+                        let _ = h.set_permission_mode_full(token).await;
+                        let _ = h.set_execution_mode(crate::control::ExecutionMode::Standard).await;
                     });
+                    let _ = tray_full.update(build_quick_panel(
+                        route_full.lock().unwrap().clone(),
+                        None,
+                        &ss_full.lock().unwrap(),
+                    ));
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_full_mode_active(true);
+                        ui.set_execution_style("drive".into());
+                        ui.set_key_feedback(
+                            "Full mode enabled. Press Alt+S or Esc to stop at any time.".into(),
+                        );
+                    }
+                    #[cfg(windows)]
+                    if let Some(ref s) = surf_full {
+                        s.set_full(true);
+                    }
                 }
-                let _ = tray_full.update(build_quick_panel(
-                    Some(route_full.clone()),
-                    None,
-                    &ss_full.lock().unwrap(),
-                ));
-                if let Some(ui) = ui_w.upgrade() {
-                    ui.set_full_mode_active(true);
-                    ui.set_execution_style("drive".into());
-                    ui.set_key_feedback(
-                        "Full mode enabled. Press Alt+S or Esc to stop at any time."
-                            .into(),
-                    );
+                Err(e) => {
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_key_feedback(format!("Could not enable Full mode: {e}").into());
+                    }
                 }
-                #[cfg(windows)]
-                if let Some(ref s) = surf_full {
-                    s.set_full(true);
-                }
-            }
+            },
             Err(e) => {
                 if let Some(ui) = ui_w.upgrade() {
                     ui.set_key_feedback(format!("Could not enable Full mode: {e}").into());
@@ -4634,6 +6047,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             use std::io::Write;
             use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
+            // Local non-desktop UI helper: copy text to system clipboard (no secrets in argv/logs).
             let Ok(mut child) = Command::new("clip.exe")
                 .creation_flags(0x0800_0000)
                 .stdin(Stdio::piped())
@@ -4676,34 +6090,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let pr = prefs.clone();
         let pp = prefs_path.clone();
         let ui_w = ui.as_weak();
-        ui.on_toggle_live_mode(move |on| {
-            let local_only = {
-                let mut p = pr.lock().unwrap();
-                if on && (p.voice_stays_local || !p.local_stt_model.is_empty()) {
-                    false
-                } else {
-                    p.live_mode = on;
-                    let _ = p.save_to(&pp);
-                    p.live_mode
-                }
-            };
-            if let Some(u) = ui_w.upgrade() {
-                if on && !local_only {
-                    u.set_live_mode(false);
-                    u.set_stt_feedback(
-                        "Live mode stays off while local-only speech to text is enabled.".into(),
-                    );
-                } else if u.get_mic_on() != on {
-                    u.invoke_toggle_mic();
-                }
-            }
-        });
-    }
-    {
-        let pr = prefs.clone();
-        let pp = prefs_path.clone();
-        let ui_w = ui.as_weak();
-        let mtx_s = active_model_tx.clone();
+        let h_s = host.clone();
+        let rt_s = runtime_handle.clone();
         ui.on_set_execution_style(move |style| {
             let s = style.to_string();
             let full_auth = load_authorized_mode() == PermissionMode::Full;
@@ -4719,14 +6107,28 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 p.execution_style = s.clone();
                 let _ = p.save_to(&pp);
             }
-            if let Some(tx) = mtx_s.lock().unwrap().as_ref() {
-                let _ = tx.send(crate::overlay::bridge::BridgeCommand::SetExecutionMode {
-                    mode: s.clone(),
-                    full_mode: s == "drive" && full_auth,
-                });
-            }
+            let mode = execution_mode_for_style(&s);
+            let h = h_s.clone();
+            rt_s.spawn(async move {
+                let _ = h.set_execution_mode(mode).await;
+            });
             if let Some(u) = ui_w.upgrade() {
                 u.set_execution_style(s.into());
+            }
+        });
+    }
+    {
+        let pr = prefs.clone();
+        let pp = prefs_path.clone();
+        let ui_w = ui.as_weak();
+        ui.on_toggle_background_mode(move |on| {
+            {
+                let mut p = pr.lock().unwrap();
+                p.background_mode = on;
+                let _ = p.save_to(&pp);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_background_mode(on);
             }
         });
     }
@@ -4836,6 +6238,28 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let aa = all_activity.clone();
         let dd = data_dir.clone();
         let ui_w = ui.as_weak();
+        ui.on_clear_history_log(move || {
+            aa.lock().unwrap().clear();
+            let telem_dir = dd.join("telemetry");
+            if let Ok(entries) = std::fs::read_dir(&telem_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("action_log-") && name.ends_with(".jsonl") {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_activity_rows(ModelRc::new(VecModel::from(Vec::<crate::ui::ActivityRow>::new())));
+                u.set_skipped_log_lines(0);
+                u.set_diagnostic_feedback("History cleared.".into());
+            }
+        });
+    }
+    {
+        let aa = all_activity.clone();
+        let dd = data_dir.clone();
+        let ui_w = ui.as_weak();
         ui.on_export_activity_csv(move || {
             let path = dd.join("history_export.csv");
             let mut csv = String::from("time,source,request,outcome,latency_ms,model_calls\n");
@@ -4870,13 +6294,13 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 format!(
                     "Aries Diagnostic Report\nVersion: {}\nPrimary provider: {}\nCustom endpoint set: {}\nHelper/Decision: {} ({})\nExecution style: {}\nVoice local: {}\nLocal STT model: {}\nHide password managers: {}\nStealth capture exclude: {}\nConfirm risky: {} ({} s)\n",
                     env!("CARGO_PKG_VERSION"),
-                    p.active_provider.as_deref().unwrap_or("gemini"),
+                    p.active_provider.as_deref().unwrap_or("none"),
                     !p.custom_endpoint.trim().is_empty(),
                     p.decider_provider,
                     p.decider_model,
                     p.execution_style,
                     p.voice_stays_local,
-                    if p.local_stt_model.is_empty() { "cloud" } else { &p.local_stt_model },
+                    if p.local_stt_model.is_empty() { "default-local" } else { &p.local_stt_model },
                     p.hide_password_managers,
                     p.stealth_exclude_capture,
                     p.confirm_risky,
@@ -4918,6 +6342,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         ui.on_open_data_folder(move || {
             #[cfg(windows)]
             {
+                // Local non-desktop UI helper: open local data directory in Explorer (no secrets).
                 let _ = std::process::Command::new("explorer.exe").arg(&dd).spawn();
             }
         });
@@ -5028,245 +6453,163 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
 
-    // ChatGPT / Codex CLI login plan (uses shared siwc_auth created above)
+    // CodexOAuth / Codex CLI startup state (never blocks UI thread, never forces ChatGPT selected!)
     {
-        let summary = siwc_auth.account_summary();
-        ui.set_siwc_connected(summary.connected);
-        ui.set_siwc_account_label(summary.label.into());
-        ui.set_siwc_selected_model(summary.selected_model_slug.into());
-        if summary.connected {
-            ui.set_siwc_is_error(false);
-            ui.set_siwc_status_text("Signed in via OpenAI (store: false, stream: true).".into());
-            // Populate live account model list off the UI thread (zero blocking).
-            let auth_m = siwc_auth.clone();
-            let ui_w = ui.as_weak();
-            thread::spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    return;
-                };
-                let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(auth_m);
-                let res = rt.block_on(client.list_models());
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(u) = ui_w.upgrade() {
-                        match res {
-                            Ok(models) => {
-                                crate::models::siwc_auth::trace_siwc(&format!(
-                                    "startup_models_loaded={}",
-                                    models.len()
-                                ));
-                                u.set_siwc_is_error(false);
-                                let rows: Vec<crate::ui::SiwcModelRow> = models
-                                    .into_iter()
-                                    .map(|m| crate::ui::SiwcModelRow {
-                                        slug: m.slug.into(),
-                                        display_name: m.display_name.into(),
-                                    })
-                                    .collect();
-                                if rows.is_empty() {
+        let active_chatgpt_model = model_mic_router
+            .lock()
+            .unwrap()
+            .active_selection()
+            .filter(|(p, _)| *p == "chatgpt")
+            .map(|(_, m)| m.to_string())
+            .unwrap_or_default();
+        ui.set_siwc_selected_model(active_chatgpt_model.into());
+        let cx_stat = codex_status_cache.clone();
+        let cx_models = siwc_models_cache.clone();
+        let toml_cx = toml_text.clone();
+        let router_cx = model_mic_router.clone();
+        let hpr_cx = has_provider_ready.clone();
+        let rt_cx = runtime_handle.clone();
+        let ui_w = ui.as_weak();
+        thread::spawn(move || {
+            let codex_auth = Arc::new(crate::models::codex_oauth::CodexOAuthManager::production());
+            let status_opt = codex_auth.status().ok();
+            let codex_signed_in = status_opt.as_ref().is_some_and(|s| s.signed_in);
+            let label = status_opt
+                .as_ref()
+                .and_then(|s| s.email.clone())
+                .unwrap_or_else(|| "CodexOAuth".into());
+            let status_text = if codex_signed_in {
+                "Signed in with CodexOAuth.".to_string()
+            } else {
+                "Not signed in".to_string()
+            };
+            *cx_stat.lock().unwrap() = (codex_signed_in, status_text.clone());
+            let w_init = ui_w.clone();
+            let toml_i = toml_cx.clone();
+            let router_i = router_cx.clone();
+            let cx_models_i = cx_models.clone();
+            let hpr_i = hpr_cx.clone();
+            let status_i = status_text.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let sel = router_i
+                    .lock()
+                    .unwrap()
+                    .active_selection()
+                    .map(|(p, m)| (p.to_string(), m.to_string()));
+                let live_models = cx_models_i.lock().unwrap().clone();
+                let rows = build_provider_rows_unified(
+                    &toml_i,
+                    sel.as_ref().map(|(p, _)| p.as_str()),
+                    sel.as_ref().map(|(_, m)| m.as_str()),
+                    codex_signed_in,
+                    &status_i,
+                    &live_models,
+                );
+                let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+                hpr_i.store(ready, Ordering::Release);
+                if let Some(u) = w_init.upgrade() {
+                    u.set_siwc_connected(codex_signed_in);
+                    u.set_siwc_account_label(label.into());
+                    u.set_siwc_is_error(false);
+                    if codex_signed_in {
+                        u.set_siwc_status_text(status_i.into());
+                    }
+                    u.set_providers(ModelRc::new(VecModel::from(rows)));
+                    u.set_needs_setup(!ready);
+                }
+            });
+            if codex_signed_in {
+                let w = ui_w;
+                let cx_stat_m = cx_stat;
+                rt_cx.spawn(async move {
+                    let client =
+                        crate::models::brain::codex_responses::CodexResponsesClient::production(
+                            codex_auth,
+                        );
+                    let res = client.list_models().await;
+                    if let Ok(ref models) = res {
+                        *cx_models.lock().unwrap() = models
+                            .iter()
+                            .map(|m| (m.id.clone(), m.display_name.clone()))
+                            .collect();
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let sel = router_cx
+                            .lock()
+                            .unwrap()
+                            .active_selection()
+                            .map(|(p, m)| (p.to_string(), m.to_string()));
+                        let (signed_in, stat_txt) = cx_stat_m.lock().unwrap().clone();
+                        let live_models = cx_models.lock().unwrap().clone();
+                        let prov_rows = build_provider_rows_unified(
+                            &toml_cx,
+                            sel.as_ref().map(|(p, _)| p.as_str()),
+                            sel.as_ref().map(|(_, m)| m.as_str()),
+                            signed_in,
+                            &stat_txt,
+                            &live_models,
+                        );
+                        let ready = prov_rows
+                            .iter()
+                            .any(|p| p.key_configured || p.is_local || p.auth_ready);
+                        hpr_cx.store(ready, Ordering::Release);
+                        if let Some(u) = w.upgrade() {
+                            match res {
+                                Ok(models) => {
+                                    u.set_siwc_is_error(false);
+                                    let rows: Vec<crate::ui::SiwcModelRow> = models
+                                        .into_iter()
+                                        .map(|m| crate::ui::SiwcModelRow {
+                                            slug: m.id.into(),
+                                            display_name: m.display_name.into(),
+                                        })
+                                        .collect();
+                                    if rows.is_empty() {
+                                        u.set_siwc_status_text(
+                                            "Connected, but CodexOAuth returned 0 models. Click Refresh models."
+                                                .into(),
+                                        );
+                                    }
+                                    u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
+                                }
+                                Err(e) => {
+                                    u.set_siwc_is_error(true);
                                     u.set_siwc_status_text(
-                                        "Connected, but OpenAI returned 0 listable models. Click Refresh models.".into(),
+                                        format!("Signed in, but could not load models: {e}").into(),
                                     );
                                 }
-                                u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
                             }
-                            Err(e) => {
-                                crate::models::siwc_auth::trace_siwc("startup_models_err");
-                                u.set_siwc_is_error(true);
-                                u.set_siwc_status_text(
-                                    format!("Signed in, but could not load models: {e}").into(),
-                                );
-                            }
+                            u.set_providers(ModelRc::new(VecModel::from(prov_rows)));
+                            u.set_needs_setup(!ready);
                         }
-                    }
+                    });
                 });
-            });
-        }
+            }
+        });
     }
     {
-        let auth_in = siwc_auth.clone();
         let cancel_in = siwc_cancel.clone();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
         let ap = active_provider_id.clone();
-        let toml_siwc = toml_text.clone();
         let ui_w = ui.as_weak();
         #[cfg(windows)]
         let surf_siwc_in = surface.clone();
         ui.on_siwc_sign_in(move || {
-            let (epoch, notify) = cancel_in.begin();
-            let cancel_chk = cancel_in.clone();
-            let auth_t = auth_in.clone();
-            let pr_t = pr.clone();
-            let pp_t = pp.clone();
-            let ap_t = ap.clone();
-            let toml_t = toml_siwc.clone();
-            let w = ui_w.clone();
-            #[cfg(windows)]
-            let surf_in_t = surf_siwc_in.clone();
-            let existing_id = {
-                let s = auth_in.account_summary();
-                (!s.account_id.is_empty()).then_some(s.account_id)
-            };
-            if let Some(u) = ui_w.upgrade() {
-                u.set_siwc_busy(true);
-                u.set_siwc_is_error(false);
-                u.set_siwc_status_text("Opening OpenAI sign-in in your browser…".into());
-            }
-            thread::spawn(move || {
-                crate::models::siwc_auth::trace_siwc("start_sign_in");
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    return;
-                };
-                let res = rt.block_on(async {
-                    let (listener, pending, auth_url) =
-                        auth_t.start_sign_in(existing_id.as_deref()).await?;
-                    if !cancel_chk.is_current(epoch) {
-                        return Err(crate::models::siwc_auth::SiwcError::AccessDenied(
-                            "Sign-in cancelled.".into(),
-                        ));
-                    }
-                    // Never log `auth_url` (may contain `id_token_hint`).
-                    open_url_in_default_browser(&auth_url).map_err(|e| {
-                        crate::models::siwc_auth::trace_siwc("browser_launch_err");
-                        let copied = copy_utf8_to_clipboard(&auth_url);
-                        let hint = if copied {
-                            " Sign-in link copied to your clipboard — paste it into your browser to continue."
-                        } else {
-                            ""
-                        };
-                        crate::models::siwc_auth::SiwcError::Callback(format!(
-                            "Could not open your browser ({e}).{hint}"
-                        ))
-                    })?;
-                    crate::models::siwc_auth::trace_siwc("browser_opened");
-                    let w_opened = w.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(u) = w_opened.upgrade() {
-                            u.set_siwc_is_error(false);
-                            u.set_siwc_status_text(
-                                "Browser opened — complete sign-in on OpenAI's page, then return here."
-                                    .into(),
-                            );
-                        }
-                    });
-                    let summary = tokio::select! {
-                        out = auth_t.complete_sign_in(listener, &pending, Duration::from_secs(300)) => out?,
-                        _ = notify.notified() => {
-                            return Err(crate::models::siwc_auth::SiwcError::AccessDenied(
-                                "Sign-in cancelled.".into(),
-                            ));
-                        }
-                    };
-                    let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(
-                        auth_t.clone(),
-                    );
-                    let models_res = client.list_models().await.map_err(|e| e.to_string());
-                    match &models_res {
-                        Ok(list) => crate::models::siwc_auth::trace_siwc(&format!(
-                            "models_loaded={}",
-                            list.len()
-                        )),
-                        Err(_) => crate::models::siwc_auth::trace_siwc("models_load_err"),
-                    }
-                    Ok::<_, crate::models::siwc_auth::SiwcError>((summary, models_res))
-                });
-                cancel_chk.clear_if_current(epoch);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if !cancel_chk.is_current(epoch) {
-                        return;
-                    }
-                    if let Some(u) = w.upgrade() {
-                        u.set_siwc_busy(false);
-                        match res {
-                            Ok((summary, models_res)) => {
-                                u.set_siwc_connected(summary.connected);
-                                u.set_siwc_account_label(summary.label.into());
-                                match models_res {
-                                    Ok(models) => {
-                                        let rows: Vec<crate::ui::SiwcModelRow> = models
-                                            .into_iter()
-                                            .map(|m| crate::ui::SiwcModelRow {
-                                                slug: m.slug.into(),
-                                                display_name: m.display_name.into(),
-                                            })
-                                            .collect();
-                                        let current = u.get_siwc_selected_model().to_string();
-                                        let picked = rows
-                                            .iter()
-                                            .find(|r| r.slug.as_str() == current)
-                                            .or_else(|| rows.first())
-                                            .map(|r| r.slug.to_string());
-                                        if let Some(slug) = picked {
-                                            u.set_siwc_selected_model(slug.clone().into());
-                                            let _ = auth_t.save_selected_model(&slug);
-                                            *ap_t.lock().unwrap() = "chatgpt_siwc".into();
-                                            {
-                                                let mut p = pr_t.lock().unwrap();
-                                                p.active_provider = Some("chatgpt_siwc".into());
-                                                p.active_model = Some(slug.clone());
-                                                let _ = p.save_to(&pp_t);
-                                            }
-                                            u.set_active_provider_id("chatgpt_siwc".into());
-                                            u.set_active_provider("ChatGPT Plan (SIWC)".into());
-                                            u.set_active_model(slug.clone().into());
-                                            u.set_active_is_local(false);
-                                            u.set_providers(ModelRc::new(VecModel::from(
-                                                build_provider_rows(&toml_t, "chatgpt_siwc"),
-                                            )));
-                                            #[cfg(windows)]
-                                            if let Some(ref s) = surf_in_t {
-                                                s.set_model(slug.clone(), false);
-                                            }
-                                            u.set_siwc_is_error(false);
-                                            u.set_siwc_status_text(
-                                                format!(
-                                                    "Connected — {} model(s) loaded; active: {slug}.",
-                                                    rows.len()
-                                                )
-                                                .into(),
-                                            );
-                                        } else {
-                                            u.set_siwc_is_error(true);
-                                            u.set_siwc_status_text(
-                                                "Connected, but OpenAI returned 0 listable models. Click Refresh models."
-                                                    .into(),
-                                            );
-                                        }
-                                        u.set_siwc_models(ModelRc::new(VecModel::from(rows)));
-                                    }
-                                    Err(err) => {
-                                        u.set_siwc_is_error(true);
-                                        u.set_siwc_status_text(
-                                            format!(
-                                                "Signed in, but could not load models: {err}. Click Refresh models to retry."
-                                            )
-                                            .into(),
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                let is_cancel = matches!(e, crate::models::siwc_auth::SiwcError::AccessDenied(_));
-                                crate::models::siwc_auth::trace_siwc(&format!(
-                                    "sign_in_err={e}"
-                                ));
-                                u.set_siwc_is_error(!is_cancel);
-                                u.set_siwc_status_text(
-                                    if is_cancel {
-                                        "Sign-in cancelled.".into()
-                                    } else {
-                                        e.to_string().into()
-                                    },
-                                );
-                            }
-                        }
-                    }
-                });
-            });
+            spawn_codex_cli_sign_in(
+                cancel_in.clone(),
+                pr.clone(),
+                pp.clone(),
+                ap.clone(),
+                None,
+                ui_w.clone(),
+                #[cfg(windows)]
+                surf_siwc_in.clone(),
+            );
         });
     }
     {
-        let cancel_c = siwc_cancel;
+        let cancel_c = siwc_cancel.clone();
         let ui_w = ui.as_weak();
         ui.on_siwc_cancel_sign_in(move || {
             cancel_c.cancel();
@@ -5282,7 +6625,11 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         ui.on_siwc_dismiss_error(move || {
             if let Some(u) = ui_w.upgrade() {
                 u.set_siwc_is_error(false);
-                u.set_siwc_status_text("Not signed in. Uses your own ChatGPT plan without an API key.".into());
+                if u.get_siwc_connected() {
+                    u.set_siwc_status_text("Signed in with CodexOAuth.".into());
+                } else {
+                    u.set_siwc_status_text("Not signed in. Uses your CodexOAuth login without an API key.".into());
+                }
             }
         });
     }
@@ -5302,29 +6649,67 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
     {
-        let auth_out = siwc_auth.clone();
+        let router_so = model_mic_router.clone();
+        let apply_so = apply_model_selection.clone();
+        let toml_so = toml_text.clone();
+        let cx_stat_so = codex_status_cache.clone();
+        let cx_models_so = siwc_models_cache.clone();
+        let hpr_so = has_provider_ready.clone();
         let ui_w = ui.as_weak();
         ui.on_siwc_sign_out(move || {
-            let auth_t = auth_out.clone();
             let w = ui_w.clone();
             if let Some(u) = ui_w.upgrade() {
                 u.set_siwc_busy(true);
             }
+            let was_chatgpt = router_so
+                .lock()
+                .unwrap()
+                .active_selection()
+                .is_some_and(|(p, _)| p == "chatgpt");
+            *cx_stat_so.lock().unwrap() = (false, "Not signed in".to_string());
+            cx_models_so.lock().unwrap().clear();
+            if was_chatgpt {
+                apply_so(None, Some("Signed out of CodexOAuth; active model cleared.".into()));
+            }
+            let toml_bg = toml_so.clone();
+            let router_bg = router_so.clone();
+            let cx_stat_bg = cx_stat_so.clone();
+            let cx_models_bg = cx_models_so.clone();
+            let hpr_bg = hpr_so.clone();
             thread::spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    return;
-                };
-                let res = rt.block_on(auth_t.sign_out());
+                let res = crate::models::codex_oauth::CodexOAuthManager::production().logout();
                 let _ = slint::invoke_from_event_loop(move || {
+                    let sel = router_bg
+                        .lock()
+                        .unwrap()
+                        .active_selection()
+                        .map(|(p, m)| (p.to_string(), m.to_string()));
+                    let (signed_in, stat_txt) = cx_stat_bg.lock().unwrap().clone();
+                    let live_models = cx_models_bg.lock().unwrap().clone();
+                    let prov_rows = build_provider_rows_unified(
+                        &toml_bg,
+                        sel.as_ref().map(|(p, _)| p.as_str()),
+                        sel.as_ref().map(|(_, m)| m.as_str()),
+                        signed_in,
+                        &stat_txt,
+                        &live_models,
+                    );
+                    let ready = prov_rows
+                        .iter()
+                        .any(|p| p.key_configured || p.is_local || p.auth_ready);
+                    hpr_bg.store(ready, Ordering::Release);
                     if let Some(u) = w.upgrade() {
                         u.set_siwc_busy(false);
                         u.set_siwc_connected(false);
+                        u.set_siwc_is_error(false);
+                        u.set_use_chatgpt_plan(false);
+                        u.set_codex_usable(false);
+                        u.set_siwc_selected_model("".into());
                         u.set_siwc_models(ModelRc::new(VecModel::from(Vec::<crate::ui::SiwcModelRow>::new())));
+                        u.set_providers(ModelRc::new(VecModel::from(prov_rows)));
+                        u.set_needs_setup(!ready);
                         match res {
-                            Ok(true) => u.set_siwc_status_text("Signed out and revoked remotely.".into()),
-                            Ok(false) => u.set_siwc_status_text(
-                                "Signed out locally (remote revocation could not be confirmed; disconnect in ChatGPT Settings if needed).".into(),
-                            ),
+                            Ok(()) => u.set_siwc_status_text("Signed out of CodexOAuth.".into()),
                             Err(e) => u.set_siwc_status_text(e.to_string().into()),
                         }
                     }
@@ -5333,21 +6718,55 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
     {
-        let auth_ref = siwc_auth.clone();
+        let rt_ref = runtime_handle.clone();
+        let toml_ref = toml_text.clone();
+        let router_ref = model_mic_router.clone();
+        let cx_stat_ref = codex_status_cache.clone();
+        let cx_models_ref = siwc_models_cache.clone();
+        let hpr_ref = has_provider_ready.clone();
         let ui_w = ui.as_weak();
         ui.on_siwc_refresh_models(move || {
-            let auth_t = auth_ref.clone();
             let w = ui_w.clone();
             if let Some(u) = ui_w.upgrade() {
                 u.set_siwc_busy(true);
+                u.set_siwc_is_error(false);
             }
-            thread::spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                    return;
-                };
-                let client = crate::models::brain::siwc_responses::SiwcResponsesClient::production(auth_t);
-                let res = rt.block_on(client.list_models());
+            let toml_m = toml_ref.clone();
+            let router_m = router_ref.clone();
+            let cx_s = cx_stat_ref.clone();
+            let cx_m = cx_models_ref.clone();
+            let hpr_m = hpr_ref.clone();
+            rt_ref.spawn(async move {
+                let auth = Arc::new(crate::models::codex_oauth::CodexOAuthManager::production());
+                let client =
+                    crate::models::brain::codex_responses::CodexResponsesClient::production(auth);
+                let res = client.list_models().await;
+                if let Ok(ref models) = res {
+                    *cx_m.lock().unwrap() = models
+                        .iter()
+                        .map(|m| (m.id.clone(), m.display_name.clone()))
+                        .collect();
+                }
                 let _ = slint::invoke_from_event_loop(move || {
+                    let sel = router_m
+                        .lock()
+                        .unwrap()
+                        .active_selection()
+                        .map(|(p, m)| (p.to_string(), m.to_string()));
+                    let (signed_in, stat_txt) = cx_s.lock().unwrap().clone();
+                    let live_models = cx_m.lock().unwrap().clone();
+                    let prov_rows = build_provider_rows_unified(
+                        &toml_m,
+                        sel.as_ref().map(|(p, _)| p.as_str()),
+                        sel.as_ref().map(|(_, m)| m.as_str()),
+                        signed_in,
+                        &stat_txt,
+                        &live_models,
+                    );
+                    let ready = prov_rows
+                        .iter()
+                        .any(|p| p.key_configured || p.is_local || p.auth_ready);
+                    hpr_m.store(ready, Ordering::Release);
                     if let Some(u) = w.upgrade() {
                         u.set_siwc_busy(false);
                         match res {
@@ -5355,16 +6774,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 let rows: Vec<crate::ui::SiwcModelRow> = models
                                     .into_iter()
                                     .map(|m| crate::ui::SiwcModelRow {
-                                        slug: m.slug.into(),
+                                        slug: m.id.into(),
                                         display_name: m.display_name.into(),
                                     })
                                     .collect();
                                 u.set_siwc_is_error(rows.is_empty());
                                 u.set_siwc_status_text(
                                     if rows.is_empty() {
-                                        "OpenAI returned 0 listable models for this account.".into()
+                                        "CodexOAuth returned 0 models for this account.".into()
                                     } else {
-                                        format!("Loaded {} models from your ChatGPT plan.", rows.len())
+                                        format!("Loaded {} models from CodexOAuth.", rows.len())
                                     }
                                     .into(),
                                 );
@@ -5375,38 +6794,35 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                                 u.set_siwc_status_text(e.to_string().into());
                             }
                         }
+                        u.set_providers(ModelRc::new(VecModel::from(prov_rows)));
+                        u.set_needs_setup(!ready);
                     }
                 });
             });
         });
     }
     {
-        let auth_sel = siwc_auth.clone();
-        let pr = prefs.clone();
-        let pp = prefs_path.clone();
+        let router_siwc = model_mic_router.clone();
+        let apply_siwc = apply_model_selection.clone();
         let ui_w = ui.as_weak();
-        #[cfg(windows)]
-        let surf_siwc = surface.clone();
         ui.on_siwc_select_model(move |slug| {
-            let s = slug.to_string();
-            let _ = auth_sel.save_selected_model(&s);
-            {
-                let mut p = pr.lock().unwrap();
-                p.active_provider = Some("chatgpt_siwc".into());
-                p.active_model = Some(s.clone());
-                let _ = p.save_to(&pp);
+            let s = slug.trim().to_string();
+            if s.is_empty() {
+                return;
             }
-            if let Some(u) = ui_w.upgrade() {
-                u.set_siwc_selected_model(s.clone().into());
-                u.set_active_provider_id("chatgpt_siwc".into());
-                u.set_active_provider("ChatGPT Plan (SIWC)".into());
-                u.set_active_model(s.clone().into());
-                u.set_active_is_local(false);
-                u.set_siwc_status_text(format!("Active model set to {s}.").into());
-            }
-            #[cfg(windows)]
-            if let Some(ref surf) = surf_siwc {
-                surf.set_model(s, false);
+            let already = router_siwc
+                .lock()
+                .unwrap()
+                .active_selection()
+                .is_some_and(|(p, m)| p == "chatgpt" && m == s);
+            if already {
+                apply_siwc(None, None);
+            } else {
+                apply_siwc(Some(("chatgpt".into(), s.clone())), None);
+                if let Some(u) = ui_w.upgrade() {
+                    u.set_siwc_is_error(false);
+                    u.set_siwc_status_text(format!("Active model set to {s}.").into());
+                }
             }
         });
     }
@@ -5440,66 +6856,62 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         });
     }
     {
-        let ui_w = ui.as_weak();
-        ui.on_sign_in_codex(move || {
-            let msg = match crate::ui::codex_plan::launch_codex_login() {
-                Ok(m) => m,
-                Err(e) => e,
-            };
-            if let Some(u) = ui_w.upgrade() {
-                u.set_codex_status_text(msg.into());
-            }
-        });
-    }
-    {
+        let cancel_cx = siwc_cancel.clone();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
-        let auth_cx = siwc_auth.clone();
+        let ap = active_provider_id.clone();
         let ui_w = ui.as_weak();
         #[cfg(windows)]
         let surf_cx = surface.clone();
+        ui.on_sign_in_codex(move || {
+            spawn_codex_cli_sign_in(
+                cancel_cx.clone(),
+                pr.clone(),
+                pp.clone(),
+                ap.clone(),
+                None,
+                ui_w.clone(),
+                #[cfg(windows)]
+                surf_cx.clone(),
+            );
+        });
+    }
+    {
+        let router_cx = model_mic_router.clone();
+        let cx_stat_cx = codex_status_cache.clone();
+        let cx_models_cx = siwc_models_cache.clone();
+        let apply_cx = apply_model_selection.clone();
+        let ui_w = ui.as_weak();
         ui.on_toggle_use_chatgpt_plan(move |on| {
-            let summary = auth_cx.account_summary();
-            let siwc_ready = summary.connected;
-            {
-                let mut p = pr.lock().unwrap();
-                p.use_chatgpt_plan = on && siwc_ready;
-                if on && siwc_ready {
-                    let slug = if !summary.selected_model_slug.is_empty() {
-                        summary.selected_model_slug.clone()
-                    } else {
-                        crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string()
-                    };
-                    p.active_provider = Some("chatgpt_siwc".into());
-                    p.active_model = Some(slug);
-                }
-                if let Err(e) = p.save_to(&pp) {
-                    tracing::warn!(error = %e, "failed to save ui_state.json");
-                }
-            }
-            if let Some(u) = ui_w.upgrade() {
-                if on && siwc_ready {
-                    let slug = if !summary.selected_model_slug.is_empty() {
-                        summary.selected_model_slug
-                    } else {
-                        crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string()
-                    };
-                    u.set_use_chatgpt_plan(true);
-                    u.set_active_provider_id("chatgpt_siwc".into());
-                    u.set_active_provider("ChatGPT Plan (SIWC)".into());
-                    u.set_active_model(slug.clone().into());
-                    u.set_active_is_local(false);
-                    #[cfg(windows)]
-                    if let Some(ref s) = surf_cx {
-                        s.set_model(slug, false);
-                    }
-                } else if on {
+            // Read cached Codex status instead of blocking the UI thread on Credential Manager.
+            let codex_ready = ui_w
+                .upgrade()
+                .is_some_and(|u| u.get_codex_usable() || u.get_siwc_connected())
+                || cx_stat_cx.lock().unwrap().0;
+            if on && codex_ready {
+                let slug = ui_w
+                    .upgrade()
+                    .map(|u| u.get_siwc_selected_model().to_string())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| cx_models_cx.lock().unwrap().first().map(|(id, _)| id.clone()))
+                    .unwrap_or_else(|| crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string());
+                apply_cx(Some(("chatgpt".into(), slug)), None);
+            } else if on {
+                if let Some(u) = ui_w.upgrade() {
                     u.set_use_chatgpt_plan(false);
                     u.set_codex_status_text(
-                        "Codex CLI provider isn't wired as an execution backend yet. Use 'Continue with ChatGPT' (SIWC) above or an API key."
-                            .into(),
+                        "Sign in with CodexOAuth above or pick an API key.".into(),
                     );
-                } else {
+                }
+            } else {
+                let was_chatgpt = router_cx
+                    .lock()
+                    .unwrap()
+                    .active_selection()
+                    .is_some_and(|(p, _)| p == "chatgpt");
+                if was_chatgpt {
+                    apply_cx(None, None);
+                } else if let Some(u) = ui_w.upgrade() {
                     u.set_use_chatgpt_plan(false);
                 }
             }
@@ -5590,7 +7002,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let pr = prefs.clone();
         let pp = prefs_path.clone();
         let ui_w = ui.as_weak();
+        let ac_timer = active_confirm.clone();
         ui.on_set_confirm_countdown(move |secs| {
+            if ac_timer.lock().unwrap().as_ref().is_some_and(|pending| {
+                matches!(
+                    pending.ask_action,
+                    crate::control::AskAction::WaitTwoSeconds(_)
+                )
+            }) {
+                return;
+            }
             let clamped = secs.clamp(1, 10) as u8;
             {
                 let mut p = pr.lock().unwrap();
@@ -5742,25 +7163,94 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     }
 
     // Voice & Local STT downloader (real streaming download + cancel + remove)
+    let rebind_voice_route = {
+        let toml_v = toml_text.clone();
+        let pr_v = prefs.clone();
+        let dd_v = data_dir.clone();
+        let router_v = model_mic_router.clone();
+        let h_v = host.clone();
+        let rt_v = runtime_handle.clone();
+        let ui_v = ui.as_weak();
+        Arc::new(move || {
+            let sel = router_v
+                .lock()
+                .unwrap()
+                .active_selection()
+                .map(|(p, m)| (p.to_string(), m.to_string()));
+            let Some((ap, am)) = sel else {
+                return;
+            };
+            let (custom_ep, voice_local, stt_model) = {
+                let p = pr_v.lock().unwrap();
+                let ep = p.custom_endpoint.trim().to_string();
+                (
+                    (!ep.is_empty()).then_some(ep),
+                    p.voice_stays_local,
+                    p.local_stt_model.clone(),
+                )
+            };
+            let toml_bg = toml_v.clone();
+            let dd_bg = dd_v.clone();
+            let h_bg = h_v.clone();
+            let rt_bg = rt_v.clone();
+            let w_bg = ui_v.clone();
+            thread::spawn(move || {
+                let store = crate::config::LayeredCredentialsStore::new(
+                    CredManStore::default(),
+                    crate::config::EnvFileStore::new(dd_bg.join("env")),
+                );
+                match build_models_for_ui_selection_with_voice(
+                    &toml_bg,
+                    Some(&ap),
+                    Some(&am),
+                    custom_ep.as_deref(),
+                    UiVoiceRouteOptions {
+                        voice_stays_local: voice_local,
+                        local_stt_model: &stt_model,
+                        local_stt_endpoint_override: None,
+                    },
+                    &store,
+                ) {
+                    Ok(bundle) => {
+                        rt_bg.spawn(async move {
+                            if let Err(err) = h_bg.replace_models(bundle).await {
+                                let msg = format!("Could not update voice route: {err}");
+                                crate::models::speech::log_voice_debug("voice_rebind_error", &msg);
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(u) = w_bg.upgrade() {
+                                        u.set_stt_feedback(msg.into());
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("Voice route error: {err}");
+                        crate::models::speech::log_voice_debug("voice_rebind_error", &msg);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = w_bg.upgrade() {
+                                u.set_stt_feedback(msg.into());
+                            }
+                        });
+                    }
+                }
+            });
+        })
+    };
     let stt_cancel = Arc::new(AtomicBool::new(false));
     {
         let pr = prefs.clone();
         let pp = prefs_path.clone();
-        let ui_w = ui.as_weak();
+        let rebind = rebind_voice_route.clone();
         ui.on_set_voice_stays_local(move |on| {
-            {
-                let mut p = pr.lock().unwrap();
-                p.voice_stays_local = on;
-                if on {
-                    p.live_mode = false;
-                }
-                let _ = p.save_to(&pp);
+            let mut p = pr.lock().unwrap();
+            p.voice_stays_local = on;
+            if on {
+                p.live_mode = false;
             }
-            if let Some(u) = ui_w.upgrade()
-                && on
-            {
-                u.set_live_mode(false);
-            }
+            let _ = p.save_to(&pp);
+            drop(p);
+            rebind();
         });
     }
     {
@@ -5877,6 +7367,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
         let cancel_dl = stt_cancel.clone();
         let pr = prefs.clone();
         let pp = prefs_path.clone();
+        let rebind = rebind_voice_route.clone();
         let ui_w = ui.as_weak();
         ui.on_download_stt_model(move |id| {
             let id_s = id.to_string();
@@ -5884,6 +7375,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
             let cancel_t = cancel_dl.clone();
             let pr_t = pr.clone();
             let pp_t = pp.clone();
+            let rebind_t = rebind.clone();
             let w = ui_w.clone();
             if let Some(u) = ui_w.upgrade() {
                 u.set_stt_feedback(format!("Starting download for {id_s}…").into());
@@ -5913,6 +7405,8 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                         p.voice_stays_local = true;
                         p.live_mode = false;
                         let _ = p.save_to(&pp_t);
+                        drop(p);
+                        rebind_t();
                         id_s.clone()
                     }
                     Err(_) => pr_t.lock().unwrap().local_stt_model.clone(),
@@ -5941,6 +7435,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let pr = prefs.clone();
         let pp = prefs_path.clone();
+        let rebind = rebind_voice_route.clone();
         let ui_w = ui.as_weak();
         ui.on_use_stt_model(move |id| {
             let id_s = id.to_string();
@@ -5950,6 +7445,7 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
                 p.voice_stays_local = !id_s.is_empty();
                 let _ = p.save_to(&pp);
             }
+            rebind();
             if let Some(u) = ui_w.upgrade() {
                 u.set_voice_stays_local(!id_s.is_empty());
                 u.set_stt_feedback(format!("Selected local STT model: {id_s}").into());
@@ -5962,20 +7458,26 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     {
         let pr = prefs.clone();
         let pp = prefs_path.clone();
+        let rebind = rebind_voice_route.clone();
         let ui_w = ui.as_weak();
         ui.on_remove_stt_model(move |id| {
             let id_s = id.to_string();
+            let mut cleared = false;
             let msg = match crate::ui::stt_models::remove_model(&id_s) {
                 Ok(()) => {
                     let mut p = pr.lock().unwrap();
                     if p.local_stt_model == id_s {
                         p.local_stt_model.clear();
                         let _ = p.save_to(&pp);
+                        cleared = true;
                     }
                     format!("Removed {id_s}.")
                 }
                 Err(e) => e,
             };
+            if cleared {
+                rebind();
+            }
             let active_id = pr.lock().unwrap().local_stt_model.clone();
             if let Some(u) = ui_w.upgrade() {
                 u.set_stt_feedback(msg.into());
@@ -6031,316 +7533,16 @@ pub fn launch_desktop_ui() -> Result<(), Box<dyn std::error::Error + Send + Sync
     Ok(())
 }
 
-/// Ask the bridged child runner to stop and exit cleanly (releasing held inputs),
-/// waiting up to 2 s before falling back to `kill()`.
-fn stop_model_child_gracefully(
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    tx_slot: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>>,
-) {
-    stop_model_child_with_mode(child_slot, tx_slot, false);
-}
-
-fn stop_model_child_with_mode(
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    tx_slot: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>>,
-    task_done_received: bool,
-) {
-    if let Some(tx) = tx_slot.lock().unwrap().take() {
-        for cmd in stop_commands_for_exit(task_done_received) {
-            let _ = tx.send(cmd.clone());
-        }
-    }
-    if let Some(mut child) = child_slot.lock().unwrap().take() {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let kill_deadline = std::time::Instant::now() + Duration::from_secs(1);
-                    while std::time::Instant::now() < kill_deadline {
-                        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Delegate a non-instant Pill request to the real Aries model loop (`aries run --text-only --headless`)
-/// with the stdio UI bridge enabled so confirmations (`ConfirmPromptWindow`), Stop, takeover pause,
-/// and the Aries cursor all reach the child process. Credentials pass strictly in memory (never logged/TOML).
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-fn run_model_task_from_pill(
-    prompt: &str,
-    voice: bool,
-    provider_id: &str,
-    model_override: Option<&str>,
-    execution_style: &str,
-    full_authorized: bool,
-    session_id: &str,
-    toml_text: &str,
-    custom_instructions: &str,
-    silence_duration_ms: u64,
-    data_dir: &std::path::Path,
-    stop_flag: &Arc<AtomicBool>,
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    tx_slot: &Arc<Mutex<Option<std::sync::mpsc::Sender<crate::overlay::bridge::BridgeCommand>>>>,
-    on_event: impl Fn(crate::overlay::bridge::BridgeEvent) + Send + 'static,
-) -> Result<String, String> {
-    use crate::overlay::bridge::{
-        BridgeCommand, BridgeEvent, PARENT_PID_ENV, UI_BRIDGE_ENV, parse_event_line_tracked,
-    };
-    use std::io::{BufRead, BufReader, Write};
-
-    let val = crate::ui::main_vm::cached_models_toml(toml_text)
-        .ok_or_else(|| "Could not parse config/models.toml.".to_string())?;
-    let entry = val
-        .get("providers")
-        .and_then(|p| p.get(provider_id))
-        .ok_or_else(|| format!("Provider '{provider_id}' not found in config/models.toml."))?;
-    let adapter = entry
-        .get("adapter")
-        .and_then(|v| v.as_str())
-        .unwrap_or("gemini-live");
-    let default_model = entry
-        .get("default_model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("gemini-live-1");
-    let model = model_override
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .unwrap_or(default_model);
-    let env_name = entry
-        .get("api_key_env")
-        .and_then(|v| v.as_str())
-        .unwrap_or("GEMINI_API_KEY");
-    let cred_name = entry
-        .get("credential_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(env_name);
-
-    let full_prompt = if custom_instructions.trim().is_empty() {
-        prompt.to_string()
-    } else {
-        format!(
-            "User preferences: {}\n\nRequest: {prompt}",
-            custom_instructions.trim()
-        )
-    };
-
-    let cfg_path = data_dir.join("pill_runtime.toml");
-    let cfg_toml = runner_config(adapter, model, env_name, voice, execution_style);
-    let _ = std::fs::create_dir_all(data_dir);
-    std::fs::write(&cfg_path, cfg_toml).map_err(|e| format!("Could not write runtime config: {e}"))?;
-
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate aries.exe: {e}"))?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("run");
-    if !voice {
-        cmd.arg("--text-only");
-    }
-    cmd.args(["--headless", "--config"]).arg(&cfg_path);
-    if !voice {
-        cmd.args(["--prompt", &full_prompt]);
-    }
-    cmd.env(UI_BRIDGE_ENV, "1")
-        .env(PARENT_PID_ENV, std::process::id().to_string())
-        .env("ARIES_SESSION_ID", session_id)
-        .env(
-            "ARIES_SILENCE_DURATION_MS",
-            silence_duration_ms.clamp(100, 5_000).to_string(),
-        )
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    // Inject API key from Windows Credential Manager strictly in memory if saved.
-    let store = CredManStore::default();
-    if let Ok(Some(secret)) = store.lookup(cred_name) {
-        cmd.env(env_name, secret.expose());
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start Aries model runner: {e}"))?;
-
-    let child_stdin = child.stdin.take();
-    let child_stdout = child.stdout.take();
-    let child_stderr = child.stderr.take();
-    let stderr_tail: Arc<Mutex<std::collections::VecDeque<String>>> =
-        Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(8)));
-    if let Some(stderr) = child_stderr {
-        let tail = stderr_tail.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let mut g = tail.lock().unwrap_or_else(|e| e.into_inner());
-                if g.len() >= 8 {
-                    g.pop_front();
-                }
-                g.push_back(trimmed.to_owned());
-            }
-        });
-    }
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<BridgeCommand>();
-    let _ = cmd_tx.send(BridgeCommand::SetExecutionMode {
-        mode: execution_style.to_string(),
-        full_mode: full_authorized,
-    });
-    *tx_slot.lock().unwrap() = Some(cmd_tx.clone());
-    *child_slot.lock().unwrap() = Some(child);
-
-    if let Some(mut stdin) = child_stdin {
-        thread::spawn(move || {
-            for msg in cmd_rx {
-                if let Ok(json) = serde_json::to_string(&msg)
-                    && (writeln!(stdin, "{json}").is_err() || stdin.flush().is_err())
-                {
-                    break;
-                }
-                if matches!(msg, BridgeCommand::Quit) {
-                    break;
-                }
-            }
-        });
-    }
-
-    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<BridgeLoopMsg>();
-    if let Some(stdout) = child_stdout {
-        let tx_out = ev_tx.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                match parse_event_line_tracked(&line) {
-                    Ok(Some(ev)) => {
-                        if tx_out.send(BridgeLoopMsg::Event(ev)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(target: "aries::bridge", error = %err, "bridge_malformed_event");
-                    }
-                }
-            }
-            let _ = tx_out.send(BridgeLoopMsg::StdoutClosed);
-        });
-    }
-    drop(ev_tx);
-
-    let mut final_result: Option<Result<String, String>> = None;
-    let handle_ev = |ev: BridgeEvent,
-                         final_result: &mut Option<Result<String, String>>| {
-        if let BridgeEvent::TaskDone { ok, message } = &ev {
-            *final_result = Some(if *ok {
-                Ok(format!("{message} ({model})"))
-            } else {
-                Err(message.clone())
-            });
-            let _ = cmd_tx.send(BridgeCommand::Quit);
-        }
-        on_event(ev);
-    };
-    loop {
-        match ev_rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(BridgeLoopMsg::Event(ev)) => {
-                handle_ev(ev, &mut final_result);
-                while let Ok(BridgeLoopMsg::Event(more)) = ev_rx.try_recv() {
-                    handle_ev(more, &mut final_result);
-                }
-            }
-            Ok(BridgeLoopMsg::StdoutClosed)
-            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if stop_flag.load(Ordering::Acquire) {
-            stop_model_child_with_mode(child_slot, tx_slot, final_result.is_some());
-            return Err("Cancelled immediately.".into());
-        }
-        if let Some(res) = final_result.take() {
-            stop_model_child_with_mode(child_slot, tx_slot, true);
-            return res;
-        }
-        let finished = {
-            let mut guard = child_slot.lock().unwrap();
-            match guard.as_mut() {
-                Some(c) => match c.try_wait() {
-                    Ok(Some(status)) => {
-                        guard.take();
-                        Some(status.success())
-                    }
-                    Ok(None) => None,
-                    Err(_) => {
-                        guard.take();
-                        Some(false)
-                    }
-                },
-                None => {
-                    *tx_slot.lock().unwrap() = None;
-                    return Err("Cancelled.".into());
-                }
-            }
-        };
-        if let Some(ok) = finished {
-            *tx_slot.lock().unwrap() = None;
-            return if ok {
-                Ok(format!("Completed with {model}."))
-            } else {
-                let detail = stderr_tail
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .back()
-                    .cloned();
-                Err(match detail {
-                    Some(line) => format!("Voice/model runner failed: {line}"),
-                    None => "Model task exited before finishing. Check Activity log.".into(),
-                })
-            };
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VoiceToggleAction {
-    MuteInPlace,
-    ResumeInPlace,
-    StartRunner,
-}
-
-/// Keeps the single long-lived voice/text runner process alive across mic toggles.
-pub(crate) fn decide_voice_toggle(runner_alive: bool, currently_on: bool) -> VoiceToggleAction {
-    match (runner_alive, currently_on) {
-        (true, true) => VoiceToggleAction::MuteInPlace,
-        (true, false) => VoiceToggleAction::ResumeInPlace,
-        (false, _) => VoiceToggleAction::StartRunner,
-    }
-}
-
-pub(crate) fn map_bridge_status_to_mic_state(state: &str) -> super::state::MicState {
+pub(crate) fn map_control_status_to_mic_state(state: &str) -> super::state::MicState {
     match state {
-        "listening" | "ready" => super::state::MicState::Listening,
-        "muted" => super::state::MicState::Off,
-        "planning" => super::state::MicState::Thinking,
+        "listening" => super::state::MicState::Listening,
+        "transcribing" => super::state::MicState::Transcribing,
+        "speaking" => super::state::MicState::Speaking,
+        "ready" | "muted" | "stopped" => super::state::MicState::Off,
+        "planning" | "acting" => super::state::MicState::Thinking,
         "confirm" | "waiting" => super::state::MicState::Asking,
         "done" => super::state::MicState::Done,
-        "acting" => super::state::MicState::Thinking,
+        "error" | "failed" => super::state::MicState::Error,
         _ => super::state::MicState::Off,
     }
 }
@@ -6420,12 +7622,17 @@ fn validate_browser_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[expect(
+    dead_code,
+    reason = "WIP clipboard fallback helper preserved in dirty app.rs"
+)]
 fn copy_utf8_to_clipboard(text: &str) -> bool {
     #[cfg(windows)]
     {
         use std::io::Write;
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
+        // Local non-desktop UI helper: copy UTF-8 text to clipboard (no secrets in argv/logs).
         let Ok(mut child) = Command::new("clip.exe")
             .creation_flags(0x0800_0000)
             .stdin(Stdio::piped())
@@ -6478,6 +7685,7 @@ fn open_url_in_default_browser(url: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
+        // Local non-desktop UI helper: open validated browser URL (URL omitted from errors/logs).
         let status = std::process::Command::new("xdg-open")
             .arg(url)
             .status()
@@ -6526,6 +7734,7 @@ fn play_windows_tts_test(rate_pct: i32) -> String {
                 }} \
             }}"
         );
+        // Local non-desktop UI helper: local speech synthesis test (no secrets in argv/logs).
         match Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .creation_flags(0x0800_0000)
@@ -6629,6 +7838,7 @@ fn play_openai_tts_test(rate_pct: i32) -> String {
             "try {{ $p = New-Object System.Media.SoundPlayer('{escaped}'); $p.PlaySync(); $p.Dispose() }} \
              catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
         );
+        // Local non-desktop UI helper: play temporary WAV from TTS test (API key stays in memory).
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .creation_flags(0x0800_0000)
@@ -6656,7 +7866,7 @@ fn play_openai_tts_test(rate_pct: i32) -> String {
 }
 
 #[cfg(windows)]
-struct UiInstanceGuard {
+pub struct UiInstanceGuard {
     mutex_raw: isize,
     show_event_raw: isize,
     stop: Arc<AtomicBool>,
@@ -6717,6 +7927,14 @@ impl Drop for UiInstanceGuard {
             }
         }
     }
+}
+
+#[cfg(windows)]
+pub fn acquire_default_ui_instance_guard() -> Option<UiInstanceGuard> {
+    acquire_ui_instance_guard(
+        "Local\\Aries.DesktopUi.SingleInstance",
+        "Local\\Aries.DesktopUi.ShowEvent",
+    )
 }
 
 #[cfg(windows)]
@@ -6812,33 +8030,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_runner_keeps_duplex_speech_on_without_a_wake_word() {
-        for (voice, speech) in [(true, "passthrough"), (false, "disabled")] {
-            let toml = runner_config(
-                "gemini-live",
-                "gemini-live-1",
-                "GEMINI_API_KEY",
-                voice,
-                "background",
-            );
-            let app = crate::config::AppConfig::from_toml_str(&toml).unwrap();
-            assert_eq!(app.routing.speech.provider(), speech);
-            assert!(!crate::control::ControlConfig::from(&app).wake_enabled);
-            assert_eq!(app.control.execution_mode, crate::control::ExecutionMode::Standard);
-        }
-        let preview = runner_config("gemini-live", "gemini-live-1", "GEMINI_API_KEY", false, "dry-run");
-        assert_eq!(
-            crate::config::AppConfig::from_toml_str(&preview).unwrap().control.execution_mode,
-            crate::control::ExecutionMode::DryRun
-        );
-        let guide = runner_config("gemini-live", "gemini-live-1", "GEMINI_API_KEY", false, "guide");
-        assert_eq!(
-            crate::config::AppConfig::from_toml_str(&guide).unwrap().control.execution_mode,
-            crate::control::ExecutionMode::Guide
-        );
-    }
-
-    #[test]
     fn confirm_card_formatter_produces_short_plain_copy() {
         let (title, reason) = format_confirm_card("Press Ctrl+w", "Sending", false);
         assert_eq!(title, "Press Ctrl+w?");
@@ -6883,65 +8074,108 @@ mod tests {
     }
 
     #[test]
-    fn voice_toggle_keeps_single_runner_alive_and_maps_mic_states() {
+    fn control_status_maps_to_expected_mic_states() {
         use crate::ui::state::MicState;
         assert_eq!(
-            decide_voice_toggle(false, false),
-            VoiceToggleAction::StartRunner
-        );
-        assert_eq!(
-            decide_voice_toggle(true, true),
-            VoiceToggleAction::MuteInPlace
-        );
-        assert_eq!(
-            decide_voice_toggle(true, false),
-            VoiceToggleAction::ResumeInPlace
-        );
-        assert_eq!(
-            map_bridge_status_to_mic_state("listening"),
+            map_control_status_to_mic_state("listening"),
             MicState::Listening
         );
         assert_eq!(
-            map_bridge_status_to_mic_state("planning"),
+            map_control_status_to_mic_state("transcribing"),
+            MicState::Transcribing
+        );
+        assert_eq!(
+            map_control_status_to_mic_state("speaking"),
+            MicState::Speaking
+        );
+        assert_eq!(
+            map_control_status_to_mic_state("planning"),
             MicState::Thinking
         );
         assert_eq!(
-            map_bridge_status_to_mic_state("confirm"),
+            map_control_status_to_mic_state("acting"),
+            MicState::Thinking
+        );
+        assert_eq!(
+            map_control_status_to_mic_state("confirm"),
             MicState::Asking
         );
-        assert_eq!(
-            map_bridge_status_to_mic_state("done"),
-            MicState::Done
-        );
-        assert_eq!(
-            map_bridge_status_to_mic_state("stopped"),
-            MicState::Off
-        );
-        assert_eq!(
-            map_bridge_status_to_mic_state("muted"),
-            MicState::Off
-        );
+        assert_eq!(map_control_status_to_mic_state("done"), MicState::Done);
+        assert_eq!(map_control_status_to_mic_state("error"), MicState::Error);
+        assert_eq!(map_control_status_to_mic_state("failed"), MicState::Error);
+        assert_eq!(map_control_status_to_mic_state("ready"), MicState::Off);
+        assert_eq!(map_control_status_to_mic_state("stopped"), MicState::Off);
+        assert_eq!(map_control_status_to_mic_state("muted"), MicState::Off);
     }
 
     #[test]
-    fn bridge_exit_commands_and_wakeup() {
-        use crate::overlay::bridge::BridgeCommand;
-        assert_eq!(stop_commands_for_exit(true), &[BridgeCommand::Quit]);
-        assert_eq!(
-            stop_commands_for_exit(false),
-            &[BridgeCommand::Stop, BridgeCommand::Quit]
-        );
-        let (tx, rx) = std::sync::mpsc::channel::<BridgeLoopMsg>();
-        let t0 = std::time::Instant::now();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(10));
-            let _ = tx.send(BridgeLoopMsg::StdoutClosed);
-        });
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_millis(400)),
-            Ok(BridgeLoopMsg::StdoutClosed)
+    fn local_first_voice_routing_binds_loopback_stt_and_blocks_cloud_fallback() {
+        let toml = include_str!("../../config/models.toml");
+        assert!(is_local_ui_provider(toml, "ollama", None));
+        assert!(is_local_ui_provider(toml, "lm_studio", None));
+        assert!(!is_local_ui_provider(toml, "gemini_live", None));
+        assert!(is_local_voice_route(
+            toml,
+            Some("ollama"),
+            None,
+            Some("http://127.0.0.1:8080/v1")
         ));
-        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(!is_local_voice_route(
+            toml,
+            Some("ollama"),
+            None,
+            Some("https://api.openai.com/v1")
+        ));
+        assert!(!is_local_voice_route(
+            toml,
+            Some("gemini_live"),
+            None,
+            Some("http://127.0.0.1:8080/v1")
+        ));
+
+        let cfg = app_config_for_ui_selection_with_voice(
+            toml,
+            Some("ollama"),
+            Some("gemma4:latest"),
+            None,
+            true,
+            "whisper:small",
+            Some("http://127.0.0.1:8080/v1"),
+        )
+        .unwrap();
+        assert_eq!(cfg.routing.brain.provider(), "ollama");
+        assert_eq!(cfg.routing.speech.provider(), "local_stt");
+        let stt = cfg.providers.get("local_stt").unwrap();
+        assert_eq!(stt.kind, "openai-stt");
+        assert_eq!(stt.model.as_deref(), Some("whisper-small"));
+        assert_eq!(stt.endpoint.as_deref(), Some("http://127.0.0.1:8080/v1"));
+
+        // Non-loopback STT override must fail loudly instead of silently routing to cloud.
+        let rejected = app_config_for_ui_selection_with_voice(
+            toml,
+            Some("ollama"),
+            Some("gemma4:latest"),
+            None,
+            true,
+            "whisper:small",
+            Some("https://api.openai.com/v1"),
+        );
+        assert!(matches!(rejected, Err(crate::models::ModelError::Config(_))));
+
+        // No model selected keeps both disabled.
+        let none_cfg =
+            app_config_for_ui_selection_with_voice(toml, None, None, None, true, "whisper:small", None)
+                .unwrap();
+        assert_eq!(none_cfg.routing.brain.provider(), "disabled");
+        assert_eq!(none_cfg.routing.speech.provider(), "disabled");
+    }
+
+    #[test]
+    fn voice_error_text_classifier_matches_audio_failures_only() {
+        assert!(is_voice_error_text("Microphone unavailable"));
+        assert!(is_voice_error_text("Local STT connection refused"));
+        assert!(is_voice_error_text("WASAPI stream error"));
+        assert!(!is_voice_error_text("Action denied by permission gate"));
     }
 
     #[cfg(windows)]

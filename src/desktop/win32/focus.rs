@@ -48,11 +48,33 @@ pub(crate) fn should_block_own_point(is_own: bool, is_transparent_cursor: bool) 
     is_own && !is_transparent_cursor
 }
 
-/// Return true if `hwnd` is the click-through `Aries.Cursor` layered overlay
-/// (`WS_EX_TRANSPARENT` + class `Aries.Cursor`). `MainWindow`, `ConfirmPromptWindow`,
-/// `SetupWizardWindow`, and `Surface` are never matched here.
+/// Resolve own-point blocking when the topmost hit may be Aries's own transparent
+/// cursor overlay. If so, inspect the underlying non-cursor window(s) in Z-order
+/// so a cursor hovering over `MainWindow` still blocks input.
+fn resolve_own_point_hit(
+    top_is_own: bool,
+    top_is_transparent_cursor: bool,
+    underlying_is_own: impl FnOnce() -> bool,
+) -> bool {
+    if top_is_transparent_cursor {
+        underlying_is_own()
+    } else {
+        should_block_own_point(top_is_own, false)
+    }
+}
+
+fn point_in_rect(x: i32, y: i32, bounds: Rect) -> bool {
+    x >= bounds.x
+        && x < bounds.x.saturating_add(bounds.width as i32)
+        && y >= bounds.y
+        && y < bounds.y.saturating_add(bounds.height as i32)
+}
+
+/// Return true if `hwnd` belongs to Aries and is the click-through `Aries.Cursor`
+/// layered overlay (`WS_EX_TRANSPARENT` + class `Aries.Cursor`). `MainWindow`,
+/// `ConfirmPromptWindow`, `SetupWizardWindow`, and `Surface` are never matched here.
 pub(crate) fn is_transparent_cursor_overlay(hwnd: HWND) -> bool {
-    if hwnd.is_null() {
+    if hwnd.is_null() || !is_own_hwnd(hwnd) {
         return false;
     }
     let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
@@ -60,6 +82,43 @@ pub(crate) fn is_transparent_cursor_overlay(hwnd: HWND) -> bool {
         return false;
     }
     window_class(hwnd).is_some_and(|class| class.eq_ignore_ascii_case(CURSOR_OVERLAY_CLASS))
+}
+
+/// Inspect visible, non-iconic, non-cloaked top-level windows in Z-order behind
+/// Aries's transparent cursor overlay at `(x, y)`.
+fn underlying_point_is_own(x: i32, y: i32) -> bool {
+    struct Probe {
+        x: i32,
+        y: i32,
+        hit_own: Option<bool>,
+    }
+
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
+        let probe = unsafe { &mut *(data as *mut Probe) };
+        if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } || is_window_cloaked(hwnd) {
+            return 1;
+        }
+        if is_transparent_cursor_overlay(hwnd) {
+            return 1;
+        }
+        let Some(bounds) = outer_bounds(hwnd) else {
+            return 1;
+        };
+        if !point_in_rect(probe.x, probe.y, bounds) {
+            return 1;
+        }
+        probe.hit_own = Some(is_own_hwnd(hwnd));
+        0
+    }
+
+    let mut probe = Probe {
+        x,
+        y,
+        hit_own: None,
+    };
+    let complete = unsafe { EnumWindows(Some(collect), (&raw mut probe) as LPARAM) };
+    // Fail closed if EnumWindows aborted unexpectedly before finding a window.
+    probe.hit_own.unwrap_or(complete == 0)
 }
 
 /// Record a non-Aries foreground HWND so Aries can restore it before acting
@@ -210,8 +269,8 @@ pub(crate) fn is_own_window_id(id: &str) -> bool {
 }
 
 /// Return true if the physical screen point `(x, y)` lies on one of Aries's own windows.
-/// Click-through `Aries.Cursor` overlays (`WS_EX_TRANSPARENT`) are excluded so they
-/// never cause false `policy_denied` blocks.
+/// Click-through `Aries.Cursor` overlays (`WS_EX_TRANSPARENT`) owned by Aries are skipped,
+/// and the underlying window(s) at `(x, y)` are checked in Z-order.
 pub(crate) fn is_own_point(x: i32, y: i32) -> bool {
     let child = unsafe { WindowFromPoint(POINT { x, y }) };
     if child.is_null() {
@@ -220,7 +279,11 @@ pub(crate) fn is_own_point(x: i32, y: i32) -> bool {
     let root = unsafe { GetAncestor(child, GA_ROOT) };
     let transparent_cursor =
         is_transparent_cursor_overlay(child) || is_transparent_cursor_overlay(root);
-    should_block_own_point(is_own_hwnd(root) || is_own_hwnd(child), transparent_cursor)
+    resolve_own_point_hit(
+        is_own_hwnd(root) || is_own_hwnd(child),
+        transparent_cursor,
+        || underlying_point_is_own(x, y),
+    )
 }
 
 /// Return true if the currently focused foreground window belongs to Aries.
@@ -690,9 +753,38 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         assert!(is_transparent_cursor_overlay(hwnd));
+        assert!(!is_transparent_cursor_overlay(null_mut()));
         unsafe {
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn resolve_own_point_hit_checks_window_under_transparent_cursor() {
+        // Cursor overlay over Aries MainWindow must still block.
+        assert!(resolve_own_point_hit(true, true, || true));
+        // Cursor overlay over foreign app allows input.
+        assert!(!resolve_own_point_hit(true, true, || false));
+        // Non-cursor own window blocks without querying underlying windows.
+        assert!(resolve_own_point_hit(true, false, || panic!(
+            "underlying check must not run for non-cursor own window"
+        )));
+        // Non-cursor foreign window allows without querying underlying windows.
+        assert!(!resolve_own_point_hit(false, false, || panic!(
+            "underlying check must not run for foreign window"
+        )));
+
+        let r = Rect {
+            x: 100,
+            y: 200,
+            width: 50,
+            height: 40,
+        };
+        assert!(point_in_rect(100, 200, r));
+        assert!(point_in_rect(149, 239, r));
+        assert!(!point_in_rect(150, 200, r));
+        assert!(!point_in_rect(100, 240, r));
+        assert!(!point_in_rect(99, 200, r));
     }
 
     #[test]

@@ -172,16 +172,28 @@ impl Transcriber {
                     }
                 }
                 Some("transcript.text.done") | None => {
-                    let final_text = record["text"].as_str().ok_or_else(invalid_response)?;
-                    if retried_without_streaming {
-                        self.streaming.store(false, Ordering::Relaxed);
+                    if let Some(final_text) = record["text"].as_str() {
+                        super::log_voice_debug(
+                            "stt_final",
+                            &format!(
+                                "local={} model={} chars={} text={:?}",
+                                self.local,
+                                self.model,
+                                final_text.chars().count(),
+                                final_text
+                            ),
+                        );
+                        if retried_without_streaming {
+                            self.streaming.store(false, Ordering::Relaxed);
+                        }
+                        if let Some(events) = previews
+                            && dirty
+                        {
+                            events.emit(SpeechEvent::Partial(preview(&text))).await?;
+                        }
+                        return Ok(final_text.into());
                     }
-                    if let Some(events) = previews
-                        && dirty
-                    {
-                        events.emit(SpeechEvent::Partial(preview(&text))).await?;
-                    }
-                    return Ok(final_text.into());
+                    return Err(invalid_response());
                 }
                 _ => {}
             }
@@ -376,6 +388,14 @@ fn segments(
                 }
                 voiced = pending;
                 gate.samples.extend(gate.pre_roll.drain(..));
+                super::log_voice_debug(
+                    "vad_onset",
+                    &format!(
+                        "rms={level:.1} floor={:.1} pre_roll_samples={}",
+                        gate.floor,
+                        gate.samples.len()
+                    ),
+                );
                 if voiced >= minimum {
                     emit(Segment::Start).await?;
                 }
@@ -582,6 +602,15 @@ impl Transcriber {
                             append_segment(&mut prefix, &done);
                         } else if !discard && !samples.is_empty() {
                             let show_preview = finish && prefix.is_empty();
+                            super::log_voice_debug(
+                                "stt_upload",
+                                &format!(
+                                    "local={} model={} samples={} finish={finish}",
+                                    client.local,
+                                    client.model,
+                                    samples.len()
+                                ),
+                            );
                             let upload = active
                                 .take()
                                 .unwrap_or_else(|| request(samples, show_preview, epoch));
@@ -593,13 +622,23 @@ impl Transcriber {
                                 Err(ModelError::DeadlineExceeded) if controlled => {
                                     // A missing segment invalidates the whole command.
                                     // Keep draining the same mic through its next pause.
+                                    super::log_voice_debug(
+                                        "stt_timeout",
+                                        "speech upload timed out; dropping incomplete utterance",
+                                    );
                                     tracing::warn!(
                                         "Speech upload timed out, dropping incomplete utterance"
                                     );
                                     prefix.clear();
                                     discard = true;
                                 }
-                                Err(error) => return Err(error),
+                                Err(error) => {
+                                    super::log_voice_debug(
+                                        "stt_error",
+                                        &format!("local={} model={} err={error}", client.local, client.model),
+                                    );
+                                    return Err(error);
+                                }
                             }
                         }
                         if finish {

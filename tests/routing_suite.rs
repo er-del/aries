@@ -3489,3 +3489,315 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
     );
     assert_eq!(models.brain.usage().input_tokens, 2);
 }
+
+struct ScriptedBrain {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    handler: Arc<
+        dyn Fn(
+                usize,
+                Ctx,
+                aries::models::Input<BrainInput>,
+            ) -> aries::models::Output<BrainEvent>
+            + Send
+            + Sync,
+    >,
+}
+
+impl aries::models::Brain for ScriptedBrain {
+    fn open(
+        &self,
+        ctx: Ctx,
+        input: aries::models::Input<BrainInput>,
+    ) -> aries::models::Output<BrainEvent> {
+        let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (self.handler)(idx, ctx, input)
+    }
+}
+
+fn failover_target(
+    name: &str,
+    hosting: aries::models::registry::ProviderHosting,
+) -> aries::models::resilience::FailoverTarget {
+    aries::models::resilience::FailoverTarget {
+        name: name.into(),
+        base_url: "https://example.test/v1".into(),
+        model: format!("{name}-model"),
+        hosting,
+    }
+}
+
+#[tokio::test]
+async fn failover_brain_fails_over_on_quota_429_and_transient_transport_without_leaking_secrets() {
+    use aries::models::{
+        Brain, HealthPolicy, ProviderHealthState, ProviderHealthTracker,
+        registry::ProviderHosting,
+        routing::{FailoverBrain, FailoverCandidate},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let p_calls = Arc::new(AtomicUsize::new(0));
+    let s_calls = Arc::new(AtomicUsize::new(0));
+
+    let primary = Arc::new(ScriptedBrain {
+        calls: p_calls.clone(),
+        handler: Arc::new(|idx, _ctx, _input| {
+            let err = if idx == 0 {
+                ModelError::Http {
+                    status: 429,
+                    message: "HTTP 429 quota exceeded x-api-key: FAKE_PRIMARY_SECRET_111".into(),
+                }
+            } else {
+                ModelError::Transport("socket reset Bearer FAKE_BEARER_222".into())
+            };
+            stream::iter([Err(err)]).boxed()
+        }),
+    });
+    let secondary = Arc::new(ScriptedBrain {
+        calls: s_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, _input| {
+            stream::iter([
+                Ok(BrainEvent::TextDelta("ok-secondary".into())),
+                Ok(BrainEvent::Finished),
+            ])
+            .boxed()
+        }),
+    });
+
+    let health = Arc::new(ProviderHealthTracker::new(HealthPolicy {
+        failure_threshold: 1,
+        base_cooldown: Duration::from_secs(60),
+        max_cooldown: Duration::from_secs(60),
+        quota_cooldown: Duration::from_secs(60),
+    }));
+    let brain = FailoverBrain::new(
+        vec![
+            FailoverCandidate {
+                target: failover_target("primary", ProviderHosting::Hosted),
+                brain: primary,
+            },
+            FailoverCandidate {
+                target: failover_target("secondary", ProviderHosting::Hosted),
+                brain: secondary,
+            },
+        ],
+        health.clone(),
+        false,
+    )
+    .unwrap();
+
+    // First call: primary fails with 429 quota, fails over cleanly to secondary.
+    let events = brain
+        .open(ctx(), stream::iter([BrainInput::Text("hi".into())]).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(events.contains(&BrainEvent::TextDelta("ok-secondary".into())));
+    assert_eq!(p_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s_calls.load(Ordering::SeqCst), 1);
+
+    let p_snap = health.snapshot("primary");
+    assert_eq!(p_snap.state, ProviderHealthState::Cooldown);
+    let summary = p_snap.last_error_summary.unwrap_or_default();
+    assert!(!summary.contains("FAKE_PRIMARY_SECRET_111"));
+    assert_eq!(
+        health.snapshot("secondary").state,
+        ProviderHealthState::Healthy
+    );
+
+    // Second call while primary is in cooldown skips primary deterministically.
+    let events2 = brain
+        .open(
+            ctx(),
+            stream::iter([BrainInput::Text("again".into())]).boxed(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(events2.contains(&BrainEvent::TextDelta("ok-secondary".into())));
+    assert_eq!(p_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn failover_brain_never_replays_after_action_update_or_tool_result() {
+    use aries::control::{Action, Envelope, Update};
+    use aries::models::{
+        Brain, ProviderHealthTracker,
+        registry::ProviderHosting,
+        routing::{FailoverBrain, FailoverCandidate},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let p_calls = Arc::new(AtomicUsize::new(0));
+    let s_calls = Arc::new(AtomicUsize::new(0));
+
+    let primary = Arc::new(ScriptedBrain {
+        calls: p_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, _input| {
+            let env = Envelope {
+                session_id: "test".into(),
+                generation_id: 7,
+                seq: 1,
+                command_id: "cmd-1".into(),
+                observation_id: Some(1),
+                scene_revision: 1,
+            };
+            stream::iter([
+                Ok(BrainEvent::Update {
+                    envelope: env,
+                    update: Update::Ready(Action::Stop),
+                }),
+                Err(ModelError::Http {
+                    status: 429,
+                    message: "HTTP 429 rate limited after action".into(),
+                }),
+            ])
+            .boxed()
+        }),
+    });
+    let secondary = Arc::new(ScriptedBrain {
+        calls: s_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, _input| {
+            stream::iter([
+                Ok(BrainEvent::TextDelta("must-not-replay".into())),
+                Ok(BrainEvent::Finished),
+            ])
+            .boxed()
+        }),
+    });
+
+    let brain = FailoverBrain::new(
+        vec![
+            FailoverCandidate {
+                target: failover_target("primary", ProviderHosting::Hosted),
+                brain: primary,
+            },
+            FailoverCandidate {
+                target: failover_target("secondary", ProviderHosting::Hosted),
+                brain: secondary,
+            },
+        ],
+        Arc::new(ProviderHealthTracker::default()),
+        false,
+    )
+    .unwrap();
+
+    let result = brain
+        .open(ctx(), stream::iter([BrainInput::Text("act".into())]).boxed())
+        .try_collect::<Vec<_>>()
+        .await;
+    // Unbound streams normalize ModelError::Http into ModelError::Transport inside transport::output.
+    assert!(
+        matches!(&result, Err(ModelError::Transport(msg)) if msg.contains("HTTP 429")),
+        "unexpected result: {result:?}"
+    );
+    assert_eq!(p_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s_calls.load(Ordering::SeqCst), 0);
+
+    // Also verify ToolResult marks the turn as post-action so transport errors never fail over.
+    let p2_calls = Arc::new(AtomicUsize::new(0));
+    let s2_calls = Arc::new(AtomicUsize::new(0));
+    let primary2 = Arc::new(ScriptedBrain {
+        calls: p2_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, input| {
+            stream::once(async move {
+                let _items: Vec<_> = input.collect().await;
+                Err::<BrainEvent, _>(ModelError::Transport("reset after tool".into()))
+            })
+            .boxed()
+        }),
+    });
+    let secondary2 = Arc::new(ScriptedBrain {
+        calls: s2_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, _input| stream::iter([Ok(BrainEvent::Finished)]).boxed()),
+    });
+    let brain2 = FailoverBrain::new(
+        vec![
+            FailoverCandidate {
+                target: failover_target("primary2", ProviderHosting::Hosted),
+                brain: primary2,
+            },
+            FailoverCandidate {
+                target: failover_target("secondary2", ProviderHosting::Hosted),
+                brain: secondary2,
+            },
+        ],
+        Arc::new(ProviderHealthTracker::default()),
+        false,
+    )
+    .unwrap();
+    let res2 = brain2
+        .open(
+            ctx(),
+            stream::iter([BrainInput::ToolResult {
+                command_id: "cmd-1".into(),
+                result: aries::control::ResultMsg::Failed("user stop".into()),
+            }])
+            .boxed(),
+        )
+        .try_collect::<Vec<_>>()
+        .await;
+    assert!(matches!(res2, Err(ModelError::Transport(_))));
+    assert_eq!(p2_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s2_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn failover_brain_blocks_local_to_cloud_without_consent() {
+    use aries::models::{
+        Brain, ProviderHealthTracker,
+        registry::ProviderHosting,
+        routing::{FailoverBrain, FailoverCandidate},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let l_calls = Arc::new(AtomicUsize::new(0));
+    let c_calls = Arc::new(AtomicUsize::new(0));
+    let local = Arc::new(ScriptedBrain {
+        calls: l_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, _input| {
+            stream::iter([Err(ModelError::Transport("local down".into()))]).boxed()
+        }),
+    });
+    let cloud = Arc::new(ScriptedBrain {
+        calls: c_calls.clone(),
+        handler: Arc::new(|_idx, _ctx, _input| stream::iter([Ok(BrainEvent::Finished)]).boxed()),
+    });
+
+    let brain = FailoverBrain::new(
+        vec![
+            FailoverCandidate {
+                target: failover_target("local", ProviderHosting::Local),
+                brain: local,
+            },
+            FailoverCandidate {
+                target: failover_target("cloud", ProviderHosting::Hosted),
+                brain: cloud,
+            },
+        ],
+        Arc::new(ProviderHealthTracker::default()),
+        false,
+    )
+    .unwrap();
+
+    let first = brain
+        .open(ctx(), stream::iter([BrainInput::Text("hi".into())]).boxed())
+        .try_collect::<Vec<_>>()
+        .await;
+    assert!(matches!(first, Err(ModelError::Transport(_))));
+    assert_eq!(l_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(c_calls.load(Ordering::SeqCst), 0);
+
+    let second = brain
+        .open(
+            ctx(),
+            stream::iter([BrainInput::Text("hi2".into())]).boxed(),
+        )
+        .try_collect::<Vec<_>>()
+        .await;
+    assert!(matches!(
+        second,
+        Err(ModelError::Unavailable(msg)) if msg.contains("without explicit consent")
+    ));
+    assert_eq!(c_calls.load(Ordering::SeqCst), 0);
+}

@@ -42,10 +42,19 @@ unicode-width = "0.2.3"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 # UIA's GetCurrentPropertyValueEx and CheckNotSupported also require Ole.
+# WinRT OCR uses Windows.Media.Ocr offline; std enables IAsyncOperation::join.
 windows = { version = "0.62.2", default-features = false, features = [
+    "std",
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_UI_Accessibility",
     "Win32_System_Com",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_Foundation",
     "Win32_System_Ole",
 ] }

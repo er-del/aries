@@ -662,7 +662,7 @@ impl ControlHandle {
     /// Preflight attached prompts before borrowing execution authority. The
     /// owner still checks origin, live focus and permissions for local commands.
     pub(crate) fn can_route_prompt(&self, origin: CommandOrigin, text: &str) -> bool {
-        !self.brain_disabled
+        !self.brain_disabled.load(Ordering::Acquire)
             || (origin.can_remember() && RememberIntent::parse(text).is_some())
             || (origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
             || instant::parse(text).is_some()

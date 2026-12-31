@@ -143,6 +143,11 @@ pub struct CommandBarViewModel {
     pub dark_mode: bool,
     pub high_contrast: bool,
     pub reduce_motion: bool,
+    pub mic_state: state::MicState,
+    pub voice_level: f32,
+    pub wave_bands: [f32; 16],
+    pub heard_sure: String,
+    pub heard_unsure: String,
 }
 
 impl Default for CommandBarViewModel {
@@ -158,6 +163,11 @@ impl Default for CommandBarViewModel {
             dark_mode: false,
             high_contrast: false,
             reduce_motion: false,
+            mic_state: state::MicState::Off,
+            voice_level: 0.0,
+            wave_bands: [0.0; 16],
+            heard_sure: String::new(),
+            heard_unsure: String::new(),
         }
     }
 }
@@ -186,6 +196,22 @@ impl CommandBarViewModel {
         window.set_model_is_local(self.model_is_local);
         window.set_full_mode_active(self.full_mode_active);
         window.set_stop_hotkey(self.stop_hotkey.as_str().into());
+        window.set_mic_state(match self.mic_state {
+            state::MicState::Off => MicState::Off,
+            state::MicState::Listening => MicState::Listening,
+            state::MicState::Transcribing => MicState::Transcribing,
+            state::MicState::Thinking => MicState::Thinking,
+            state::MicState::Asking => MicState::Asking,
+            state::MicState::Speaking => MicState::Speaking,
+            state::MicState::Done => MicState::Done,
+            state::MicState::Error => MicState::Error,
+        });
+        window.set_voice_level(self.voice_level.clamp(0.0, 1.0));
+        window.set_wave_bands(slint::ModelRc::new(slint::VecModel::from(
+            self.wave_bands.to_vec(),
+        )));
+        window.set_heard_sure(self.heard_sure.as_str().into());
+        window.set_heard_unsure(self.heard_unsure.as_str().into());
     }
 }
 

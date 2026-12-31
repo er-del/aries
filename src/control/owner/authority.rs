@@ -25,6 +25,9 @@ pub struct ProposalOrigin {
     pub turn_id: u64,
 }
 
+/// Upper bound for any explicitly requested grant TTL (matches registration timeout).
+pub const MAX_GRANT_TTL: Duration = Duration::from_secs(15 * 60);
+
 /// Exclusive foreground controller identity for a desktop session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +39,52 @@ pub enum GrantOwner {
     Uplink,
 }
 
+impl GrantOwner {
+    /// Remote callers (`Mcp`, `Uplink`) never carry local operator privileges.
+    pub const fn is_remote(self) -> bool {
+        matches!(self, Self::Mcp | Self::Uplink)
+    }
+
+    /// Only local direct-user owners may persist durable memory.
+    pub const fn can_remember(self) -> bool {
+        matches!(self, Self::Cli | Self::Tui | Self::Voice)
+    }
+}
+
+/// Explicit capability scope bound to a single execution grant lease.
+/// No grant scope can elevate permission mode to Full; that requires a local
+/// [`crate::control::FullModeToken`].
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantScope {
+    /// Read-only observation scope; cannot authorize desktop actuation.
+    Observe,
+    /// Standard desktop actuation scope, still bound by permission gate and policy.
+    #[default]
+    Actuate,
+}
+
+impl GrantScope {
+    pub const fn allows_actuation(self) -> bool {
+        matches!(self, Self::Actuate)
+    }
+}
+
+/// Explicit failure reason when acquiring a scoped execution grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GrantError {
+    #[error("Control busy (owned by {0:?})")]
+    Busy(GrantOwner),
+    #[error("Execution authority is inactive")]
+    Inactive,
+    #[error("Grant TTL must be greater than zero and at most 15 minutes")]
+    InvalidTtl,
+    #[error("Grant identifier space exhausted")]
+    Exhausted,
+}
+
 /// Opaque identifier of a single acquired execution grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GrantId(pub u64);
@@ -45,6 +94,7 @@ pub struct GrantId(pub u64);
 pub struct GrantLease {
     pub id: GrantId,
     pub owner: GrantOwner,
+    pub scope: GrantScope,
     pub epoch: ExecutionEpoch,
     pub expires_at: Option<Instant>,
 }
@@ -53,6 +103,7 @@ pub struct GrantLease {
 struct Grant {
     id: GrantId,
     owner: GrantOwner,
+    scope: GrantScope,
     epoch: ExecutionEpoch,
     expires_at: Option<Instant>,
 }
@@ -111,8 +162,22 @@ impl Authority {
         self.grant.map(|g| g.owner)
     }
 
+    /// Returns the active grant lease as of `now`, clearing any expired lease.
+    pub fn lease_at(&mut self, now: Instant) -> Option<GrantLease> {
+        self.clear_expired_or_stale(now);
+        self.grant.map(|g| GrantLease {
+            id: g.id,
+            owner: g.owner,
+            scope: g.scope,
+            epoch: g.epoch,
+            expires_at: g.expires_at,
+        })
+    }
+
     pub(super) fn expires_at(&self) -> Option<Instant> {
-        self.grant.and_then(|g| g.expires_at)
+        self.grant
+            .filter(|g| self.active && g.epoch == self.epoch)
+            .and_then(|g| g.expires_at)
     }
 
     /// Non-mutating snapshot of the current owner without updating expiry state.
@@ -126,22 +191,37 @@ impl Authority {
             .map(|g| g.owner)
     }
 
-    /// Acquires the single foreground grant if unheld or expired.
-    pub fn acquire(
+    /// Returns true only when `id` is live, matches `owner`, and grants at least `required` scope.
+    pub fn permits_grant(
+        &mut self,
+        id: GrantId,
+        owner: GrantOwner,
+        required: GrantScope,
+        now: Instant,
+    ) -> bool {
+        self.clear_expired_or_stale(now);
+        id.0 != 0
+            && self.grant.is_some_and(|grant| {
+                grant.id == id && grant.owner == owner && grant.scope >= required
+            })
+    }
+
+    fn insert_grant(
         &mut self,
         owner: GrantOwner,
-        ttl: Option<Duration>,
-        now: Instant,
-    ) -> Result<GrantLease, GrantOwner> {
-        if let Some(holder) = self.owner(now) {
-            return Err(holder);
+        scope: GrantScope,
+        expires_at: Option<Instant>,
+    ) -> Result<GrantLease, GrantError> {
+        if self.next_id == 0 {
+            return Err(GrantError::Exhausted);
         }
+        let next_id = self.next_id.checked_add(1).ok_or(GrantError::Exhausted)?;
         let id = GrantId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
-        let expires_at = ttl.map(|dur| now + dur);
+        self.next_id = next_id;
         let grant = Grant {
             id,
             owner,
+            scope,
             epoch: self.epoch,
             expires_at,
         };
@@ -149,9 +229,53 @@ impl Authority {
         Ok(GrantLease {
             id,
             owner,
+            scope,
             epoch: self.epoch,
             expires_at,
         })
+    }
+
+    /// Acquires a scoped foreground grant when authority is active, unheld, and TTL is valid.
+    pub fn try_acquire_scoped(
+        &mut self,
+        owner: GrantOwner,
+        scope: GrantScope,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) -> Result<GrantLease, GrantError> {
+        if !self.active {
+            return Err(GrantError::Inactive);
+        }
+        if let Some(holder) = self.owner(now) {
+            return Err(GrantError::Busy(holder));
+        }
+        let expires_at = match ttl {
+            None => None,
+            Some(dur) if dur.is_zero() || dur > MAX_GRANT_TTL => {
+                return Err(GrantError::InvalidTtl);
+            }
+            Some(dur) => Some(now.checked_add(dur).ok_or(GrantError::InvalidTtl)?),
+        };
+        self.insert_grant(owner, scope, expires_at)
+    }
+
+    /// Acquires the single foreground grant if active and unheld (or expired).
+    /// Explicit TTLs are clamped to [`MAX_GRANT_TTL`] and checked against overflow.
+    pub fn acquire(
+        &mut self,
+        owner: GrantOwner,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) -> Result<GrantLease, GrantOwner> {
+        if !self.active {
+            return Err(owner);
+        }
+        if let Some(holder) = self.owner(now) {
+            return Err(holder);
+        }
+        let expires_at = ttl.map(|dur| now.checked_add(dur.min(MAX_GRANT_TTL)).unwrap_or(now));
+        self.insert_grant(owner, GrantScope::Actuate, expires_at)
+            .map_err(|_| owner)
     }
 
     pub(super) fn bind(&mut self, binding: super::SurfaceBindingRef) {
@@ -194,13 +318,79 @@ impl Authority {
         self.epoch
     }
 
-    /// Releases the held grant when `id` matches the active grant.
-    pub fn release(&mut self, id: GrantId) -> bool {
-        if self.grant.is_some_and(|grant| grant.id == id) {
+    /// Releases the held grant when `id` matches a live, unexpired, current-epoch grant.
+    pub fn release_at(&mut self, id: GrantId, now: Instant) -> bool {
+        self.clear_expired_or_stale(now);
+        if id.0 != 0 && self.grant.is_some_and(|grant| grant.id == id) {
             self.grant = None;
             true
         } else {
             false
         }
+    }
+
+    /// Releases the held grant when `id` matches the active grant as of now.
+    pub fn release(&mut self, id: GrantId) -> bool {
+        self.release_at(id, Instant::now())
+    }
+
+    /// Releases the held grant only when `id` is live and belongs to `owner`.
+    pub fn release_for_at(&mut self, owner: GrantOwner, id: GrantId, now: Instant) -> bool {
+        self.clear_expired_or_stale(now);
+        if id.0 != 0
+            && self
+                .grant
+                .is_some_and(|grant| grant.id == id && grant.owner == owner)
+        {
+            self.grant = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Releases the held grant only when `id` is live and belongs to `owner`.
+    pub fn release_for(&mut self, owner: GrantOwner, id: GrantId) -> bool {
+        self.release_for_at(owner, id, Instant::now())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exhausted_grant_ids_are_never_reused() {
+        let mut auth = Authority::new();
+        auth.next_id = u64::MAX;
+        let now = Instant::now();
+        assert_eq!(
+            auth.try_acquire_scoped(
+                GrantOwner::Cli,
+                GrantScope::Actuate,
+                Some(Duration::from_secs(5)),
+                now
+            ),
+            Err(GrantError::Exhausted)
+        );
+        assert!(auth.acquire(GrantOwner::Cli, None, now).is_err());
+        assert_eq!(auth.current_owner(), None);
+    }
+
+    #[test]
+    fn expires_at_ignores_revoked_or_stale_epoch_grants() {
+        let mut auth = Authority::new();
+        let now = Instant::now();
+        let lease = auth
+            .try_acquire_scoped(
+                GrantOwner::Mcp,
+                GrantScope::Observe,
+                Some(Duration::from_secs(10)),
+                now,
+            )
+            .unwrap();
+        assert_eq!(auth.expires_at(), lease.expires_at);
+        auth.epoch = ExecutionEpoch(auth.epoch.0 + 1);
+        assert_eq!(auth.expires_at(), None);
     }
 }

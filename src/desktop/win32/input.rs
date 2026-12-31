@@ -528,17 +528,6 @@ mod native {
         }
     }
 
-    pub(crate) fn release_all_modifiers() {
-        let inputs = [
-            keyboard(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_MENU, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_LWIN, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_RWIN, 0, KEYEVENTF_KEYUP),
-        ];
-        let _ = send(&inputs);
-    }
-
     pub(crate) fn send_vk_chord(vks: &[u16]) -> Result<(), DesktopError> {
         let mut inputs = Vec::with_capacity(vks.len() * 2);
         for &vk in vks {

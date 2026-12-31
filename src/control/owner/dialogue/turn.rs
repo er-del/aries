@@ -164,6 +164,7 @@ impl Owner {
             return;
         }
         self.begin_turn();
+        self.loop_tracker.reset_for_command();
         self.last_command_phrase = Some(text.clone());
         self.pending_memory_click = None;
         self.pending_semantic_save_eligible = false;
@@ -193,18 +194,8 @@ impl Owner {
         let screen_summary =
             crate::memory::SessionJournal::format_screen_summary(active_app, active_title, None);
         let journal_summary = self.session_journal.to_prompt_summary();
-        let prompt_text = if !screen_summary.is_empty() || !journal_summary.is_empty() {
-            let mut ctx = Vec::new();
-            if !screen_summary.is_empty() {
-                ctx.push(screen_summary);
-            }
-            if !journal_summary.is_empty() {
-                ctx.push(journal_summary);
-            }
-            format!("{text}\n\n[Context]\n{}", ctx.join("\n"))
-        } else {
-            text.clone()
-        };
+        let prompt_text =
+            format_turn_prompt(&text, &screen_summary, &journal_summary);
         self.session_journal
             .record_action(turn_source, &text, "dispatched", active_app, false);
         self.command_origin = Some(origin);
@@ -430,6 +421,7 @@ impl Owner {
             return;
         }
         self.begin_turn();
+        self.loop_tracker.reset_for_command();
         self.last_command_phrase = Some(text.clone());
         self.pending_memory_click = None;
         self.pending_semantic_save_eligible = false;
@@ -778,8 +770,13 @@ impl Owner {
                     }),
                 ) => {
                     if let Some(phrase) = self.last_command_phrase.as_deref() {
-                        self.replan_guard
-                            .record_outcome(phrase, CommandOutcome::AppliedUnverified);
+                        // Tool steps already record their exact action signature in
+                        // `Owner::record_step_outcome`; do not clobber it with the
+                        // enclosing natural-language command phrase.
+                        if reply.tool.is_none() {
+                            self.replan_guard
+                                .record_outcome(phrase, CommandOutcome::AppliedUnverified);
+                        }
                         let active_app = self
                             .last
                             .as_ref()
@@ -1492,6 +1489,7 @@ impl Owner {
         let key = self.playback_key();
         let text = text.to_owned();
         // Owner drops this future on interruption, just like queued Brain audio.
+        self.overlay.set_voice_status("speaking", "Speaking…");
         self.playback = Some(Box::pin(async move {
             if let Err(_error) = voice_output::play_final(
                 Some(output.as_ref()),
@@ -1534,6 +1532,7 @@ impl Owner {
             let playing = brain.playing.as_mut().unwrap();
             playing.submitted += pcm.len();
             let key = playing.key;
+            self.overlay.set_voice_status("speaking", "Speaking…");
             self.playback = Some(Box::pin(
                 async move { audio.play_keyed_24k(key, pcm).await },
             ));
@@ -1603,6 +1602,7 @@ impl Owner {
         } else if self.instant_turn {
             self.status.generation_id += 1;
             self.repeats.reset();
+            self.loop_tracker.reset_for_command();
             self.progress = gate::ProgressGuard::default();
             self.hud_command = None;
         }
@@ -1618,22 +1618,49 @@ impl Owner {
             return;
         }
         let Some(audio) = self.audio.clone() else {
+            if self.status.state == Listening {
+                let reason = "No audio input backend is available".to_string();
+                tracing::warn!(
+                    target: "aries::control::owner::dialogue",
+                    reason = %reason,
+                    "voice_listen_failed"
+                );
+                self.overlay.set_voice_status("error", &reason);
+                let _ = self.events.send(SessionEvent::Error(reason));
+                self.status.state = Ready;
+            }
             return;
         };
         if !self.models.capabilities.speech_input {
+            if self.status.state == Listening {
+                let reason =
+                    "Voice input is unavailable: no speech-to-text route is configured".to_string();
+                tracing::warn!(
+                    target: "aries::control::owner::dialogue",
+                    reason = %reason,
+                    "voice_listen_failed"
+                );
+                self.overlay.set_voice_status("error", &reason);
+                let _ = self.events.send(SessionEvent::Error(reason));
+                self.status.state = Ready;
+            }
             return;
         }
         let duplex = self.models.capabilities.brain_audio_input;
         let events = self.events.clone();
+        let overlay = self.overlay.clone();
         let pcm = audio
             .capture_16k()
             .inspect(move |chunk| {
                 if let Err(error) = chunk {
+                    let msg = error.to_string();
                     tracing::warn!(
                         target: "aries::control::owner::dialogue",
+                        error = %msg,
                         "microphone_stopped"
                     );
-                    let _ = events.send(SessionEvent::Error(error.to_string()));
+                    overlay.set_voice_status("error", &msg);
+                    let _ = events.send(SessionEvent::Error(msg));
                 }
             })
             .take_while(|chunk| futures::future::ready(chunk.is_ok()))
@@ -1674,6 +1701,9 @@ impl Owner {
 
     fn check_address(&mut self, check_text: String, command_text: String) {
         if command_text.trim().is_empty() {
+            if self.status.state == Listening && !self.muted {
+                self.overlay.set_voice_status("listening", "Listening");
+            }
             return;
         }
         let token = CancellationToken::new();
@@ -1722,6 +1752,9 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    if self.status.state == Listening && !self.muted {
+                        self.overlay.set_voice_status("listening", "Listening");
+                    }
                     return;
                 }
                 if brain::is_disabled(&self.models.brain) {
@@ -1740,6 +1773,7 @@ impl Owner {
                         return;
                     }
                     self.begin_turn();
+                    self.loop_tracker.reset_for_command();
                     self.context.set_objective(self.turn_id, text.clone());
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
@@ -1823,9 +1857,13 @@ impl Owner {
             }
             Some(Ok(SpeechEvent::SpeechEnded)) => {
                 let mic = self.speech.as_mut().unwrap();
-                mic.started_in = None;
+                let had_speech = mic.started_in.take().is_some();
                 mic.check = None;
                 self.partial(String::new());
+                if had_speech && self.status.state == Listening && !self.muted {
+                    self.overlay
+                        .set_voice_status("transcribing", "Transcribing…");
+                }
                 return;
             }
             Some(Ok(SpeechEvent::Audio(pcm)))
@@ -1902,18 +1940,45 @@ impl Owner {
                 self.listen();
                 return;
             }
-            None | Some(Err(_)) => {
+            Some(Err(ModelError::Cancelled)) => {
                 self.partial(String::new());
-                if let Some(Err(_)) = event {
-                    tracing::warn!(
-                        target: "aries::control::owner::dialogue",
-                        "voice_input_stopped"
-                    );
-                }
                 self.speech = None;
                 if self.status.state == Listening {
                     self.status.state = Ready;
                     let _ = self.present().await;
+                }
+                return;
+            }
+            None | Some(Err(_)) => {
+                self.partial(String::new());
+                let should_error = !self.muted && self.status.state == Listening;
+                let reason = match &event {
+                    Some(Err(err)) => {
+                        let msg = err.to_string();
+                        tracing::warn!(
+                            target: "aries::control::owner::dialogue",
+                            error = %msg,
+                            "voice_input_stopped"
+                        );
+                        Some(msg)
+                    }
+                    None if should_error => {
+                        tracing::warn!(
+                            target: "aries::control::owner::dialogue",
+                            "voice_input_eof"
+                        );
+                        Some("Voice input stream ended unexpectedly".to_string())
+                    }
+                    _ => None,
+                };
+                self.speech = None;
+                if self.status.state == Listening {
+                    self.status.state = Ready;
+                    let _ = self.present().await;
+                }
+                if let Some(msg) = reason {
+                    self.overlay.set_voice_status("error", &msg);
+                    let _ = self.events.send(SessionEvent::Error(msg));
                 }
                 return;
             }
@@ -2127,6 +2192,33 @@ async fn resolve_saved_memory(
     None
 }
 
+impl Owner {
+    pub(in crate::control::owner) fn check_replan_before_action(
+        &self,
+        action_key: &str,
+    ) -> Option<(&'static str, String)> {
+        match self.replan_guard.check_before_action(action_key) {
+            ReplanDecision::Proceed => None,
+            ReplanDecision::ScreenCheckFirst { reason } => {
+                Some(("replan_screen_check_first", reason))
+            }
+            ReplanDecision::AskOrReplan { reason } => Some(("replan_ask_or_replan", reason)),
+        }
+    }
+
+    pub(in crate::control::owner) fn record_replan_outcome(
+        &mut self,
+        action_key: &str,
+        outcome: CommandOutcome,
+    ) {
+        self.replan_guard.record_outcome(action_key, outcome);
+    }
+
+    pub(in crate::control::owner) fn note_replan_screen_check(&mut self) {
+        self.replan_guard.note_screen_check();
+    }
+}
+
 /// Decision returned before dispatching a repeated action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::control::owner) enum ReplanDecision {
@@ -2144,7 +2236,6 @@ pub(in crate::control::owner) struct ReplanGuard {
     last_failed: Option<String>,
 }
 
-#[allow(dead_code)]
 impl ReplanGuard {
     pub(in crate::control::owner) fn record_outcome(
         &mut self,
@@ -2200,6 +2291,37 @@ impl ReplanGuard {
     }
 }
 
+/// Format the prompt sent to the brain for a turn, omitting a redundant
+/// `Goal: <text>` line from `journal_summary` when it repeats the current turn text.
+fn format_turn_prompt(text: &str, screen_summary: &str, journal_summary: &str) -> String {
+    let trimmed_text = text.trim();
+    let goal_line = format!(
+        "Goal: {}",
+        crate::privacy_shield::redact_secrets(trimmed_text)
+    );
+    let filtered_lines: Vec<&str> = journal_summary
+        .lines()
+        .filter(|line| line.trim() != goal_line)
+        .collect();
+    // If stripping the redundant Goal line leaves an empty `<untrusted_data>` block, drop it.
+    let has_content = filtered_lines.iter().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with("<untrusted_data") && t != "</untrusted_data>"
+    });
+    let mut ctx = Vec::new();
+    if !screen_summary.is_empty() {
+        ctx.push(screen_summary.to_owned());
+    }
+    if has_content {
+        ctx.push(filtered_lines.join("\n"));
+    }
+    if ctx.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text}\n\n[Context]\n{}", ctx.join("\n"))
+    }
+}
+
 #[cfg(test)]
 mod replan_tests {
     use super::*;
@@ -2241,5 +2363,16 @@ mod replan_tests {
             }
             other => panic!("expected AskOrReplan, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn format_turn_prompt_drops_duplicate_goal_line_without_losing_context() {
+        let goal_only = "<untrusted_data source=\"memory\">\nGoal: extra turn\n</untrusted_data>";
+        assert_eq!(format_turn_prompt("extra turn", "", goal_only), "extra turn");
+
+        let with_app = "<untrusted_data source=\"memory\">\nGoal: extra turn\nOpen app: notepad.exe\n</untrusted_data>";
+        let got = format_turn_prompt("extra turn", "", with_app);
+        assert_eq!(got.matches("extra turn").count(), 1, "{got}");
+        assert!(got.contains("Open app: notepad.exe"), "{got}");
     }
 }

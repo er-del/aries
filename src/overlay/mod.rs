@@ -668,6 +668,8 @@ pub trait Overlay: Send + Sync {
     /// Notify the user surface that Aries is temporarily waiting for the user
     /// to finish typing or return to the target window (never a Resume prompt).
     fn set_waiting_for_user(&self, _waiting: bool) {}
+    /// Report a voice pipeline status transition (`"transcribing"`, `"speaking"`, `"error"`).
+    fn set_voice_status(&self, _state: &str, _message: &str) {}
     fn set_motion_trail(&self, _enabled: bool) {}
     fn start_visual_replay(
         &self,
@@ -882,6 +884,7 @@ pub enum TrustedPresentation {
     DesktopReview {
         prompt: ReviewPrompt,
         preview: Option<ConfirmPreview>,
+        ask_action: crate::control::AskAction,
     },
 }
 

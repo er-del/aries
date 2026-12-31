@@ -104,6 +104,9 @@ pub enum Command {
     /// Import provider API keys into Windows Credential Manager.
     #[command(subcommand)]
     Keys(KeysCommand),
+    /// Personal OpenAI Codex OAuth login, model listing, and streaming prompt (opt-in via `[codex_oauth] enabled = true`).
+    #[command(subcommand, name = "codex-oauth")]
+    CodexOAuth(CodexOAuthCommand),
     /// Show or switch permission mode (Ask or Full).
     Mode {
         #[command(subcommand)]
@@ -297,6 +300,33 @@ pub enum KeysCommand {
     Import {
         /// Path to the .env file to import.
         path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum CodexOAuthCommand {
+    /// Sign in with CodexOAuth using OAuth 2.0 + PKCE (single account, personal use).
+    Login {
+        /// Skip the local callback server on 127.0.0.1:1455 and paste the callback URL manually.
+        #[arg(long)]
+        manual: bool,
+    },
+    /// Remove the stored OpenAI Codex OAuth tokens from Credential Manager.
+    Logout,
+    /// Show non-secret sign-in status (account ID, plan, expiry).
+    Status,
+    /// List models available to your signed-in ChatGPT account from the Codex backend.
+    Models,
+    /// Send a single streaming prompt through the Codex backend.
+    Prompt {
+        /// Prompt text to send.
+        text: String,
+        /// Model slug to use (defaults to the first model returned by `models`).
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional system instructions.
+        #[arg(long)]
+        instructions: Option<String>,
     },
 }
 

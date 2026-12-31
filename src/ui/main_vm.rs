@@ -9,9 +9,56 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+use slint::{ModelRc, VecModel};
+
 use crate::telemetry::{ActionLogRecord, ActionOutcome};
 
-use super::{ActivityRow, DeciderRow, ProviderRow};
+use super::{ActivityRow, DeciderRow, ProviderModelRow, ProviderRow};
+
+/// Clear, consistent message shown in the mic/Home UI when no model is selected.
+pub const NO_MODEL_SELECTED_MIC_MSG: &str =
+    "No model selected. Open Models and choose a model before using the mic.";
+
+/// Format the global active model pill label cleanly (never falls back to a fake provider).
+pub fn active_model_badge_label(provider_name: &str, model_id: &str) -> String {
+    let p = provider_name.trim();
+    let m = model_id.trim();
+    if p.is_empty() || m.is_empty() {
+        "Active: None".to_string()
+    } else {
+        format!("Active: {p} · {m}")
+    }
+}
+
+/// Resolve display metadata for the active `(provider_id, model_id)` selection.
+/// Returns `("", "", "", false)` when either value is missing/empty (never defaults to ChatGPT or Gemini).
+pub fn format_selected_provider_display(
+    toml_text: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+) -> (String, String, String, bool) {
+    let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (String::new(), String::new(), String::new(), false);
+    };
+    let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (String::new(), String::new(), String::new(), false);
+    };
+    let val = cached_models_toml(toml_text);
+    let entry = val
+        .as_ref()
+        .and_then(|v| v.get("providers"))
+        .and_then(|p| p.get(pid));
+    let name = entry
+        .and_then(|e| e.get("display_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(pid)
+        .to_string();
+    let is_local = entry
+        .and_then(|e| e.get("hosting"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| h.eq_ignore_ascii_case("local"));
+    (pid.to_string(), name, mid.to_string(), is_local)
+}
 
 /// Return a cached parsed `toml::Value` keyed by TOML content length and hash.
 /// Avoids repeatedly re-parsing `config/models.toml` on clicks and refreshes.
@@ -157,16 +204,44 @@ pub fn load_provider_models_from_toml(
     out
 }
 
-/// Load provider rows directly from `config/models.toml` text.
-pub fn load_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<ProviderRow> {
+/// Build consistently grouped provider rows with uniform auth metadata and per-model selection.
+///
+/// Guarantees:
+/// - Skips the duplicate legacy `chatgpt_siwc` entry (unified into `chatgpt` / CodexOAuth).
+/// - At most ONE `ProviderRow` has `active == true`, and ONLY when both `active_provider`
+///   and `active_model` are non-empty.
+/// - At most ONE `ProviderModelRow` across ALL providers has `selected == true`.
+/// - Auth/connection status (`codex_signed_in`, `key_configured`) NEVER marks a provider as selected.
+/// - If an active custom model ID is not in the static/live list (e.g. Ollama), appends it
+///   with `selected: true` so the user can always see and deselect it.
+pub fn build_unified_provider_rows(
+    toml_text: &str,
+    active_provider: Option<&str>,
+    active_model: Option<&str>,
+    key_configured: impl Fn(&str) -> bool,
+    codex_signed_in: bool,
+    codex_status: &str,
+    siwc_models: &[(String, String)],
+) -> Vec<ProviderRow> {
     let Some(val) = cached_models_toml(toml_text) else {
         return Vec::new();
     };
     let Some(table) = val.get("providers").and_then(|v| v.as_table()) else {
         return Vec::new();
     };
+
+    let active_p = active_provider.map(str::trim).filter(|s| !s.is_empty());
+    let active_m = active_model.map(str::trim).filter(|s| !s.is_empty());
+    let (norm_active_p, norm_active_m) = match (active_p, active_m) {
+        (Some(p), Some(m)) => (Some(p), Some(m)),
+        _ => (None, None),
+    };
+
     let mut rows = Vec::with_capacity(table.len());
     for (id, entry) in table {
+        if id == "chatgpt_siwc" {
+            continue;
+        }
         let name = entry
             .get("display_name")
             .and_then(|v| v.as_str())
@@ -179,29 +254,214 @@ pub fn load_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<Provide
             .get("hosting")
             .and_then(|v| v.as_str())
             .is_some_and(|h| h.eq_ignore_ascii_case("local"));
+        let is_oauth = id == "chatgpt"
+            || entry
+                .get("adapter")
+                .and_then(|v| v.as_str())
+                .is_some_and(|a| a == "codex-oauth");
+        let auth_kind = if is_local {
+            "local"
+        } else if is_oauth {
+            "oauth"
+        } else {
+            "api-key"
+        };
+        let group = if id == "gemini" || id == "gemini_live" {
+            "recommended"
+        } else if is_oauth {
+            "oauth"
+        } else if is_local {
+            "local"
+        } else {
+            "other"
+        };
+        let key_name = if auth_kind == "api-key" {
+            entry
+                .get("credential_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        let has_key = !key_name.is_empty() && key_configured(key_name);
+        let auth_ready = match auth_kind {
+            "local" => true,
+            "oauth" => codex_signed_in,
+            _ => has_key,
+        };
+        let auth_status = match auth_kind {
+            "local" => "Local · No key".to_string(),
+            "oauth" => {
+                if codex_signed_in {
+                    "Signed in".to_string()
+                } else {
+                    let lower = codex_status.trim().to_ascii_lowercase();
+                    if lower.contains("not installed") {
+                        "CLI missing".to_string()
+                    } else if lower.contains("api key") {
+                        "API key only".to_string()
+                    } else if lower.contains("checking") {
+                        "Checking…".to_string()
+                    } else {
+                        "Not signed in".to_string()
+                    }
+                }
+            }
+            _ => {
+                if has_key {
+                    "Key saved".to_string()
+                } else {
+                    "Key needed".to_string()
+                }
+            }
+        };
         let has_vision = entry
             .get("models")
             .and_then(|v| v.as_array())
             .is_some_and(|arr| {
                 arr.iter()
                     .any(|m| m.get("vision").and_then(|b| b.as_bool()) == Some(true))
-            });
+            })
+            || (is_oauth && !siwc_models.is_empty());
         let data_note = entry
             .get("data_use_note")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+
+        let is_active_provider = norm_active_p == Some(id.as_str());
+        let active_model_str = if is_active_provider {
+            norm_active_m.unwrap_or("")
+        } else {
+            ""
+        };
+
+        let mut model_rows: Vec<ProviderModelRow> = if is_oauth && !siwc_models.is_empty() {
+            let mut out: Vec<ProviderModelRow> = siwc_models
+                .iter()
+                .map(|(slug, display)| {
+                    let s = slug.trim();
+                    let d = if display.trim().is_empty() {
+                        s
+                    } else {
+                        display.trim()
+                    };
+                    let selected = is_active_provider && norm_active_m == Some(s);
+                    ProviderModelRow {
+                        id: s.into(),
+                        display_name: d.into(),
+                        recommended: !default_model.is_empty() && s == default_model,
+                        vision: true,
+                        free: true,
+                        note: "".into(),
+                        selected,
+                    }
+                })
+                .collect();
+            if !out.is_empty() && !out.iter().any(|m| m.recommended) {
+                out[0].recommended = true;
+            }
+            out
+        } else {
+            load_provider_models_from_toml(toml_text, id)
+                .into_iter()
+                .map(|opt| {
+                    let selected = is_active_provider && norm_active_m == Some(opt.id.as_str());
+                    ProviderModelRow {
+                        id: opt.id.as_str().into(),
+                        display_name: opt.id.as_str().into(),
+                        recommended: opt.recommended,
+                        vision: opt.vision,
+                        free: opt.free,
+                        note: opt.note.as_str().into(),
+                        selected,
+                    }
+                })
+                .collect()
+        };
+
+        if is_active_provider
+            && let Some(active_mid) = norm_active_m
+            && !model_rows.iter().any(|m| m.id.as_str() == active_mid)
+        {
+            model_rows.push(ProviderModelRow {
+                id: active_mid.into(),
+                display_name: active_mid.into(),
+                recommended: false,
+                vision: has_vision,
+                free: is_local || is_oauth,
+                note: if is_local {
+                    "Active local model"
+                } else {
+                    "Active custom model"
+                }
+                .into(),
+                selected: true,
+            });
+        }
+
         rows.push(ProviderRow {
             id: id.as_str().into(),
             name: name.into(),
             default_model: default_model.into(),
+            group: group.into(),
+            auth_kind: auth_kind.into(),
+            auth_status: auth_status.into(),
+            auth_ready,
             is_local,
             has_vision,
-            key_configured: false,
+            key_configured: has_key,
+            key_name: key_name.into(),
             data_note: data_note.into(),
-            active: id == active_id,
+            active: is_active_provider,
+            active_model: active_model_str.into(),
+            models: ModelRc::new(VecModel::from(model_rows)),
         });
     }
+
+    rows.sort_by_key(|r| match r.id.as_str() {
+        "gemini" => (0, r.name.to_string()),
+        "gemini_live" => (1, r.name.to_string()),
+        "chatgpt" => (2, r.name.to_string()),
+        "ollama" => (3, r.name.to_string()),
+        "lm_studio" => (4, r.name.to_string()),
+        "openrouter" => (5, r.name.to_string()),
+        "groq" => (6, r.name.to_string()),
+        "nvidia_nim" => (7, r.name.to_string()),
+        "cloudflare" => (8, r.name.to_string()),
+        "openai" => (9, r.name.to_string()),
+        "anthropic" => (10, r.name.to_string()),
+        "deepseek" => (11, r.name.to_string()),
+        _ => (12, r.name.to_string()),
+    });
     rows
+}
+
+/// Backward-compatible loader wrapping [`build_unified_provider_rows`].
+pub fn load_providers_from_toml(toml_text: &str, active_id: &str) -> Vec<ProviderRow> {
+    let trimmed = active_id.trim();
+    let default_model = if trimmed.is_empty() {
+        None
+    } else {
+        cached_models_toml(toml_text)
+            .and_then(|v| {
+                v.get("providers")
+                    .and_then(|p| p.get(trimmed))
+                    .and_then(|e| e.get("default_model"))
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .filter(|m| !m.trim().is_empty() && m != "—")
+    };
+    let active_p = (!trimmed.is_empty()).then_some(trimmed);
+    build_unified_provider_rows(
+        toml_text,
+        active_p,
+        default_model.as_deref(),
+        |_| false,
+        false,
+        "",
+        &[],
+    )
 }
 
 /// Parse an `action_log-*.jsonl` file safely, returning `(rows, skipped_damaged_lines)`.
@@ -253,25 +513,46 @@ pub fn parse_action_log_jsonl(content: &str, max_rows: usize) -> (Vec<ActivityRo
                     ActionOutcome::ModeBlocked => "Escalation blocked",
                     ActionOutcome::Takeover => "Takeover",
                 };
-                let decision = rec
-                    .risk_category
-                    .map(|c| format!("{c:?}"))
-                    .unwrap_or_else(|| "Normal".into());
+                let action_label = match rec.action_kind.as_str() {
+                    "launch_app" => "Opened app",
+                    "open_url" => "Opened link",
+                    "key" => "Pressed key",
+                    "text" => "Typed text",
+                    "click" => "Clicked",
+                    "desktopinput" => "Window action",
+                    "permission_mode" => "Mode changed",
+                    "stop" => "Stopped",
+                    "blocked" => "Blocked",
+                    other => other,
+                };
+                let target_clean = rec.target_summary.trim();
+                let request_text = if target_clean.is_empty() {
+                    action_label.to_string()
+                } else {
+                    format!("{action_label}: {target_clean}")
+                };
+                let result_text = match &rec.reason {
+                    Some(r) if !r.trim().is_empty() => format!("{outcome} — {}", r.trim()),
+                    _ => rec
+                        .risk_category
+                        .map(|c| format!("{outcome} ({c:?})"))
+                        .unwrap_or_else(|| outcome.to_string()),
+                };
                 let is_zero_calls = model_calls == 0;
                 rows.push(ActivityRow {
                     time: format!("{h:02}:{m:02}").into(),
-                    request: format!("{} · {}", rec.action_kind, rec.target_summary).into(),
+                    request: request_text.into(),
                     source: source.into(),
                     model_calls,
-                    outcome: format!("{outcome} ({decision})").into(),
+                    outcome: result_text.into(),
                     latency_ms: 0,
                     is_blocked,
                     is_zero_calls,
                     day_group: "Today".into(),
-                    see_ms: 1,
+                    see_ms: 0,
                     send_ms: 0,
-                    think_ms: if is_zero_calls { 0 } else { 1 },
-                    act_ms: 1,
+                    think_ms: 0,
+                    act_ms: 0,
                     app_ms: 0,
                     check_ms: 0,
                     waited_ms: 0,
@@ -498,6 +779,163 @@ mod tests {
         let a = cached_models_toml(toml_text).expect("parse models.toml");
         let b = cached_models_toml(toml_text).expect("cached models.toml");
         assert!(Arc::ptr_eq(&a, &b));
+    }
+
+    #[test]
+    fn unified_provider_rows_enforce_single_selection_and_consistent_grouping() {
+        use slint::Model;
+
+        let toml_text = include_str!("../../config/models.toml");
+
+        // Signed into CodexOAuth + GEMINI_API_KEY configured, but NO model selected -> ZERO active!
+        let none_rows = build_unified_provider_rows(
+            toml_text,
+            None,
+            None,
+            |cred| cred == "GEMINI_API_KEY",
+            true,
+            "Signed in",
+            &[("gpt-6-luna".into(), "GPT-6 Luna".into())],
+        );
+        assert!(
+            !none_rows.iter().any(|p| p.id == "chatgpt_siwc"),
+            "duplicate chatgpt_siwc must be omitted"
+        );
+        assert_eq!(
+            none_rows.iter().filter(|p| p.active).count(),
+            0,
+            "auth status must never mark a provider active"
+        );
+        let selected_count: usize = none_rows
+            .iter()
+            .map(|p| p.models.iter().filter(|m| m.selected).count())
+            .sum();
+        assert_eq!(selected_count, 0);
+
+        // Every provider has consistent group, auth_kind, and auth_status metadata.
+        for p in &none_rows {
+            assert!(
+                matches!(
+                    p.group.as_str(),
+                    "recommended" | "oauth" | "local" | "other"
+                ),
+                "unexpected group {} for {}",
+                p.group,
+                p.id
+            );
+            assert!(
+                matches!(p.auth_kind.as_str(), "oauth" | "api-key" | "local"),
+                "unexpected auth_kind {} for {}",
+                p.auth_kind,
+                p.id
+            );
+            assert!(!p.auth_status.is_empty(), "missing auth_status for {}", p.id);
+        }
+
+        // Select gemini_live / gemini-live-1 even while CodexOAuth is signed in -> ONLY gemini_live active.
+        let gl_rows = build_unified_provider_rows(
+            toml_text,
+            Some("gemini_live"),
+            Some("gemini-live-1"),
+            |cred| cred == "GEMINI_API_KEY",
+            true,
+            "Signed in",
+            &[("gpt-6-luna".into(), "GPT-6 Luna".into())],
+        );
+        let active_providers: Vec<_> = gl_rows.iter().filter(|p| p.active).collect();
+        assert_eq!(active_providers.len(), 1);
+        assert_eq!(active_providers[0].id.as_str(), "gemini_live");
+        assert_eq!(active_providers[0].active_model.as_str(), "gemini-live-1");
+        let chatgpt = gl_rows.iter().find(|p| p.id == "chatgpt").unwrap();
+        assert!(!chatgpt.active, "chatgpt must not stay selected when gemini_live is active");
+        assert_eq!(chatgpt.active_model.as_str(), "");
+        assert!(chatgpt.models.iter().all(|m| !m.selected));
+        assert!(chatgpt.auth_ready, "signed-in status remains visible independently of selection");
+
+        // Custom local model on Ollama is appended and marked selected so user can deselect it.
+        let ollama_rows = build_unified_provider_rows(
+            toml_text,
+            Some("ollama"),
+            Some("llama3.2:latest"),
+            |_| false,
+            true,
+            "Signed in",
+            &[],
+        );
+        assert_eq!(ollama_rows.iter().filter(|p| p.active).count(), 1);
+        let ollama = ollama_rows.iter().find(|p| p.id == "ollama").unwrap();
+        assert!(ollama.active);
+        assert!(
+            ollama
+                .models
+                .iter()
+                .any(|m| m.id == "llama3.2:latest" && m.selected)
+        );
+        assert!(
+            ollama_rows
+                .iter()
+                .filter(|p| p.id != "ollama")
+                .all(|p| !p.active && p.models.iter().all(|m| !m.selected))
+        );
+    }
+
+    #[test]
+    fn active_model_badge_and_display_never_fabricate_default_provider() {
+        let toml_text = include_str!("../../config/models.toml");
+        assert_eq!(active_model_badge_label("", ""), "Active: None");
+        assert_eq!(
+            active_model_badge_label("Google Gemini", "gemini-3.5-flash-lite"),
+            "Active: Google Gemini · gemini-3.5-flash-lite"
+        );
+        assert_eq!(
+            format_selected_provider_display(toml_text, None, Some("gpt-6-luna")),
+            (String::new(), String::new(), String::new(), false)
+        );
+        assert_eq!(
+            format_selected_provider_display(toml_text, Some("gemini"), None),
+            (String::new(), String::new(), String::new(), false)
+        );
+        assert_eq!(
+            format_selected_provider_display(toml_text, Some("ollama"), Some("llama3.2")),
+            (
+                "ollama".into(),
+                "Ollama (local)".into(),
+                "llama3.2".into(),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn main_window_defaults_to_no_model_selected_and_decouples_oauth_status() {
+        let _w = win();
+        let ui = MainWindow::new().unwrap();
+        assert_eq!(ui.get_active_provider_id().as_str(), "");
+        assert_eq!(ui.get_active_provider().as_str(), "");
+        assert_eq!(ui.get_active_model().as_str(), "");
+        assert_eq!(ui.get_quota_provider_label().as_str(), "No model selected");
+        assert_eq!(ui.get_mic_error_message().as_str(), "");
+        assert_eq!(ui.get_key_target_provider_id().as_str(), "");
+
+        // Even with siwc_connected=true and a model list populated, zero providers are active
+        // until the user explicitly selects one.
+        let toml_text = include_str!("../../config/models.toml");
+        let rows = build_unified_provider_rows(
+            toml_text,
+            None,
+            None,
+            |cred| cred == "GEMINI_API_KEY",
+            true,
+            "Signed in",
+            &[("gpt-6-luna".into(), "GPT-6 Luna".into())],
+        );
+        ui.set_siwc_connected(true);
+        ui.set_use_chatgpt_plan(false);
+        ui.set_providers(ModelRc::new(VecModel::from(rows)));
+        assert_eq!(ui.get_active_provider_id().as_str(), "");
+        assert_eq!(ui.get_active_model().as_str(), "");
+        ui.set_mic_error_message(NO_MODEL_SELECTED_MIC_MSG.into());
+        assert_eq!(ui.get_mic_error_message().as_str(), NO_MODEL_SELECTED_MIC_MSG);
     }
 }
 

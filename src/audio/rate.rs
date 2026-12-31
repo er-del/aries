@@ -18,6 +18,9 @@ impl Converter {
     }
 
     pub(super) fn push(&mut self, value: f32, mut emit: impl FnMut(f32)) {
+        if self.input_hz == 0 || self.output_hz == 0 {
+            return;
+        }
         let mut ticks = self.output_hz;
         while ticks > 0 {
             let step = self.remaining.min(ticks);

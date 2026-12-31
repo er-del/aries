@@ -104,6 +104,22 @@ impl BrainModelLookup {
     }
 }
 
+/// Format a Tier-4 lookup prompt with redacted, provenance-fenced app and transcript text.
+pub fn format_transcript_prompt(ctx: &WindowContext, transcript: &str) -> String {
+    let app_label = crate::context::UntrustedText::redacted(
+        crate::context::UntrustedSource::WindowTitle,
+        None,
+        &ctx.app,
+    )
+    .render_inline();
+    let transcript_label =
+        crate::context::UntrustedText::transcript_redacted(transcript).render_inline();
+    format!(
+        "App: {app_label}. Window bounds: {}x{} at ({}, {}). Respond with one command line for: {transcript_label}",
+        ctx.bounds.width, ctx.bounds.height, ctx.bounds.x, ctx.bounds.y
+    )
+}
+
 impl ModelLookup for BrainModelLookup {
     fn locate<'a>(
         &'a self,
@@ -111,9 +127,16 @@ impl ModelLookup for BrainModelLookup {
         ctx: &'a WindowContext,
         _frame: Option<&'a RgbaImage>,
     ) -> BoxFuture<'a, Result<Option<ModelProposal>, String>> {
+        let app_label = crate::context::UntrustedText::redacted(
+            crate::context::UntrustedSource::WindowTitle,
+            None,
+            &ctx.app,
+        )
+        .render_inline();
+        let safe_phrase = crate::privacy_shield::redact_secrets(phrase);
         let prompt = format!(
-            "App: {}. Window bounds: {}x{} at ({}, {}). Respond with one command line for: {phrase}",
-            ctx.app, ctx.bounds.width, ctx.bounds.height, ctx.bounds.x, ctx.bounds.y
+            "App: {app_label}. Window bounds: {}x{} at ({}, {}). Respond with one command line for: {safe_phrase}",
+            ctx.bounds.width, ctx.bounds.height, ctx.bounds.x, ctx.bounds.y
         );
         Box::pin(async move {
             let mut events = self.brain.open(
@@ -223,8 +246,8 @@ impl FourTierResolver {
         model: &dyn ModelLookup,
     ) -> Result<ResolutionResult, MemoryError> {
         let started = Instant::now();
-        let norm_phrase = normalize_phrase(phrase);
-        let norm_app = normalize_app(&ctx.app);
+        let norm_phrase = crate::privacy_shield::redact_secrets(&normalize_phrase(phrase));
+        let norm_app = crate::privacy_shield::redact_secrets(&normalize_app(&ctx.app));
         let mut model_calls = 0u32;
         let mut discarded_stale = false;
         let mut trace = crate::telemetry::RequestTraceRecord {
@@ -592,8 +615,8 @@ impl FourTierResolver {
     ) -> ResolutionRecord {
         let record = ResolutionRecord {
             timestamp_ms: now_unix_ms(),
-            phrase,
-            app,
+            phrase: crate::privacy_shield::redact_secrets(&phrase),
+            app: crate::privacy_shield::redact_secrets(&app),
             step,
             model_calls,
             discarded_stale,

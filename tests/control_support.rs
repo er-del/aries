@@ -316,6 +316,7 @@ impl Overlay for Harness {
             .then(|| TrustedPresentation::DesktopReview {
                 prompt: self.last_review(),
                 preview: None,
+                ask_action: aries::control::AskAction::default(),
             })
     }
     fn presentation_slot(&self) -> &PresentationSlot {

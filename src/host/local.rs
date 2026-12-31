@@ -11,18 +11,31 @@ use super::{
 };
 use crate::{
     control::{
-        ControlError, ControlHandle, ControlStatus, Envelope, GrantOwner, ResultMsg,
-        SessionResetOutcome, SessionResetReason, SessionState, Update,
+        ActionPacing, CommandOrigin, CommandOutcome, ControlError, ControlHandle, ControlStatus,
+        Envelope, ExecutionMode, FullModeToken, GrantOwner, ResultMsg, ReviewOutcome,
+        SessionEvent, SessionResetOutcome, SessionResetReason, SessionState, Update,
     },
     desktop::{CaptureRequest, FRAME_HISTORY_BYTES, Observation, Rect},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct LocalHost {
     control: ControlHandle,
     jpeg_encodes: Arc<AtomicU64>,
     monitor_id: Option<String>,
     observations: Arc<Observations>,
+    audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+}
+
+impl std::fmt::Debug for LocalHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalHost")
+            .field("control", &self.control)
+            .field("jpeg_encodes", &self.jpeg_encodes)
+            .field("monitor_id", &self.monitor_id)
+            .field("audio", &self.audio.as_ref().map(|_| "<audio>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl LocalHost {
@@ -32,7 +45,18 @@ impl LocalHost {
             jpeg_encodes: Default::default(),
             monitor_id: None,
             observations: Default::default(),
+            audio: None,
         }
+    }
+
+    /// Attach the shared platform audio backend so UI surfaces can poll its
+    /// lock-free [`crate::audio::AudioMeter`] and diagnostics snapshot directly.
+    pub fn with_audio(
+        mut self,
+        audio: Option<Arc<dyn crate::audio::AudioBackend>>,
+    ) -> Self {
+        self.audio = audio;
+        self
     }
 
     /// Actual JPEG encoder invocations across clones of this host.
@@ -333,6 +357,164 @@ impl Host for LocalHost {
         &self,
     ) -> BoxFuture<'_, Result<Option<Vec<crate::desktop::FocusCandidate>>, HostError>> {
         Box::pin(async move { Ok(self.control.list_windows().await?) })
+    }
+
+    fn command(
+        &self,
+        origin: CommandOrigin,
+        text: String,
+    ) -> BoxFuture<'_, Result<CommandOutcome, HostError>> {
+        Box::pin(async move {
+            self.control
+                .command_with_origin(origin, text)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn send_command(&self, text: String) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move { self.control.command(text).await.map_err(map_control_error) })
+    }
+
+    fn subscribe_events(
+        &self,
+    ) -> BoxFuture<'_, Result<tokio::sync::broadcast::Receiver<SessionEvent>, HostError>> {
+        Box::pin(async move { self.control.events().await.map_err(map_control_error) })
+    }
+
+    fn session_events(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::session_events::EventReader, HostError>> {
+        Box::pin(async move {
+            self.control
+                .session_events()
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn review_outcomes(&self) -> Option<tokio::sync::broadcast::Receiver<ReviewOutcome>> {
+        Some(self.control.review_outcomes())
+    }
+
+    fn cancel_review(&self, review_id: u64) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .cancel_review(review_id)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_execution_mode(&self, mode: ExecutionMode) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_execution_mode(mode)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_permission_mode_ask(&self) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_permission_mode_ask()
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_permission_mode_full(
+        &self,
+        token: FullModeToken,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_permission_mode_full(token)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_pacing(&self, pacing: ActionPacing) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_pacing(pacing)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_motion_trail(&self, enabled: bool) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_motion_trail(enabled)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_interrupt_prefs(
+        &self,
+        mouse_pauses: bool,
+        keyboard_pauses: bool,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_interrupt_prefs(mouse_pauses, keyboard_pauses)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .set_muted(muted)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn replace_models(
+        &self,
+        models: crate::models::ModelBundle,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .replace_models(models)
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn is_brain_disabled(&self) -> bool {
+        self.control.is_brain_disabled()
+    }
+
+    fn reload_memory(&self) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async move {
+            self.control
+                .reload_memory()
+                .await
+                .map_err(map_control_error)
+        })
+    }
+
+    fn audio_meter(&self) -> Option<Arc<crate::audio::AudioMeter>> {
+        self.audio.as_ref().and_then(|audio| audio.meter_handle())
+    }
+
+    fn audio_diagnostics(&self) -> Option<crate::audio::AudioDiagnostics> {
+        self.audio.as_ref().map(|audio| audio.diagnostics())
+    }
+}
+
+fn map_control_error(error: ControlError) -> HostError {
+    match error {
+        ControlError::Busy(holder) => HostError::Busy(holder),
+        ControlError::Blocked(state) => HostError::Blocked(state),
+        other => HostError::Control(other),
     }
 }
 

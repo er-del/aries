@@ -13,9 +13,11 @@ use crate::{
 };
 
 pub mod cache;
+pub mod ocr;
 pub mod uia;
 
-pub use cache::{ElementCache, UiElement};
+pub use cache::{ElementCache, SemanticCacheKey, UiElement};
+pub use ocr::{FakeOcr, Ocr, OcrError, OcrLabelMatch, OcrLine, OcrResult, OcrWord};
 
 /// Construct once per Session. Only an available provider may be advertised.
 /// Each platform owns its runtime checks and uses the Session's monotonic origin.

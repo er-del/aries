@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { HeardLine, UndoChip } from "benson_components.slint";
-export { MainTab, ProviderRow, MemoryRow, ActivityRow, ScheduleRow, MainWindow } from "main_window.slint";
+export { MainTab, ProviderRow, ProviderModelRow, MemoryRow, ActivityRow, ScheduleRow, MainWindow } from "main_window.slint";
 export { ConfirmPromptWindow } from "confirm_prompt.slint";
 export { SetupWizardWindow } from "setup_wizard.slint";
 
@@ -18,9 +18,56 @@ export enum BarPhase {
 export enum MicState {
     off,
     listening,
+    transcribing,
     thinking,
     asking,
+    speaking,
     done,
+    error,
+}
+
+component PillWaveformBar inherits Rectangle {
+    in property <float> level: 0.0;
+    in property <float> envelope: 1.0;
+    in property <float> edge-alpha: 1.0;
+    in property <MicState> mic-state: MicState.listening;
+
+    private property <float> clamped: max(0.0, min(1.0, root.level * root.envelope));
+    private property <length> bar-h: max(3px, 22px * root.clamped);
+
+    width: 3px;
+    height: 24px;
+    background: transparent;
+
+    // Subtle outer glow/bloom behind the crisp rounded-cap bar
+    Rectangle {
+        x: -1.5px;
+        y: (parent.height - (root.bar-h + 3px)) * 0.5;
+        width: 6px;
+        height: root.bar-h + 3px;
+        border-radius: 3px;
+        opacity: (0.14 + 0.24 * root.clamped) * root.edge-alpha;
+        background: root.mic-state == MicState.thinking ? #7c3aed
+            : root.mic-state == MicState.speaking ? #34d399
+            : #38bdf8;
+    }
+
+    // Crisp vertical rounded-cap bar with electric-blue -> cyan-blue gradient
+    Rectangle {
+        x: 0px;
+        y: (parent.height - root.bar-h) * 0.5;
+        width: 3px;
+        height: root.bar-h;
+        border-radius: 1.5px;
+        opacity: (0.45 + 0.55 * root.clamped) * root.edge-alpha;
+        background: root.mic-state == MicState.thinking
+            ? @linear-gradient(180deg, #60a5fa 0%, #7c3aed 55%, #4f46e5 100%)
+            : root.mic-state == MicState.speaking
+                ? @linear-gradient(180deg, #6ee7b7 0%, #38bdf8 55%, #0284c7 100%)
+                : root.mic-state == MicState.transcribing
+                    ? @linear-gradient(180deg, #a5f3fc 0%, #22d3ee 55%, #0891b2 100%)
+                    : @linear-gradient(180deg, #7dd3fc 0%, #38bdf8 48%, #1d6fff 100%);
+    }
 }
 
 component Badge inherits Rectangle {
@@ -117,6 +164,7 @@ export component CommandBarWindow inherits Window {
     in-out property <MicState> mic-state: MicState.off;
     // Benson-inspired live caption, animated mark & undo chip bindings
     in-out property <float> voice-level: 0.0;
+    in-out property <[float]> wave-bands: [];
     in-out property <string> heard-sure: "";
     in-out property <string> heard-unsure: "";
     in-out property <bool> undo-visible: false;
@@ -263,13 +311,42 @@ export component CommandBarWindow inherits Window {
                 }
             }
 
+            // Centered live audio waveform strip on matte #000000 pill surface
+            if (root.mic-state == MicState.listening
+                || root.mic-state == MicState.transcribing
+                || root.mic-state == MicState.thinking
+                || root.mic-state == MicState.speaking): Rectangle {
+                height: 28px;
+                border-radius: 14px;
+                background: #000000;
+                border-width: 1px;
+                border-color: root.mic-state == MicState.thinking ? #7c3aed44 : #38bdf833;
+
+                HorizontalLayout {
+                    alignment: center;
+                    spacing: 3px;
+
+                    for env[idx] in [
+                        0.18, 0.28, 0.42, 0.58, 0.72, 0.85, 0.95, 1.0,
+                        1.0, 0.95, 0.85, 0.72, 0.58, 0.42, 0.28, 0.18
+                    ]: PillWaveformBar {
+                        mic-state: root.mic-state;
+                        envelope: env;
+                        edge-alpha: 0.38 + 0.62 * env;
+                        level: idx < root.wave-bands.length
+                            ? root.wave-bands[idx]
+                            : max(root.mic-state == MicState.listening ? 0.14 : 0.18, root.voice-level);
+                    }
+                }
+            }
+
             // Hairline divider
             Rectangle {
                 height: 1px;
                 background: Theme.border-subtle;
             }
 
-            // Bottom status strip (changes cleanly for all 8 states)
+            // Bottom status strip (changes cleanly for all 8 states + voice lifecycle)
             HorizontalLayout {
                 spacing: 10px;
                 min-height: 26px;
@@ -282,27 +359,35 @@ export component CommandBarWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         Badge {
-                            label: root.phase == BarPhase.idle ? "◇ Ready"
+                            label: (root.phase == BarPhase.failed || root.mic-state == MicState.error) ? "! Failed"
+                                : root.phase == BarPhase.waiting-confirmation ? "? Confirm"
+                                : root.phase == BarPhase.stopped ? "■ Stopped"
+                                : root.phase == BarPhase.paused ? "|| Paused"
+                                : root.mic-state == MicState.listening ? "● Listening"
+                                : root.mic-state == MicState.transcribing ? "… Transcribing"
+                                : root.mic-state == MicState.thinking ? "• Thinking"
+                                : root.mic-state == MicState.speaking ? "♪ Speaking"
                                 : root.phase == BarPhase.planning ? "• Planning"
                                 : root.phase == BarPhase.acting ? "▶ Acting"
-                                : root.phase == BarPhase.waiting-confirmation ? "? Confirm"
                                 : root.phase == BarPhase.done ? "✓ Done"
-                                : root.phase == BarPhase.failed ? "! Failed"
-                                : root.phase == BarPhase.stopped ? "■ Stopped"
-                                : "|| Paused";
-                            bg: root.phase == BarPhase.done ? Theme.ok-bg
-                                : root.phase == BarPhase.failed ? Theme.danger-bg
-                                : root.phase == BarPhase.stopped ? Theme.danger-bg
-                                : root.phase == BarPhase.waiting-confirmation ? Theme.warn-bg
-                                : root.phase == BarPhase.paused ? Theme.warn-bg
-                                : (root.phase == BarPhase.planning || root.phase == BarPhase.acting) ? Theme.info-bg
+                                : "◇ Ready";
+                            bg: (root.phase == BarPhase.failed || root.mic-state == MicState.error || root.phase == BarPhase.stopped) ? Theme.danger-bg
+                                : root.phase == BarPhase.done ? Theme.ok-bg
+                                : (root.phase == BarPhase.waiting-confirmation || root.phase == BarPhase.paused) ? Theme.warn-bg
+                                : (root.phase == BarPhase.planning || root.phase == BarPhase.acting
+                                    || root.mic-state == MicState.listening
+                                    || root.mic-state == MicState.transcribing
+                                    || root.mic-state == MicState.thinking
+                                    || root.mic-state == MicState.speaking) ? Theme.info-bg
                                 : Theme.surface-elevated;
-                            fg: root.phase == BarPhase.done ? Theme.ok-fg
-                                : root.phase == BarPhase.failed ? Theme.danger-fg
-                                : root.phase == BarPhase.stopped ? Theme.danger-fg
-                                : root.phase == BarPhase.waiting-confirmation ? Theme.warn-fg
-                                : root.phase == BarPhase.paused ? Theme.warn-fg
-                                : (root.phase == BarPhase.planning || root.phase == BarPhase.acting) ? Theme.info-fg
+                            fg: (root.phase == BarPhase.failed || root.mic-state == MicState.error || root.phase == BarPhase.stopped) ? Theme.danger-fg
+                                : root.phase == BarPhase.done ? Theme.ok-fg
+                                : (root.phase == BarPhase.waiting-confirmation || root.phase == BarPhase.paused) ? Theme.warn-fg
+                                : (root.phase == BarPhase.planning || root.phase == BarPhase.acting
+                                    || root.mic-state == MicState.listening
+                                    || root.mic-state == MicState.transcribing
+                                    || root.mic-state == MicState.thinking
+                                    || root.mic-state == MicState.speaking) ? Theme.info-fg
                                 : Theme.text-secondary;
                             outline: transparent;
                         }

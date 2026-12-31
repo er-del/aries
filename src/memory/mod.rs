@@ -12,7 +12,7 @@ pub mod store;
 
 pub use resolver::{
     BrainModelLookup, ExecOutcome, FourTierResolver, MemoryBackend, ModelLookup, ModelProposal,
-    ResolutionResult, WindowContext,
+    ResolutionResult, WindowContext, format_transcript_prompt,
 };
 pub use session_journal::{
     JournalAction, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_RECENT_ITEMS, SessionJournal, TurnSource,
