@@ -18,12 +18,17 @@ mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 mod rate;
 pub mod meter;
+pub mod session;
 pub mod tap;
 pub mod turn_policy;
 
 mod mock;
 pub use meter::{AudioDiagnostics, AudioMeter, AudioMeterSnapshot, METER_BANDS};
 pub use mock::MockAudio;
+pub use session::{
+    VoiceSessionEffect, VoiceSessionEvent, VoiceSessionMachine, VoiceSessionState, VoiceStage,
+    VoiceStageTimeouts, log_voice_stage,
+};
 pub use tap::{AudioTap, AudioTapFrame, TAP_MIC_RATE_HZ, TAP_PLAYBACK_RATE_HZ, TapSource};
 pub use turn_policy::{
     CommittedUtterance, SpeechTurnAction, SpeechTurnEvent, SpeechTurnState, TurnPolicy,
