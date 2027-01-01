@@ -14,7 +14,6 @@ use crate::desktop::{MouseButton, NormPoint, Observation, PointerState, Rect};
 pub mod aggregate;
 pub mod brain;
 pub mod catalog;
-pub mod codex_oauth;
 pub mod decider;
 pub mod exchange;
 pub mod motor;

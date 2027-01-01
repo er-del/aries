@@ -596,14 +596,14 @@ export component SetupWizardWindow inherits Window {
                                 font-weight: 700;
                             }
                             Text {
-                                text: "Sign in with CodexOAuth, or pick an API provider or local model. Nothing is locked in.";
+                                text: "Sign in with ChatGPT Plus/Pro (SIWC), pick a Free API key provider, Anthropic (Paid API key required), or a local model.";
                                 color: Theme.text-secondary;
                                 font-size: 12.5px;
                                 wrap: word-wrap;
                             }
                         }
 
-                        // Option A: Sign in with CodexOAuth (Codex CLI)
+                        // Option A: Sign in with ChatGPT Plus/Pro (official SIWC)
                         Rectangle {
                             border-radius: Theme.radius-md;
                             background: root.siwc-connected
@@ -628,9 +628,9 @@ export component SetupWizardWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 8px;
                                             alignment: start;
-                                            Text { text: "Sign in with CodexOAuth"; color: Theme.text-primary; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                                            Text { text: "Sign in with ChatGPT Plus/Pro"; color: Theme.text-primary; font-size: 14px; font-weight: 700; vertical-alignment: center; }
                                             WizChip {
-                                                label: root.siwc-busy ? "Waiting…" : (root.siwc-connected ? "Connected" : "No API key");
+                                                label: root.siwc-busy ? "Waiting…" : (root.siwc-connected ? "Connected" : "Paid plan required");
                                                 bg: root.siwc-busy ? Theme.info-bg : (root.siwc-connected ? Theme.ok-bg : Theme.surface-elevated);
                                                 fg: root.siwc-busy ? Theme.info-fg : (root.siwc-connected ? Theme.ok-fg : Theme.text-secondary);
                                             }
@@ -718,7 +718,7 @@ export component SetupWizardWindow inherits Window {
                                         spacing: 10px;
                                         alignment: start;
                                         WizBtn {
-                                            label: "Sign in with CodexOAuth";
+                                            label: "Sign in with ChatGPT";
                                             primary: true;
                                             btn-height: 32px;
                                             clicked => { root.siwc-sign-in(); }

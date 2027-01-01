@@ -73,7 +73,7 @@ impl CredentialsStore for FakeStore {
         &self,
         provider: &ProviderConfig,
     ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
-        if matches!(provider.kind.as_str(), "ollama" | "codex-oauth" | "chatgpt-siwc") {
+        if matches!(provider.kind.as_str(), "ollama" | "chatgpt-siwc") {
             return Ok((None, SecretSource::Keyless));
         }
         if let Some(ep) = provider.endpoint.as_deref()
@@ -237,9 +237,7 @@ fn ui_selection_routes_all_providers_and_rejects_unknown_without_fallback() {
     assert!(!lm.capabilities.speech_input);
 
     for (pid, mid) in [
-        ("openai", "gpt-4.1"),
         ("anthropic", "claude-sonnet-5-6"),
-        ("deepseek", "deepseek-flash"),
         ("openrouter", "openrouter/free"),
         ("groq", "qwen/qwen3.8-27b"),
         ("nvidia_nim", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
@@ -248,37 +246,21 @@ fn ui_selection_routes_all_providers_and_rejects_unknown_without_fallback() {
         assert!(res.is_ok(), "expected provider {pid}/{mid} to bind, got {:?}", res.err());
     }
 
+    for removed in ["openai", "deepseek", "chatgpt"] {
+        let res = app_config_for_ui_selection(MODELS_TOML, Some(removed), Some("m1"), None);
+        assert!(
+            matches!(res, Err(ModelError::Config(_))),
+            "removed provider {removed} must be rejected"
+        );
+    }
+
     let unknown = app_config_for_ui_selection(MODELS_TOML, Some("nonexistent"), Some("m1"), None);
     assert!(matches!(unknown, Err(ModelError::Config(_))));
 }
 
 #[test]
-fn codex_oauth_and_chatgpt_siwc_use_distinct_protocols_and_endpoints_keylessly() {
+fn chatgpt_siwc_uses_official_siwc_protocol_and_endpoint_keylessly() {
     let catalog = Catalog::builtin();
-    let codex_cfg =
-        app_config_for_ui_selection(MODELS_TOML, Some("chatgpt"), Some("gpt-6-luna"), None)
-            .unwrap();
-    let codex_provider = codex_cfg.providers.get("chatgpt").unwrap();
-    assert_eq!(
-        catalog.resolve_protocol(codex_provider).unwrap(),
-        WireProtocol::CodexOAuth
-    );
-    assert_eq!(
-        codex_provider.endpoint.as_deref(),
-        Some("https://chatgpt.com/backend-api/codex")
-    );
-    assert!(
-        build_models_for_ui_selection(
-            MODELS_TOML,
-            Some("chatgpt"),
-            Some("gpt-6-luna"),
-            None,
-            &FakeStore::empty(),
-        )
-        .is_ok(),
-        "CodexOAuth must bind without requiring OPENAI_API_KEY"
-    );
-
     let siwc_cfg =
         app_config_for_ui_selection(MODELS_TOML, Some("chatgpt_siwc"), Some("gpt-6-luna"), None)
             .unwrap();
@@ -317,8 +299,8 @@ fn missing_api_key_returns_error_instead_of_falling_back() {
 
     let res = build_models_for_ui_selection(
         MODELS_TOML,
-        Some("openai"),
-        Some("gpt-4.1"),
+        Some("anthropic"),
+        Some("claude-sonnet-5-6"),
         None,
         &FakeStore::empty(),
     );

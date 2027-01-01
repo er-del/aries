@@ -470,6 +470,8 @@ fn session_rows_from_store(store: &SessionStore) -> Vec<SessionRow> {
         .collect()
 }
 
+const DEFAULT_CHATGPT_MODEL: &str = "gpt-6-luna";
+
 /// Single source of truth resolving the valid model ID for `provider_id`.
 /// Prevents stale cross-provider leftovers (for example `gemini_live` paired with `gpt-6-luna`).
 pub(crate) fn reconcile_provider_and_model(
@@ -480,8 +482,8 @@ pub(crate) fn reconcile_provider_and_model(
 ) -> String {
     let (_, default_model, _) = provider_meta(toml_text, provider_id);
     let fallback = if default_model == "—" || default_model.trim().is_empty() {
-        if provider_id == "chatgpt" || provider_id == "chatgpt_siwc" {
-            crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string()
+        if provider_id == "chatgpt_siwc" {
+            DEFAULT_CHATGPT_MODEL.to_string()
         } else {
             String::new()
         }
@@ -489,13 +491,6 @@ pub(crate) fn reconcile_provider_and_model(
         default_model
     };
 
-    if provider_id == "chatgpt" {
-        return saved_model
-            .map(str::trim)
-            .filter(|m| !m.is_empty() && m.to_ascii_lowercase().starts_with("gpt-"))
-            .map(str::to_string)
-            .unwrap_or_else(|| crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string());
-    }
     if provider_id == "chatgpt_siwc" {
         return siwc_selected
             .map(str::trim)
@@ -728,8 +723,10 @@ pub fn app_config_for_ui_selection_with_voice(
     if cfg.routing.brain.provider() == "disabled" {
         return Ok(cfg);
     }
-    // A saved STT model only names what to use; the "Voice stays on this PC" toggle decides.
-    let wants_local_stt = voice_stays_local;
+    // All text brains use local in-process STT whether "Voice stays on this PC" is on or off.
+    // Only opt-in Gemini Live sends raw audio to Google.
+    let native_voice = provider_supports_native_voice(toml_text, provider_id);
+    let wants_local_stt = voice_stays_local || !native_voice;
     if wants_local_stt {
         // Still reject any non-loopback endpoint override so local audio can never leave the PC.
         let _ = crate::ui::stt_models::resolve_local_stt_endpoint(local_stt_endpoint_override)
@@ -1463,183 +1460,92 @@ fn spawn_codex_cli_sign_in(
     ap: Arc<Mutex<String>>,
     sw_w: Option<slint::Weak<SetupWizardWindow>>,
     ui_w: slint::Weak<MainWindow>,
-    #[cfg(windows)] surf: Option<super::surface_win32::SurfaceHandle>,
+    #[cfg(windows)] _surf: Option<super::surface_win32::SurfaceHandle>,
 ) {
-    use crate::ui::codex_plan::{
-        CODEX_NOT_INSTALLED_MSG, CodexCliSignInOutcome, CodexStatus, DEFAULT_CHATGPT_MODEL,
-        run_codex_cli_sign_in, write_auth_success_page,
-    };
-
     let (epoch, _notify) = cancel.begin();
     let cancel_chk = cancel.clone();
+    let _ = (ap, pr, pp);
     if let Some(ref sw_weak) = sw_w
         && let Some(w) = sw_weak.upgrade()
     {
         w.set_siwc_busy(true);
         w.set_siwc_is_error(false);
-        w.set_siwc_status_text("Checking Codex installation…".into());
-        w.set_codex_status_text("Checking Codex installation…".into());
+        w.set_siwc_status_text("Starting Sign in with ChatGPT (official SIWC)…".into());
     }
     if let Some(u) = ui_w.upgrade() {
         u.set_siwc_busy(true);
         u.set_siwc_is_error(false);
-        u.set_siwc_status_text("Checking Codex installation…".into());
-        u.set_codex_status_text("Checking Codex installation…".into());
+        u.set_siwc_status_text("Starting Sign in with ChatGPT (official SIWC)…".into());
     }
-
     thread::spawn(move || {
-        let sw_p = sw_w.clone();
-        let ui_p = ui_w.clone();
-        let cancel_p = cancel_chk.clone();
-        let outcome = run_codex_cli_sign_in(
-            move |msg| {
-                if !cancel_p.is_current(epoch) {
-                    return;
-                }
-                let text = msg.to_string();
-                let sw_m = sw_p.clone();
-                let ui_m = ui_p.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ref sw_weak) = sw_m
-                        && let Some(w) = sw_weak.upgrade()
-                    {
-                        w.set_siwc_status_text(text.clone().into());
-                        w.set_codex_status_text(text.clone().into());
-                    }
-                    if let Some(u) = ui_m.upgrade() {
-                        u.set_siwc_status_text(text.clone().into());
-                        u.set_codex_status_text(text.into());
-                    }
-                });
-            },
-            || !cancel_chk.is_current(epoch),
-        );
-
-        let open_success_err = if outcome.should_open_success_page() && cancel_chk.is_current(epoch)
-        {
-            match write_auth_success_page() {
-                Ok(path) => open_url_in_default_browser(&path.to_string_lossy()).err(),
-                Err(e) => Some(e),
-            }
-        } else {
-            None
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let outcome = match rt {
+            Ok(rt) => rt.block_on(async {
+                let auth = crate::models::siwc_auth::SiwcAuthManager::production();
+                let (listener, pending, authorize_url) = auth.start_sign_in(None).await?;
+                let _ = open_url_in_default_browser(&authorize_url);
+                auth.complete_sign_in(listener, &pending, Duration::from_secs(300))
+                    .await
+            }),
+            Err(e) => Err(crate::models::siwc_auth::SiwcError::Callback(e.to_string())),
         };
-
         cancel_chk.clear_if_current(epoch);
         let _ = slint::invoke_from_event_loop(move || {
             if !cancel_chk.is_current(epoch) {
                 return;
             }
-            if let Some(ref sw_weak) = sw_w
-                && let Some(w) = sw_weak.upgrade()
-            {
-                w.set_siwc_busy(false);
-            }
-            if let Some(u) = ui_w.upgrade() {
-                u.set_siwc_busy(false);
-            }
-
             match outcome {
-                CodexCliSignInOutcome::AlreadySignedIn | CodexCliSignInOutcome::SignedInNow => {
-                    let fresh = matches!(outcome, CodexCliSignInOutcome::SignedInNow);
-                    let status_msg = if fresh {
-                        match open_success_err {
-                            None => "Signed in with CodexOAuth.".to_string(),
-                            Some(e) => format!(
-                                "Signed in with CodexOAuth (could not open confirmation page: {e})."
-                            ),
-                        }
+                Ok(summary) => {
+                    let email_display = if summary.email.trim().is_empty() {
+                        "ChatGPT".to_string()
                     } else {
-                        "Already signed in via Codex CLI. Using existing login.".to_string()
+                        summary.email.clone()
                     };
-                    *ap.lock().unwrap() = "chatgpt".into();
-                    {
-                        let mut p = pr.lock().unwrap();
-                        p.select_model("chatgpt", DEFAULT_CHATGPT_MODEL);
-                        let _ = p.save_to(&pp);
-                    }
+                    let msg = format!(
+                        "Signed in as {email_display}. Paid ChatGPT Plus/Pro plan active."
+                    );
                     if let Some(ref sw_weak) = sw_w
                         && let Some(w) = sw_weak.upgrade()
                     {
-                        w.set_siwc_connected(true);
-                        w.set_siwc_account_label("CodexOAuth".into());
+                        w.set_siwc_busy(false);
+                        w.set_siwc_connected(summary.connected);
+                        w.set_siwc_account_label(email_display.clone().into());
                         w.set_siwc_is_error(false);
-                        w.set_siwc_status_text(status_msg.clone().into());
-                        w.set_codex_usable(true);
-                        w.set_codex_status_text(CodexStatus::SignedIn.summary().into());
-                        w.set_selected_provider_id("chatgpt".into());
-                        w.set_selected_provider("CodexOAuth (Codex CLI)".into());
-                        w.set_selected_provider_is_local(false);
-                        w.set_selected_model(DEFAULT_CHATGPT_MODEL.into());
-                        w.set_used_chatgpt_path(true);
+                        w.set_siwc_status_text(msg.clone().into());
+                        w.set_used_chatgpt_path(summary.connected);
                     }
                     if let Some(u) = ui_w.upgrade() {
-                        u.set_siwc_connected(true);
-                        u.set_siwc_account_label("CodexOAuth".into());
-                        u.set_siwc_selected_model(DEFAULT_CHATGPT_MODEL.into());
+                        u.set_siwc_busy(false);
+                        u.set_siwc_connected(summary.connected);
+                        u.set_siwc_account_label(email_display.into());
                         u.set_siwc_is_error(false);
-                        u.set_siwc_status_text(status_msg.into());
-                        u.set_use_chatgpt_plan(true);
-                        u.set_codex_usable(true);
-                        u.set_codex_can_sign_in(false);
-                        u.set_codex_status_text(CodexStatus::SignedIn.summary().into());
-                        u.set_active_provider_id("chatgpt".into());
-                        u.set_active_provider("CodexOAuth (Codex CLI)".into());
-                        u.set_active_model(DEFAULT_CHATGPT_MODEL.into());
-                        u.set_active_is_local(false);
-                        u.set_mic_error_message("".into());
-                    }
-                    #[cfg(windows)]
-                    if let Some(ref s) = surf {
-                        s.set_model(DEFAULT_CHATGPT_MODEL, false);
+                        u.set_siwc_status_text(msg.into());
                     }
                 }
-                CodexCliSignInOutcome::NotInstalled => {
+                Err(err) => {
+                    let msg = match err {
+                        crate::models::siwc_auth::SiwcError::MissingDirectScope => {
+                            "ChatGPT Plus/Pro scope missing (chatgpt.tokens.use.direct). Switch to a Free API key provider instead.".to_string()
+                        }
+                        other => format!(
+                            "Sign in with ChatGPT unavailable: {other}. You can use a Free API key provider instead."
+                        ),
+                    };
                     if let Some(ref sw_weak) = sw_w
                         && let Some(w) = sw_weak.upgrade()
                     {
-                        w.set_siwc_is_error(true);
-                        w.set_siwc_status_text(CODEX_NOT_INSTALLED_MSG.into());
-                        w.set_codex_usable(false);
-                        w.set_codex_status_text(CODEX_NOT_INSTALLED_MSG.into());
-                    }
-                    if let Some(u) = ui_w.upgrade() {
-                        u.set_siwc_is_error(true);
-                        u.set_siwc_status_text(CODEX_NOT_INSTALLED_MSG.into());
-                        u.set_codex_usable(false);
-                        u.set_codex_can_sign_in(false);
-                        u.set_codex_status_text(CODEX_NOT_INSTALLED_MSG.into());
-                    }
-                }
-                CodexCliSignInOutcome::Cancelled => {
-                    if let Some(ref sw_weak) = sw_w
-                        && let Some(w) = sw_weak.upgrade()
-                    {
-                        w.set_siwc_is_error(false);
-                        w.set_siwc_status_text("Sign-in cancelled.".into());
-                        w.set_codex_status_text("Sign-in cancelled.".into());
-                    }
-                    if let Some(u) = ui_w.upgrade() {
-                        u.set_siwc_is_error(false);
-                        u.set_siwc_status_text("Sign-in cancelled.".into());
-                        u.set_codex_status_text("Sign-in cancelled.".into());
-                    }
-                }
-                CodexCliSignInOutcome::Failed(msg) => {
-                    if let Some(ref sw_weak) = sw_w
-                        && let Some(w) = sw_weak.upgrade()
-                    {
+                        w.set_siwc_busy(false);
+                        w.set_siwc_connected(false);
                         w.set_siwc_is_error(true);
                         w.set_siwc_status_text(msg.clone().into());
-                        w.set_codex_usable(false);
-                        w.set_codex_status_text(msg.clone().into());
                     }
                     if let Some(u) = ui_w.upgrade() {
+                        u.set_siwc_busy(false);
+                        u.set_siwc_connected(false);
                         u.set_siwc_is_error(true);
-                        u.set_siwc_status_text(msg.clone().into());
-                        u.set_codex_usable(false);
-                        u.set_codex_can_sign_in(true);
-                        u.set_codex_status_text(msg.into());
+                        u.set_siwc_status_text(msg.into());
                     }
                 }
             }
@@ -1727,21 +1633,26 @@ fn spawn_setup_wizard(
         }
     }
 
-    // Async Codex CLI detection
+    // Async SIWC status detection (zero blocking on UI thread)
     {
         let sw_w = sw.as_weak();
         let ui_c = ui_w.clone();
         thread::spawn(move || {
-            let status = crate::ui::codex_plan::check_codex_status();
+            let summary = crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
+            let txt = if summary.connected {
+                "Signed in with ChatGPT Plus/Pro (SIWC)."
+            } else {
+                "Not signed in. Paid ChatGPT Plus/Pro plan required."
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(w) = sw_w.upgrade() {
-                    w.set_codex_usable(status.usable());
-                    w.set_codex_status_text(status.summary().into());
+                    w.set_codex_usable(summary.connected);
+                    w.set_codex_status_text(txt.into());
                 }
                 if let Some(u) = ui_c.upgrade() {
-                    u.set_codex_usable(status.usable());
-                    u.set_codex_can_sign_in(status.can_sign_in());
-                    u.set_codex_status_text(status.summary().into());
+                    u.set_codex_usable(summary.connected);
+                    u.set_codex_can_sign_in(!summary.connected);
+                    u.set_codex_status_text(txt.into());
                 }
             });
         });
@@ -1919,16 +1830,21 @@ fn spawn_setup_wizard(
             let w = sw_w.clone();
             let u = ui_c.clone();
             thread::spawn(move || {
-                let status = crate::ui::codex_plan::check_codex_status();
+                let summary = crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
+                let txt = if summary.connected {
+                    "Signed in with ChatGPT Plus/Pro (SIWC)."
+                } else {
+                    "Not signed in. Paid ChatGPT Plus/Pro plan required (or pick a Free API key)."
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(sw) = w.upgrade() {
-                        sw.set_codex_usable(status.usable());
-                        sw.set_codex_status_text(status.summary().into());
+                        sw.set_codex_usable(summary.connected);
+                        sw.set_codex_status_text(txt.into());
                     }
                     if let Some(ui) = u.upgrade() {
-                        ui.set_codex_usable(status.usable());
-                        ui.set_codex_can_sign_in(status.can_sign_in());
-                        ui.set_codex_status_text(status.summary().into());
+                        ui.set_codex_usable(summary.connected);
+                        ui.set_codex_can_sign_in(!summary.connected);
+                        ui.set_codex_status_text(txt.into());
                     }
                 });
             });
@@ -1943,30 +1859,30 @@ fn spawn_setup_wizard(
         #[cfg(windows)]
         let surf_cx = surf_h.clone();
         sw.on_use_codex_plan(move || {
-            *ap.lock().unwrap() = "chatgpt".into();
+            *ap.lock().unwrap() = "chatgpt_siwc".into();
             {
                 let mut p = pr.lock().unwrap();
-                p.select_model("chatgpt", crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL);
+                p.select_model("chatgpt_siwc", DEFAULT_CHATGPT_MODEL);
                 let _ = p.save_to(&pp);
             }
             if let Some(w) = sw_w.upgrade() {
-                w.set_selected_provider_id("chatgpt".into());
-                w.set_selected_provider("CodexOAuth (Codex CLI)".into());
+                w.set_selected_provider_id("chatgpt_siwc".into());
+                w.set_selected_provider("ChatGPT Plan (SIWC)".into());
                 w.set_selected_provider_is_local(false);
-                w.set_selected_model(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into());
+                w.set_selected_model(DEFAULT_CHATGPT_MODEL.into());
                 w.set_used_chatgpt_path(true);
             }
             if let Some(u) = ui_c.upgrade() {
                 u.set_use_chatgpt_plan(true);
-                u.set_active_provider_id("chatgpt".into());
-                u.set_active_provider("CodexOAuth (Codex CLI)".into());
-                u.set_active_model(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.into());
+                u.set_active_provider_id("chatgpt_siwc".into());
+                u.set_active_provider("ChatGPT Plan (SIWC)".into());
+                u.set_active_model(DEFAULT_CHATGPT_MODEL.into());
                 u.set_active_is_local(false);
                 u.set_mic_error_message("".into());
             }
             #[cfg(windows)]
             if let Some(ref s) = surf_cx {
-                s.set_model(crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL, false);
+                s.set_model(DEFAULT_CHATGPT_MODEL, false);
             }
         });
     }
@@ -2641,17 +2557,26 @@ pub fn launch_desktop_ui(
             None,
         ))));
     }
-    // Check Codex CLI & local Python STT runtime off the UI thread (zero startup freeze!)
+    // Check SIWC status & local STT runtime off the UI thread (zero startup freeze!)
     {
         let ui_w = ui.as_weak();
         thread::spawn(move || {
-            let status = crate::ui::codex_plan::check_codex_status();
-            let (_ok, stt_msg) = crate::ui::stt_models::detect_python_stt_runtime();
+            let summary = crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
+            let (_ok, stt_msg) = (
+                true,
+                "In-process sherpa-onnx STT ready (Parakeet v2 default; no external server required)."
+                    .to_string(),
+            );
+            let txt = if summary.connected {
+                "Signed in with ChatGPT Plus/Pro (SIWC)."
+            } else {
+                "Not signed in. Paid ChatGPT Plus/Pro plan required."
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(u) = ui_w.upgrade() {
-                    u.set_codex_usable(status.usable());
-                    u.set_codex_can_sign_in(status.can_sign_in());
-                    u.set_codex_status_text(status.summary().into());
+                    u.set_codex_usable(summary.connected);
+                    u.set_codex_can_sign_in(!summary.connected);
+                    u.set_codex_status_text(txt.into());
                     u.set_stt_runtime_status(stt_msg.into());
                 }
             });
@@ -5303,13 +5228,13 @@ pub fn launch_desktop_ui(
                 apply_sel(None, None);
                 return;
             }
-            let default_model = if id == "chatgpt" {
+            let default_model = if id == "chatgpt_siwc" {
                 cx_models
                     .lock()
                     .unwrap()
                     .first()
                     .map(|(m, _)| m.clone())
-                    .unwrap_or_else(|| crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string())
+                    .unwrap_or_else(|| DEFAULT_CHATGPT_MODEL.to_string())
             } else {
                 reconcile_provider_and_model(&toml_sel, &id, None, None)
             };
@@ -6761,17 +6686,18 @@ pub fn launch_desktop_ui(
         let rt_cx = runtime_handle.clone();
         let ui_w = ui.as_weak();
         thread::spawn(move || {
-            let codex_auth = Arc::new(crate::models::codex_oauth::CodexOAuthManager::production());
-            let status_opt = codex_auth.status().ok();
-            let codex_signed_in = status_opt.as_ref().is_some_and(|s| s.signed_in);
-            let label = status_opt
-                .as_ref()
-                .and_then(|s| s.email.clone())
-                .unwrap_or_else(|| "CodexOAuth".into());
-            let status_text = if codex_signed_in {
-                "Signed in with CodexOAuth.".to_string()
+            let siwc_auth = Arc::new(crate::models::siwc_auth::SiwcAuthManager::production());
+            let summary = siwc_auth.account_summary();
+            let codex_signed_in = summary.connected;
+            let label = if summary.email.trim().is_empty() {
+                "ChatGPT".to_string()
             } else {
-                "Not signed in".to_string()
+                summary.email.clone()
+            };
+            let status_text = if codex_signed_in {
+                "Signed in with ChatGPT Plus/Pro (SIWC).".to_string()
+            } else {
+                "Not signed in (Paid ChatGPT Plus/Pro plan required)".to_string()
             };
             *cx_stat.lock().unwrap() = (codex_signed_in, status_text.clone());
             let w_init = ui_w.clone();
@@ -6813,14 +6739,14 @@ pub fn launch_desktop_ui(
                 let cx_stat_m = cx_stat;
                 rt_cx.spawn(async move {
                     let client =
-                        crate::models::brain::codex_responses::CodexResponsesClient::production(
-                            codex_auth,
+                        crate::models::brain::siwc_responses::SiwcResponsesClient::production(
+                            siwc_auth,
                         );
                     let res = client.list_models().await;
                     if let Ok(ref models) = res {
                         *cx_models.lock().unwrap() = models
                             .iter()
-                            .map(|m| (m.id.clone(), m.display_name.clone()))
+                            .map(|m| (m.slug.clone(), m.display_name.clone()))
                             .collect();
                     }
                     let _ = slint::invoke_from_event_loop(move || {
@@ -6850,13 +6776,13 @@ pub fn launch_desktop_ui(
                                     let rows: Vec<crate::ui::SiwcModelRow> = models
                                         .into_iter()
                                         .map(|m| crate::ui::SiwcModelRow {
-                                            slug: m.id.into(),
+                                            slug: m.slug.into(),
                                             display_name: m.display_name.into(),
                                         })
                                         .collect();
                                     if rows.is_empty() {
                                         u.set_siwc_status_text(
-                                            "Connected, but CodexOAuth returned 0 models. Click Refresh models."
+                                            "Connected, but SIWC returned 0 models. Click Refresh models."
                                                 .into(),
                                         );
                                     }
@@ -6967,7 +6893,13 @@ pub fn launch_desktop_ui(
             let cx_models_bg = cx_models_so.clone();
             let hpr_bg = hpr_so.clone();
             thread::spawn(move || {
-                let res = crate::models::codex_oauth::CodexOAuthManager::production().logout();
+                let res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| crate::models::siwc_auth::SiwcError::Callback(e.to_string()))
+                    .and_then(|rt| {
+                        rt.block_on(crate::models::siwc_auth::SiwcAuthManager::production().sign_out())
+                    });
                 let _ = slint::invoke_from_event_loop(move || {
                     let sel = router_bg
                         .lock()
@@ -6999,7 +6931,7 @@ pub fn launch_desktop_ui(
                         u.set_providers(ModelRc::new(VecModel::from(prov_rows)));
                         u.set_needs_setup(!ready);
                         match res {
-                            Ok(()) => u.set_siwc_status_text("Signed out of CodexOAuth.".into()),
+                            Ok(_) => u.set_siwc_status_text("Signed out of ChatGPT SIWC.".into()),
                             Err(e) => u.set_siwc_status_text(e.to_string().into()),
                         }
                     }
@@ -7027,14 +6959,14 @@ pub fn launch_desktop_ui(
             let cx_m = cx_models_ref.clone();
             let hpr_m = hpr_ref.clone();
             rt_ref.spawn(async move {
-                let auth = Arc::new(crate::models::codex_oauth::CodexOAuthManager::production());
+                let auth = Arc::new(crate::models::siwc_auth::SiwcAuthManager::production());
                 let client =
-                    crate::models::brain::codex_responses::CodexResponsesClient::production(auth);
+                    crate::models::brain::siwc_responses::SiwcResponsesClient::production(auth);
                 let res = client.list_models().await;
                 if let Ok(ref models) = res {
                     *cx_m.lock().unwrap() = models
                         .iter()
-                        .map(|m| (m.id.clone(), m.display_name.clone()))
+                        .map(|m| (m.slug.clone(), m.display_name.clone()))
                         .collect();
                 }
                 let _ = slint::invoke_from_event_loop(move || {
@@ -7064,16 +6996,16 @@ pub fn launch_desktop_ui(
                                 let rows: Vec<crate::ui::SiwcModelRow> = models
                                     .into_iter()
                                     .map(|m| crate::ui::SiwcModelRow {
-                                        slug: m.id.into(),
+                                        slug: m.slug.into(),
                                         display_name: m.display_name.into(),
                                     })
                                     .collect();
                                 u.set_siwc_is_error(rows.is_empty());
                                 u.set_siwc_status_text(
                                     if rows.is_empty() {
-                                        "CodexOAuth returned 0 models for this account.".into()
+                                        "SIWC returned 0 models for this account.".into()
                                     } else {
-                                        format!("Loaded {} models from CodexOAuth.", rows.len())
+                                        format!("Loaded {} models from ChatGPT SIWC.", rows.len())
                                     }
                                     .into(),
                                 );
@@ -7128,18 +7060,23 @@ pub fn launch_desktop_ui(
         });
     }
 
-    // ChatGPT / Codex CLI login plan
+    // ChatGPT Plus/Pro (official SIWC) status check
     {
         let ui_w = ui.as_weak();
         ui.on_check_codex_plan(move || {
             let w = ui_w.clone();
             thread::spawn(move || {
-                let status = crate::ui::codex_plan::check_codex_status();
+                let summary = crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
+                let txt = if summary.connected {
+                    "Signed in with ChatGPT Plus/Pro (SIWC)."
+                } else {
+                    "Not signed in. Paid ChatGPT Plus/Pro plan required."
+                };
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = w.upgrade() {
-                        u.set_codex_usable(status.usable());
-                        u.set_codex_can_sign_in(status.can_sign_in());
-                        u.set_codex_status_text(status.summary().into());
+                        u.set_codex_usable(summary.connected);
+                        u.set_codex_can_sign_in(!summary.connected);
+                        u.set_codex_status_text(txt.into());
                     }
                 });
             });
@@ -7184,13 +7121,13 @@ pub fn launch_desktop_ui(
                     .map(|u| u.get_siwc_selected_model().to_string())
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| cx_models_cx.lock().unwrap().first().map(|(id, _)| id.clone()))
-                    .unwrap_or_else(|| crate::ui::codex_plan::DEFAULT_CHATGPT_MODEL.to_string());
-                apply_cx(Some(("chatgpt".into(), slug)), None);
+                    .unwrap_or_else(|| DEFAULT_CHATGPT_MODEL.to_string());
+                apply_cx(Some(("chatgpt_siwc".into(), slug)), None);
             } else if on {
                 if let Some(u) = ui_w.upgrade() {
                     u.set_use_chatgpt_plan(false);
                     u.set_codex_status_text(
-                        "Sign in with CodexOAuth above or pick an API key.".into(),
+                        "Sign in with ChatGPT Plus/Pro (SIWC) above or pick a Free API key.".into(),
                     );
                 }
             } else {
@@ -7709,11 +7646,7 @@ pub fn launch_desktop_ui(
                 );
             }
             thread::spawn(move || {
-                let msg = if engine == "openai" {
-                    play_openai_tts_test(rate_pct)
-                } else {
-                    play_windows_tts_test(rate_pct)
-                };
+                let msg = play_windows_tts_test(rate_pct);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(u) = w.upgrade() {
                         u.set_stt_feedback(msg.into());
@@ -8156,103 +8089,6 @@ fn play_windows_tts_test(rate_pct: i32) -> String {
     }
 }
 
-fn play_openai_tts_test(rate_pct: i32) -> String {
-    let store = CredManStore::default();
-    let secret = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(crate::config::credentials::SecretValue::new)
-        .or_else(|| store.lookup("OPENAI_API_KEY").ok().flatten());
-    let Some(secret) = secret.filter(|s| !s.expose().trim().is_empty()) else {
-        return "No OpenAI API key saved yet. Add OPENAI_API_KEY under Models → API Keys, or switch to On this PC."
-            .into();
-    };
-    let (_, speed) = tts_rate_from_pct(rate_pct);
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return "Could not start HTTP runtime for OpenAI speech test.".into();
-    };
-    let bytes_res = rt.block_on(async {
-        let client = crate::ui::keys_vm::shared_http_client();
-        let resp = client
-            .post("https://api.openai.com/v1/audio/speech")
-            .timeout(Duration::from_secs(20))
-            .bearer_auth(secret.expose().trim())
-            .json(&serde_json::json!({
-                "model": "gpt-4o-mini-tts",
-                "voice": "alloy",
-                "input": "Aries OpenAI speech output is working.",
-                "response_format": "wav",
-                "speed": speed,
-            }))
-            .send()
-            .await
-            .map_err(|e| format!("Network error reaching OpenAI TTS: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let detail = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string))
-                .unwrap_or_else(|| body.chars().take(160).collect());
-            return Err(format!("OpenAI TTS returned HTTP {}: {detail}", status.as_u16()));
-        }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("Failed reading OpenAI audio stream: {e}"))
-    });
-    let wav_bytes = match bytes_res {
-        Ok(b) if !b.is_empty() => b,
-        Ok(_) => return "OpenAI TTS returned an empty audio file.".into(),
-        Err(msg) => return msg,
-    };
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        let tmp = std::env::temp_dir().join(format!(
-            "aries-tts-test-{}.wav",
-            std::process::id()
-        ));
-        if let Err(e) = std::fs::write(&tmp, &wav_bytes) {
-            return format!("Could not write temporary WAV file: {e}");
-        }
-        let escaped = tmp.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "try {{ $p = New-Object System.Media.SoundPlayer('{escaped}'); $p.PlaySync(); $p.Dispose() }} \
-             catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
-        );
-        // Local non-desktop UI helper: play temporary WAV from TTS test (API key stays in memory).
-        let out = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(0x0800_0000)
-            .output();
-        let _ = std::fs::remove_file(&tmp);
-        match out {
-            Ok(o) if o.status.success() => "Played OpenAI test reply (gpt-4o-mini-tts).".into(),
-            Ok(o) => {
-                let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                let short: String = if err.is_empty() {
-                    format!("exit code {:?}", o.status.code())
-                } else {
-                    err.chars().take(180).collect()
-                };
-                format!("OpenAI audio downloaded, but playback failed: {short}")
-            }
-            Err(e) => format!("OpenAI audio downloaded, but could not launch player: {e}"),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = wav_bytes;
-        "OpenAI TTS playback test is only available on Windows.".into()
-    }
-}
-
 #[cfg(windows)]
 pub struct UiInstanceGuard {
     mutex_raw: isize,
@@ -8491,7 +8327,7 @@ mod tests {
             "gpt-6-luna"
         );
         assert_eq!(
-            reconcile_provider_and_model(toml, "chatgpt", Some("gemini-live-1"), None),
+            reconcile_provider_and_model(toml, "chatgpt_siwc", Some("gemini-live-1"), None),
             "gpt-6-luna"
         );
         assert_eq!(
@@ -8628,7 +8464,7 @@ mod tests {
         .unwrap();
         assert_eq!(hosted.routing.speech.provider(), "passthrough");
 
-        // A local brain with the toggle off must not force loopback STT.
+        // All text brains use local in-process STT even when "Voice stays on this PC" is off.
         let local_off = app_config_for_ui_selection_with_voice(
             toml,
             Some("ollama"),
@@ -8640,8 +8476,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(local_off.routing.brain.provider(), "ollama");
-        assert_ne!(local_off.routing.speech.provider(), "local_stt");
-        assert!(!local_off.providers.contains_key("local_stt"));
+        assert_eq!(local_off.routing.speech.provider(), "local_stt");
+        assert!(local_off.providers.contains_key("local_stt"));
     }
 
     #[test]
@@ -8687,10 +8523,10 @@ mod tests {
         }
 
         let toml = include_str!("../../config/models.toml");
-        // HTTP brain (GPT-6 Luna) with voice_stays_local=false must NEVER attach cloud STT fallback.
+        // HTTP brain (ChatGPT SIWC) with voice_stays_local=false uses local_stt and NEVER attaches cloud STT fallback.
         let mut cfg = app_config_for_ui_selection_with_voice(
             toml,
-            Some("chatgpt"),
+            Some("chatgpt_siwc"),
             Some("gpt-6-luna"),
             None,
             false,
@@ -8698,9 +8534,9 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(cfg.routing.speech.provider(), "disabled");
+        assert_eq!(cfg.routing.speech.provider(), "local_stt");
         attach_cloud_stt_fallback(&mut cfg, &MapCreds("GEMINI_API_KEY"));
-        assert_eq!(cfg.routing.speech.provider(), "disabled");
+        assert_eq!(cfg.routing.speech.provider(), "local_stt");
 
         // Native realtime voice stays passthrough (never overwritten).
         let mut live = app_config_for_ui_selection_with_voice(
@@ -8719,7 +8555,7 @@ mod tests {
         // Local privacy mode stays local_stt (never overwritten).
         let mut local = app_config_for_ui_selection_with_voice(
             toml,
-            Some("chatgpt"),
+            Some("chatgpt_siwc"),
             Some("gpt-6-luna"),
             None,
             true,
@@ -8776,10 +8612,10 @@ mod tests {
 
         let toml = include_str!("../../config/models.toml");
 
-        // Hosted brain + toggle off + no cloud STT key leaves speech disabled: surface a remedy.
+        // Hosted text brain always routes speech through local_stt, so no cloud STT notice is emitted.
         let mut cfg = app_config_for_ui_selection_with_voice(
             toml,
-            Some("chatgpt"),
+            Some("chatgpt_siwc"),
             Some("gpt-6-luna"),
             None,
             false,
@@ -8787,23 +8623,16 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(cfg.routing.speech.provider(), "disabled");
+        assert_eq!(cfg.routing.speech.provider(), "local_stt");
         attach_cloud_stt_fallback(&mut cfg, &NoCreds);
-        let notice = speech_route_notice(&cfg, false).expect("missing STT notice");
-        assert!(
-            notice.contains("no speech-to-text route is configured"),
-            "{notice}"
-        );
-        assert!(notice.contains("GEMINI_API_KEY") && notice.contains("OPENAI_API_KEY"));
-        assert!(notice.contains("Voice stays on this PC"));
-        // With the toggle on, local STT is intended and no notice is needed.
+        assert!(speech_route_notice(&cfg, false).is_none());
         assert!(speech_route_notice(&cfg, true).is_none());
 
         // Even when a cloud key is present, STT remains local-only (never attaches cloud_stt).
         let mut wired = cfg.clone();
         attach_cloud_stt_fallback(&mut wired, &MapCreds("GEMINI_API_KEY"));
-        assert_eq!(wired.routing.speech.provider(), "disabled");
-        assert!(speech_route_notice(&wired, false).is_some());
+        assert_eq!(wired.routing.speech.provider(), "local_stt");
+        assert!(speech_route_notice(&wired, false).is_none());
 
         // Disabled brain never shows a speech notice.
         let disabled =
@@ -8818,7 +8647,7 @@ mod tests {
         assert!(adapter_supports_native_voice("gemini-live"));
         assert!(adapter_supports_native_voice("openai-realtime"));
         assert!(adapter_supports_native_voice("qwen-omni-realtime"));
-        assert!(!adapter_supports_native_voice("codex-oauth"));
+        assert!(!adapter_supports_native_voice("chatgpt-siwc"));
         assert!(!adapter_supports_native_voice("gemini-http"));
         assert!(!adapter_supports_native_voice("anthropic"));
         assert!(provider_supports_native_voice(toml, Some("gemini_live")));

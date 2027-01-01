@@ -12,7 +12,6 @@ pub(crate) mod openai_compat;
 pub(crate) mod qwen_omni_realtime;
 pub(crate) mod reasoning_policy;
 pub(crate) mod responses;
-pub mod codex_responses;
 pub(crate) mod siwc_responses;
 pub(crate) mod streaming;
 pub(super) mod tools;
@@ -267,14 +266,6 @@ pub fn build_with_vision(
         return Ok(Arc::new(responses::Responses::new(
             profile, api_key, motor, vision,
         )?));
-    }
-    if profile.adapter == "codex-oauth" {
-        let model = profile
-            .model
-            .clone()
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| "gpt-6-luna".into());
-        return Ok(Arc::new(codex_responses::CodexOAuthBrain::production(model)));
     }
     if profile.adapter == "chatgpt-siwc" {
         let model = profile

@@ -61,18 +61,6 @@ default_model = "typesafe/jev-1.14"
 models = ["typesafe/jev-1.14"]
 data_use_note = "Uses OpenRouter Decisions API (/decisions) with your existing OPENROUTER_API_KEY."
 
-[decision_providers.openai_decisions]
-display_name = "OpenAI Decisions"
-adapter = "openai-decisions"
-base_url = "https://api.openai.com/v1"
-api_key_env = "OPENAI_API_KEY"
-credential_name = "OPENAI_API_KEY"
-hosting = "hosted"
-free_tier = false
-default_model = "gpt-4.1-mini"
-models = ["gpt-4.1-mini"]
-data_use_note = "Uses OpenAI Responses Decisions API with OPENAI_API_KEY."
-
 [decision_providers.ollama]
 display_name = "Ollama Decision (Local)"
 adapter = "ollama"
@@ -126,7 +114,7 @@ models = [
 ]
 
 [providers.gemini_live]
-display_name = "Google Gemini Live"
+display_name = "Google Gemini Live (Audio is sent to Google)"
 adapter = "gemini-live"
 base_url = "wss://generativelanguage.googleapis.com"
 api_key_env = "GEMINI_API_KEY"
@@ -137,7 +125,7 @@ vision_max_edge = 1600
 vision_detail = "high"
 default_model = "gemini-live-1"
 fallback_models = []
-data_use_note = "Free tier audio, video/screenshots, and text may be reviewed/used to improve Google products. Paid tiers exclude training use."
+data_use_note = "OFF by default. Audio is sent to Google. Free tier audio, video/screenshots, and text may be reviewed/used to improve Google products."
 docs_url = "https://ai.google.dev/gemini-api/docs/live"
 docs_verified = "2026-12-25"
 models = [
@@ -241,53 +229,21 @@ docs_url = "https://lmstudio.ai/docs/api/openai-compatibility"
 docs_verified = "2026-12-24"
 models = []
 
-# --- Additional hosted providers ---
-
-[providers.chatgpt]
-display_name = "CodexOAuth (Codex CLI)"
-adapter = "codex-oauth"
-base_url = "https://chatgpt.com/backend-api/codex"
-hosting = "hosted"
-free_tier = true
-default_model = "gpt-6-luna"
-data_use_note = "Uses your personal CodexOAuth login (store: false, stream: true). No API key needed."
-docs_url = "https://chatgpt.com/codex"
-docs_verified = "2026-12-30"
-models = [
-  { id = "gpt-6-luna", vision = true, context_tokens = 128000, free = true, note = "Default model; live list comes from backend-api/codex/models" },
-  { id = "gpt-5.6-luna", vision = true, context_tokens = 128000, free = true, note = "Available when listed by backend-api/codex/models" },
-]
+# --- ChatGPT Plus/Pro (official SIWC) & Paid API key exception ---
 
 [providers.chatgpt_siwc]
-display_name = "ChatGPT Plan (SIWC)"
+display_name = "ChatGPT Plus/Pro (SIWC)"
 adapter = "chatgpt-siwc"
 base_url = "https://api.openai.com/v1"
 hosting = "hosted"
-free_tier = true
+free_tier = false
 default_model = "gpt-6-luna"
-data_use_note = "Uses your own ChatGPT plan via OpenAI Sign in with ChatGPT (OAuth + PKCE, store: false, stream: true). No API key needed."
+data_use_note = "Paid ChatGPT Plus/Pro plan required. Uses official OpenAI Sign in with ChatGPT (OAuth + PKCE, chatgpt.tokens.use.direct scope, store: false, stream: true). No API key needed."
 docs_url = "https://developers.openai.com/siwc/token-sharing-open-source"
 docs_verified = "2026-12-29"
 models = [
-  { id = "gpt-6-luna", vision = true, context_tokens = 128000, free = true, note = "Default preview slug; live list comes from GET /v1/models after sign-in" },
-  { id = "gpt-6.2-sol", vision = true, context_tokens = 128000, free = true, note = "Available when listed by GET /v1/models for your ChatGPT account" },
-]
-
-[providers.openai]
-display_name = "OpenAI"
-adapter = "openai-compat"
-base_url = "https://api.openai.com/v1"
-api_key_env = "OPENAI_API_KEY"
-credential_name = "OPENAI_API_KEY"
-hosting = "hosted"
-free_tier = false
-default_model = "gpt-4.1"
-data_use_note = "API inputs are not used to train models by default under OpenAI API terms."
-docs_url = "https://platform.openai.com/docs/models"
-docs_verified = "2026-12-24"
-models = [
-  { id = "gpt-4.1", vision = true, context_tokens = 1048576, free = false },
-  { id = "gpt-4o", vision = true, context_tokens = 128000, free = false },
+  { id = "gpt-6-luna", vision = true, context_tokens = 128000, free = false, note = "Default preview slug; live list comes from GET /v1/models after sign-in" },
+  { id = "gpt-6.2-sol", vision = true, context_tokens = 128000, free = false, note = "Available when listed by GET /v1/models for your ChatGPT account" },
 ]
 
 [providers.anthropic]
@@ -299,26 +255,9 @@ credential_name = "ANTHROPIC_API_KEY"
 hosting = "hosted"
 free_tier = false
 default_model = "claude-sonnet-5-6"
-data_use_note = "API inputs are not used to train models by default under Anthropic commercial terms."
+data_use_note = "Paid API key required. API inputs are not used to train models by default under Anthropic commercial terms."
 docs_url = "https://docs.anthropic.com/en/docs/about-claude/models"
 docs_verified = "2026-12-24"
 models = [
   { id = "claude-sonnet-5-6", vision = true, context_tokens = 200000, free = false },
-]
-
-[providers.deepseek]
-display_name = "DeepSeek"
-adapter = "openai-compat"
-base_url = "https://api.deepseek.com"
-api_key_env = "DEEPSEEK_API_KEY"
-credential_name = "DEEPSEEK_API_KEY"
-hosting = "hosted"
-free_tier = false
-default_model = "deepseek-flash"
-data_use_note = "Legacy deepseek-chat/deepseek-reasoner are retired. deepseek-flash supports vision; deepseek-v4-pro is text-only."
-docs_url = "https://api-docs.deepseek.com"
-docs_verified = "2026-12-24"
-models = [
-  { id = "deepseek-flash", vision = true, context_tokens = 128000, free = false },
-  { id = "deepseek-v4-pro", vision = false, context_tokens = 128000, free = false },
 ]

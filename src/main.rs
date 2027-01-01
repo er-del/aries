@@ -8,7 +8,7 @@ use aries::cli::{StartupCode, StartupFailure, StartupStage};
 use aries::{
     audio, bench,
     cli::{
-        Cli, CodexOAuthCommand, Command, DaemonCommand, DaemonProcess, ExitStatusCode, KeysCommand, bare_command,
+        Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, KeysCommand, bare_command,
         dispatch_config,
         dispatch_management, dispatch_provider,
         dispatch_session, ipc_output, machine_error,
@@ -1019,167 +1019,6 @@ fn output_locale(cli: &Cli) -> Locale {
     })
 }
 
-async fn handle_codex_oauth(action: CodexOAuthCommand, json_out: bool) -> Result<(), Error> {
-    use aries::models::codex_oauth::{
-        CALLBACK_HOST, CALLBACK_PORT, CALLBACK_TIMEOUT, CodexOAuthManager, build_authorize_url,
-        generate_pkce_session, parse_and_verify_callback, wait_for_local_callback,
-    };
-    use aries::models::brain::codex_responses::{CodexResponsesClient, CodexStreamOutcome};
-
-    let auth = Arc::new(CodexOAuthManager::production());
-    match action {
-        CodexOAuthCommand::Login { manual } => {
-            let session = generate_pkce_session()?;
-            let auth_url = build_authorize_url(auth.endpoints(), &session)?;
-            println!("Open this URL in your browser to sign in with CodexOAuth:\n\n  {auth_url}\n");
-            #[cfg(windows)]
-            {
-                use std::ffi::OsStr;
-                use std::os::windows::ffi::OsStrExt;
-                use std::ptr::{null, null_mut};
-                use windows_sys::Win32::UI::Shell::ShellExecuteW;
-                use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-                let op: Vec<u16> = OsStr::new("open").encode_wide().chain([0]).collect();
-                let target: Vec<u16> = OsStr::new(&auth_url).encode_wide().chain([0]).collect();
-                let _ = unsafe {
-                    ShellExecuteW(
-                        null_mut(),
-                        op.as_ptr(),
-                        target.as_ptr(),
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    )
-                };
-            }
-            let code = if manual {
-                print!("Paste the full callback URL from your browser address bar: ");
-                io::stdout().flush()?;
-                let mut line = String::new();
-                io::stdin().read_line(&mut line)?;
-                parse_and_verify_callback(&line, &session.state)?
-            } else {
-                let addr: std::net::SocketAddr = format!("{CALLBACK_HOST}:{CALLBACK_PORT}").parse()?;
-                println!("Waiting up to 5 minutes for callback on http://{addr}/auth/callback ...");
-                match wait_for_local_callback(addr, &session.state, CALLBACK_TIMEOUT).await {
-                    Ok(code) => code,
-                    Err(e) => {
-                        eprintln!("Local callback failed ({e}).");
-                        print!("Fallback — paste the full callback URL (or press Enter to abort): ");
-                        io::stdout().flush()?;
-                        let mut line = String::new();
-                        io::stdin().read_line(&mut line)?;
-                        if line.trim().is_empty() {
-                            return Err(e.into());
-                        }
-                        parse_and_verify_callback(&line, &session.state)?
-                    }
-                }
-            };
-            let tokens = auth.exchange_code(&code, &session.code_verifier).await?;
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "signed_in": true,
-                        "email": tokens.account.email,
-                        "chatgpt_account_id": tokens.account.chatgpt_account_id,
-                        "chatgpt_plan_type": tokens.account.chatgpt_plan_type,
-                    })
-                );
-            } else {
-                println!(
-                    "Signed in as {} (plan: {}).",
-                    tokens.account.email.as_deref().unwrap_or("unknown"),
-                    tokens.account.chatgpt_plan_type.as_deref().unwrap_or("unknown"),
-                );
-            }
-        }
-        CodexOAuthCommand::Logout => {
-            auth.logout()?;
-            if json_out {
-                println!("{}", serde_json::json!({ "signed_in": false }));
-            } else {
-                println!("Signed out of OpenAI Codex. Stored tokens deleted.");
-            }
-        }
-        CodexOAuthCommand::Status => {
-            let status = auth.status()?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else if status.signed_in {
-                println!(
-                    "Signed in: {}\nPlan: {}\nAccount ID: {}\nNeeds refresh: {}",
-                    status.email.as_deref().unwrap_or("unknown"),
-                    status.chatgpt_plan_type.as_deref().unwrap_or("unknown"),
-                    status.chatgpt_account_id.as_deref().unwrap_or("none"),
-                    status.needs_refresh,
-                );
-            } else {
-                println!("Not signed in.");
-            }
-        }
-        CodexOAuthCommand::Models => {
-            let client = CodexResponsesClient::production(auth);
-            let models = client.list_models().await?;
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&models)?);
-            } else if models.is_empty() {
-                println!("No models returned for this account.");
-            } else {
-                for m in models {
-                    println!("{}  ({})", m.id, m.display_name);
-                }
-            }
-        }
-        CodexOAuthCommand::Prompt {
-            text,
-            model,
-            instructions,
-        } => {
-            let client = CodexResponsesClient::production(auth);
-            let chosen_model = match model {
-                Some(m) => m,
-                None => {
-                    let models = client.list_models().await?;
-                    models
-                        .into_iter()
-                        .next()
-                        .map(|m| m.id)
-                        .ok_or("No models returned for this account; pass --model explicitly.")?
-                }
-            };
-            let input = vec![serde_json::json!({
-                "type": "message",
-                "role": "user",
-                "content": [{ "type": "input_text", "text": text }]
-            })];
-            let mut stdout = io::stdout();
-            let outcome = client
-                .stream_responses(&chosen_model, instructions.as_deref(), input, |delta| {
-                    let _ = stdout.write_all(delta.as_bytes());
-                    let _ = stdout.flush();
-                })
-                .await?;
-            println!();
-            match outcome {
-                CodexStreamOutcome::Completed { .. } => {}
-                CodexStreamOutcome::Failed { code, message } => {
-                    return Err(format!("Codex stream failed ({code}): {message}").into());
-                }
-                CodexStreamOutcome::Incomplete { reason } => {
-                    return Err(format!("Codex stream incomplete: {reason}").into());
-                }
-                CodexStreamOutcome::Interrupted { .. } => {
-                    return Err("Codex stream interrupted before completion.".into());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
     // These commands must work before onboarding and never start a desktop.
     match cli.command.take() {
@@ -1190,19 +1029,6 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                 cli.json,
                 output_locale(&cli),
             )?;
-            return Ok(());
-        }
-        Some(Command::CodexOAuth(action)) => {
-            let path = cli.config.map_or_else(default_toml_path, Ok)?;
-            let cfg = if path.exists() {
-                AppConfig::from_file(&path)?
-            } else {
-                AppConfig::default()
-            };
-            if !cfg.codex_oauth.enabled {
-                return Err(aries::models::codex_oauth::CodexOAuthError::Disabled.into());
-            }
-            handle_codex_oauth(action, cli.json).await?;
             return Ok(());
         }
         Some(Command::Keys(KeysCommand::Import { path })) => {
@@ -1576,7 +1402,14 @@ fn interrupted() -> Error {
 /// the onboarding wizard and Settings window remain usable on first launch.
 async fn launch_ui_runtime(
     cli: &Cli,
-) -> Result<(Arc<dyn aries::host::Host>, aries::host::UiOverlayBridge), Error> {
+) -> Result<
+    (
+        Arc<dyn aries::host::Host>,
+        aries::host::UiOverlayBridge,
+        Option<String>,
+    ),
+    Error,
+> {
     let mut app = match cli_app_config(cli) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -1634,6 +1467,7 @@ async fn launch_ui_runtime(
                 })
             })
     };
+    let mut startup_voice_notice: Option<String> = None;
     let (models, mut control_runtime, _decision) = match saved_prefs.active_selection() {
         None => {
             app.routing.brain = "disabled".into();
@@ -1643,6 +1477,11 @@ async fn launch_ui_runtime(
             app.routing.decide = "local".into();
             app.routing.motor = "direct".into();
             app.routing.verify = "os".into();
+            if let Err(err) = aries::models::routing::preflight_speech_endpoint(&app).await {
+                tracing::warn!(target: "aries::cli", error = %err, "ui_speech_preflight_failed");
+                startup_voice_notice = Some(err.to_string());
+                app.routing.speech = "disabled".into();
+            }
             bind_runtime(&app, &store, ledger)?
         }
         Some((pid, mid)) => {
@@ -1664,8 +1503,23 @@ async fn launch_ui_runtime(
                 }
                 disabled
             });
+            if !saved_prefs.voice_stays_local {
+                aries::ui::app::attach_cloud_stt_fallback(&mut ui_app, &store);
+            }
             ui_app.control = app.control.clone();
             ui_app.privacy = app.privacy.clone();
+            if let Err(err) =
+                aries::models::routing::preflight_speech_endpoint(&ui_app).await
+            {
+                tracing::warn!(target: "aries::cli", error = %err, "ui_speech_preflight_failed");
+                startup_voice_notice = Some(err.to_string());
+                ui_app.routing.speech = "disabled".into();
+            } else {
+                startup_voice_notice = aries::ui::app::speech_route_notice(
+                    &ui_app,
+                    saved_prefs.voice_stays_local,
+                );
+            }
             match bind_runtime(&ui_app, &store, ledger.clone()) {
                 Ok(bound) => {
                     app = ui_app;
@@ -1719,7 +1573,7 @@ async fn launch_ui_runtime(
             .with_monitor(app.control.monitor_id.clone())
             .with_audio(audio),
     );
-    Ok((host, overlay_bridge))
+    Ok((host, overlay_bridge, startup_voice_notice))
 }
 
 fn start(cli: Cli, mut bootstrap: Bootstrap) -> Result<(), Error> {
@@ -1730,15 +1584,16 @@ fn start(cli: Cli, mut bootstrap: Bootstrap) -> Result<(), Error> {
         };
         let runtime = tokio::runtime::Runtime::new()
             .inspect_err(|e| bootstrap.fail(StartupStage::Runtime, e))?;
-        let (host, overlay_bridge) = match runtime.block_on(launch_ui_runtime(&cli)) {
-            Ok(pair) => pair,
-            Err(e) => {
-                bootstrap.fail(StartupStage::Runtime, e.as_ref());
-                runtime.shutdown_background();
-                aries::subprocess::shutdown();
-                return Err(e);
-            }
-        };
+        let (host, overlay_bridge, startup_voice_notice) =
+            match runtime.block_on(launch_ui_runtime(&cli)) {
+                Ok(value) => value,
+                Err(e) => {
+                    bootstrap.fail(StartupStage::Runtime, e.as_ref());
+                    runtime.shutdown_background();
+                    aries::subprocess::shutdown();
+                    return Err(e);
+                }
+            };
         #[cfg(windows)]
         unsafe {
             // Detach the auto-allocated console only after the control runtime starts
@@ -1749,6 +1604,7 @@ fn start(cli: Cli, mut bootstrap: Bootstrap) -> Result<(), Error> {
             host,
             overlay_bridge,
             runtime.handle().clone(),
+            startup_voice_notice,
             #[cfg(windows)]
             instance_guard,
         );

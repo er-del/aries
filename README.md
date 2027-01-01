@@ -83,7 +83,7 @@ Aries is an actively developed, solo-maintained open-source project looking for 
 
 ### Multiple Model Providers & Local-First Privacy
 - Data-driven catalog in [config/models.toml](config/models.toml) (embedded via `include_str!`, overridable on disk):
-  - **Hosted:** Google Gemini (HTTP & Live), OpenRouter (`:free`), Groq, Cloudflare Workers AI, NVIDIA NIM, OpenAI, **ChatGPT Plan (SIWC OAuth + PKCE)**, Anthropic Claude, DeepSeek, and custom OpenAI-compatible URLs.
+  - **Hosted:** Free API key tier — Google Gemini (HTTP), OpenRouter (`:free` only), Groq (LLM only), Cloudflare Workers AI, NVIDIA NIM; opt-in **Gemini Live** (off by default, `"Audio is sent to Google"`); **ChatGPT Plus/Pro (official SIWC OAuth + PKCE, `chatgpt.tokens.use.direct`)**; and **Anthropic Claude** (`"Paid API key required"` exception). Local LLMs: Ollama and LM Studio. STT is **local-only** in-process `sherpa-onnx` (**Parakeet v2** default; zero cloud STT fallback).
   - **Local (offline):** Ollama and LM Studio (never fail over to hosted providers without consent).
   - **Helper decision models:** built-in local offline decider, Gemini Decision, TypeSafe JEV, OpenRouter JEV, OpenAI Decisions, and Ollama Decision.
 - **Privacy Shield** (`src/privacy_shield.rs`) flags sensitive apps/domains and redacts secrets; API keys live in **Windows Credential Manager** (never logged).

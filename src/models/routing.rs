@@ -900,11 +900,6 @@ fn assemble_bundle(
             motor_mode,
             blocks,
         )?,
-        Some(WireProtocol::CodexOAuth) => brain_route.http_brain(
-            brain::codex_responses::CodexOAuthCodec::wire(&brain_profile)?,
-            motor_mode,
-            blocks,
-        )?,
         Some(WireProtocol::ChatGptSiwc) => {
             let model = brain_profile
                 .model_id()

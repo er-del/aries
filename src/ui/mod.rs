@@ -15,7 +15,6 @@ pub mod app;
 pub mod app_notes;
 pub mod bubble_win32;
 pub mod bubbles;
-pub mod codex_plan;
 pub mod confirm;
 pub mod cursor_win32;
 pub mod executor;

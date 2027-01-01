@@ -66,6 +66,22 @@ impl CredManStore {
         }
         cred_enumerate(&self.prefix)
     }
+
+    /// Delete ONLY legacy Codex OAuth tokens (`aries_codex_oauth_v1*`).
+    /// Never deletes any provider API key.
+    pub fn delete_legacy_codex_oauth_tokens(&self) -> Result<usize, ModelError> {
+        if self.is_blocked_default() {
+            return Ok(0);
+        }
+        let mut removed = 0;
+        for name in self.names()? {
+            if name.starts_with("aries_codex_oauth_v1") {
+                self.remove(&name)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 impl CredentialsStore for CredManStore {

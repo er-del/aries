@@ -123,8 +123,6 @@ pub struct AppConfig {
     pub frame_tap: FrameTapSettings,
     #[serde(default)]
     pub voice_output: VoiceOutputSettings,
-    #[serde(default)]
-    pub codex_oauth: CodexOAuthSettings,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -158,17 +156,8 @@ impl Default for AppConfig {
             surface: SurfaceSettings::default(),
             frame_tap: FrameTapSettings::default(),
             voice_output: VoiceOutputSettings::default(),
-            codex_oauth: CodexOAuthSettings::default(),
         }
     }
-}
-
-/// Personal, opt-in toggle for the internal OpenAI Codex OAuth flow (`[codex_oauth] enabled = true`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CodexOAuthSettings {
-    #[serde(default)]
-    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

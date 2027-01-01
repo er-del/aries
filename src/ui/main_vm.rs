@@ -207,7 +207,7 @@ pub fn load_provider_models_from_toml(
 /// Build consistently grouped provider rows with uniform auth metadata and per-model selection.
 ///
 /// Guarantees:
-/// - Skips the duplicate legacy `chatgpt_siwc` entry (unified into `chatgpt` / CodexOAuth).
+/// - Uses official `chatgpt_siwc` (ChatGPT Plus/Pro via SIWC) and omits legacy `chatgpt` (`codex-oauth`).
 /// - At most ONE `ProviderRow` has `active == true`, and ONLY when both `active_provider`
 ///   and `active_model` are non-empty.
 /// - At most ONE `ProviderModelRow` across ALL providers has `selected == true`.
@@ -239,7 +239,7 @@ pub fn build_unified_provider_rows(
 
     let mut rows = Vec::with_capacity(table.len());
     for (id, entry) in table {
-        if id == "chatgpt_siwc" {
+        if id == "chatgpt" {
             continue;
         }
         let name = entry
@@ -258,7 +258,7 @@ pub fn build_unified_provider_rows(
             || entry
                 .get("adapter")
                 .and_then(|v| v.as_str())
-                .is_some_and(|a| a == "codex-oauth");
+                .is_some_and(|a| a == "chatgpt-siwc");
         let auth_kind = if is_local {
             "local"
         } else if is_oauth {
@@ -798,8 +798,12 @@ mod tests {
             &[("gpt-6-luna".into(), "GPT-6 Luna".into())],
         );
         assert!(
-            !none_rows.iter().any(|p| p.id == "chatgpt_siwc"),
-            "duplicate chatgpt_siwc must be omitted"
+            !none_rows.iter().any(|p| p.id == "chatgpt"),
+            "legacy codex-oauth chatgpt must be omitted"
+        );
+        assert!(
+            none_rows.iter().any(|p| p.id == "chatgpt_siwc"),
+            "official chatgpt_siwc must be present"
         );
         assert_eq!(
             none_rows.iter().filter(|p| p.active).count(),
@@ -846,8 +850,11 @@ mod tests {
         assert_eq!(active_providers.len(), 1);
         assert_eq!(active_providers[0].id.as_str(), "gemini_live");
         assert_eq!(active_providers[0].active_model.as_str(), "gemini-live-1");
-        let chatgpt = gl_rows.iter().find(|p| p.id == "chatgpt").unwrap();
-        assert!(!chatgpt.active, "chatgpt must not stay selected when gemini_live is active");
+        let chatgpt = gl_rows.iter().find(|p| p.id == "chatgpt_siwc").unwrap();
+        assert!(
+            !chatgpt.active,
+            "chatgpt_siwc must not stay selected when gemini_live is active"
+        );
         assert_eq!(chatgpt.active_model.as_str(), "");
         assert!(chatgpt.models.iter().all(|m| !m.selected));
         assert!(chatgpt.auth_ready, "signed-in status remains visible independently of selection");

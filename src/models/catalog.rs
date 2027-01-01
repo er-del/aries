@@ -120,7 +120,6 @@ impl EnginePresetId {
 pub enum WireProtocol {
     OpenAiChat,
     OpenAiResponses,
-    CodexOAuth,
     ChatGptSiwc,
     OpenAiRealtime,
     OpenAiDecisions,
@@ -151,7 +150,6 @@ impl WireProtocol {
             | "cloud-verify" => Some(Self::OpenAiChat),
             "openai-responses" | "responses" => Some(Self::OpenAiResponses),
             "chatgpt-siwc" | "chatgpt_siwc" => Some(Self::ChatGptSiwc),
-            "codex-oauth" | "codex_oauth" => Some(Self::CodexOAuth),
             "openai-realtime" | "realtime" => Some(Self::OpenAiRealtime),
             "openai-decisions" | "decisions" => Some(Self::OpenAiDecisions),
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
@@ -176,7 +174,6 @@ impl WireProtocol {
         match self {
             Self::OpenAiChat => "openai-chat",
             Self::OpenAiResponses => "openai-responses",
-            Self::CodexOAuth => "codex-oauth",
             Self::ChatGptSiwc => "chatgpt-siwc",
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
@@ -199,7 +196,6 @@ impl WireProtocol {
         match self {
             Self::OpenAiChat => "openai-compat",
             Self::OpenAiResponses => "openai-responses",
-            Self::CodexOAuth => "codex-oauth",
             Self::ChatGptSiwc => "chatgpt-siwc",
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
@@ -483,7 +479,6 @@ impl Catalog {
             }
             "openai-responses" => WireProtocol::OpenAiResponses,
             "chatgpt-siwc" | "chatgpt_siwc" => WireProtocol::ChatGptSiwc,
-            "codex-oauth" | "codex_oauth" => WireProtocol::CodexOAuth,
             "openai-realtime" => WireProtocol::OpenAiRealtime,
             "openai-decisions" => WireProtocol::OpenAiDecisions,
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
@@ -580,7 +575,6 @@ impl Catalog {
                     ) && matches!(role, CapabilityRole::Speech | CapabilityRole::Motor))
                 }
                 WireProtocol::OpenAiResponses
-                | WireProtocol::CodexOAuth
                 | WireProtocol::ChatGptSiwc
                 | WireProtocol::AnthropicMessages
                 | WireProtocol::GeminiHttp => {
@@ -657,8 +651,6 @@ impl Catalog {
                     | "openai-responses"
                     | "chatgpt-siwc"
                     | "chatgpt_siwc"
-                    | "codex-oauth"
-                    | "codex_oauth"
                     | "openai-realtime"
                     | "anthropic"
                     | "deepseek"
@@ -697,8 +689,6 @@ impl Catalog {
                         | "openai-responses"
                     | "chatgpt-siwc"
                     | "chatgpt_siwc"
-                    | "codex-oauth"
-                    | "codex_oauth"
                         | "anthropic"
                         | "deepseek"
                         | "deepseek-chat"
@@ -749,8 +739,6 @@ impl Catalog {
                         | "openai-responses"
                     | "chatgpt-siwc"
                     | "chatgpt_siwc"
-                    | "codex-oauth"
-                    | "codex_oauth"
                         | "ollama"
                         | "anthropic"
                         | "deepseek"
@@ -795,7 +783,6 @@ impl Catalog {
             && (matches!(
                 protocol,
                 WireProtocol::OpenAiResponses
-                    | WireProtocol::CodexOAuth
                     | WireProtocol::ChatGptSiwc
                     | WireProtocol::AnthropicMessages
                     | WireProtocol::GeminiHttp
@@ -917,7 +904,6 @@ pub(crate) fn resolve_endpoint(
         }
         (_, WireProtocol::VlaMsgpack) => Some("ws://127.0.0.1:8765/ws"),
         (_, WireProtocol::OpenAiRealtime) => Some("wss://api.openai.com/v1/realtime"),
-        (_, WireProtocol::CodexOAuth) => Some("https://chatgpt.com/backend-api/codex"),
         (_, WireProtocol::LocalSherpa) => Some("http://127.0.0.1"),
         (
             EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat,
@@ -1108,7 +1094,6 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
         },
         WireProtocol::OpenAiChat
         | WireProtocol::OpenAiResponses
-        | WireProtocol::CodexOAuth
         | WireProtocol::ChatGptSiwc
         | WireProtocol::AnthropicMessages
         | WireProtocol::GeminiHttp => Capabilities {

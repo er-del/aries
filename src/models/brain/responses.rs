@@ -311,6 +311,7 @@ impl Codec for ResponsesCodec {
         mut tools: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        _session_id: &str,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         for tool in &mut tools {
             tool["type"] = json!("function");

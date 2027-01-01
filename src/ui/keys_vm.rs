@@ -6,6 +6,39 @@ use crate::config::{
     credentials::{CredentialsStore, SecretValue},
 };
 
+/// Live API key status shown next to each provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyStatus {
+    #[default]
+    NotSet,
+    Working,
+    Invalid,
+    RateLimited,
+}
+
+impl KeyStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotSet => "Not set",
+            Self::Working => "Working",
+            Self::Invalid => "Invalid",
+            Self::RateLimited => "Rate limited",
+        }
+    }
+}
+
+/// Official "Get free key" signup URL for supported free-tier providers.
+pub fn free_key_url_for_provider(provider_id: &str) -> Option<&'static str> {
+    match provider_id.trim() {
+        "gemini" | "gemini_live" => Some("https://aistudio.google.com/apikey"),
+        "groq" => Some("https://console.groq.com/keys"),
+        "openrouter" => Some("https://openrouter.ai/keys"),
+        "nvidia_nim" => Some("https://build.nvidia.com/explore/discover"),
+        "cloudflare" => Some("https://dash.cloudflare.com/profile/api-tokens"),
+        _ => None,
+    }
+}
+
 /// Result of a non-blocking key save/remove operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyOpResult {

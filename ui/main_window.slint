@@ -669,7 +669,7 @@ component ProviderGroupRow inherits Rectangle {
                     }
                 }
 
-                // OAuth account provider connection bar (CodexOAuth)
+                // OAuth account provider connection bar (Official ChatGPT Plus/Pro SIWC)
                 if (root.is-oauth && root.oauth-busy): HorizontalLayout {
                     spacing: 10px;
                     VerticalLayout {
@@ -721,7 +721,7 @@ component ProviderGroupRow inherits Rectangle {
                         horizontal-stretch: 1;
                         text: root.oauth-status-text != ""
                             ? root.oauth-status-text
-                            : "Sign in with Codex CLI to use your account without an API key.";
+                            : "Sign in with ChatGPT Plus/Pro (official SIWC). Paid plan required.";
                         color: Theme.text-secondary;
                         font-size: 11px;
                         vertical-alignment: center;
@@ -743,7 +743,7 @@ component ProviderGroupRow inherits Rectangle {
                 if (root.is-oauth && !root.oauth-busy && !root.oauth-is-error && root.provider.auth-ready): VerticalLayout {
                     spacing: 6px;
                     Text {
-                        text: "Account: " + (root.oauth-account-label != "" ? root.oauth-account-label : "CodexOAuth")
+                        text: "Account: " + (root.oauth-account-label != "" ? root.oauth-account-label : "ChatGPT Plus/Pro (SIWC)")
                             + (root.oauth-status-text != "" ? (" · " + root.oauth-status-text) : "");
                         color: Theme.ok-fg;
                         font-size: 11px;
@@ -754,7 +754,7 @@ component ProviderGroupRow inherits Rectangle {
                         alignment: start;
                         Btn { label: "Refresh models"; btn-height: 24px; clicked => { root.oauth-refresh-models(); } }
                         Btn { label: "Manage usage"; btn-height: 24px; clicked => { root.oauth-open-usage(); } }
-                        Btn { label: "Check CLI"; btn-height: 24px; clicked => { root.oauth-check-codex(); } }
+                        Btn { label: "Refresh status"; btn-height: 24px; clicked => { root.oauth-check-codex(); } }
                         Btn { label: "Sign out"; danger: true; btn-height: 24px; clicked => { root.oauth-sign-out(); } }
                     }
                 }
@@ -1078,17 +1078,17 @@ export component MainWindow inherits Window {
     in-out property <string> api-key-draft: "";
     in-out property <string> key-feedback: "";
 
-    // Sign in with CodexOAuth (Codex CLI — zero tokens ever passed to UI!)
+    // Sign in with ChatGPT Plus/Pro (official SIWC — zero tokens ever passed to UI!)
     in-out property <bool> siwc-connected: false;
     in-out property <bool> siwc-busy: false;
     in-out property <bool> siwc-is-error: false;
     in-out property <string> siwc-account-label: "";
-    in-out property <string> siwc-status-text: "Not signed in. Uses your CodexOAuth login without an API key.";
+    in-out property <string> siwc-status-text: "Not signed in. Paid ChatGPT Plus/Pro plan required.";
     in-out property <string> siwc-selected-model: "";
     in-out property <[SiwcModelRow]> siwc-models: [];
     in-out property <bool> show-codex-model-switcher: false;
     in-out property <string> codex-model-draft: "";
-    // ChatGPT / Codex CLI login plan (optional legacy option)
+    // ChatGPT Plus/Pro (official SIWC) plan option
     in-out property <bool> use-chatgpt-plan: false;
     in-out property <bool> codex-usable: false;
     in-out property <bool> codex-can-sign-in: false;
@@ -1273,6 +1273,7 @@ export component MainWindow inherits Window {
     callback set-capture-mode(string, string);
     callback toggle-hide-password-managers(bool);
     callback set-voice-stays-local(bool);
+    callback disconnect-local-stt();
     callback set-silence-duration(int);
     callback set-keep-listening(int);
     callback cycle-voice-language();
@@ -2495,7 +2496,8 @@ export component MainWindow inherits Window {
                             }
                             SettingRow {
                                 title: "Voice stays on this PC";
-                                subtitle: "Transcribe locally instead of streaming audio to the cloud.";
+                                subtitle: "Use local STT server (127.0.0.1:8080). Turns off automatically for cloud models with built-in voice.";
+                                if (root.voice-stays-local): Btn { label: "Disconnect local STT"; btn-height: 26px; clicked => { root.disconnect-local-stt(); } }
                                 CheckBox { checked <=> root.voice-stays-local; toggled => { root.set-voice-stays-local(self.checked); } }
                             }
                             SettingRow {
@@ -2550,6 +2552,7 @@ export component MainWindow inherits Window {
                                         if (!m.is-downloading && m.is-ready): HorizontalLayout {
                                             spacing: 6px;
                                             if (!m.active): Btn { label: "Use"; primary: true; btn-height: 26px; clicked => { root.use-stt-model(m.id); } }
+                                            if (m.active): Btn { label: "Disconnect"; btn-height: 26px; clicked => { root.disconnect-local-stt(); } }
                                             Btn { label: "Remove"; btn-height: 26px; clicked => { root.remove-stt-model(m.id); } }
                                         }
                                         if (!m.is-downloading && !m.is-ready): Btn {

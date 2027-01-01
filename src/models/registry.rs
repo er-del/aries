@@ -196,9 +196,9 @@ mod tests {
         let lm_studio = reg.provider("lm_studio").expect("lm_studio");
         assert!(lm_studio.is_local());
 
-        let deepseek = reg.provider("deepseek").expect("deepseek");
-        assert!(deepseek.supports_vision("deepseek-flash"));
-        assert!(!deepseek.supports_vision("deepseek-v4-pro"));
+        assert!(reg.provider("deepseek").is_none());
+        assert!(reg.provider("openai").is_none());
+        assert!(reg.provider("anthropic").is_some());
 
         assert_eq!(reg.planner_profile(), Some(("gemini", "gemini-3.5-flash")));
         assert_eq!(

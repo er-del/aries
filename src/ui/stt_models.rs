@@ -57,15 +57,16 @@ pub fn resolve_local_stt_endpoint(explicit: Option<&str>) -> Result<Option<Strin
     Ok(Some(url))
 }
 
-/// Map a local STT catalog ID (or empty string) to the model name sent to `/audio/transcriptions`.
+/// Map a local STT catalog ID (or empty string) to the in-process `sherpa-onnx` model ID.
 pub fn local_stt_model_id_for_spec(id: &str) -> &'static str {
     match id.trim() {
+        "parakeet:v2" | "" => "parakeet-tdt-0.6b-v2",
         "parakeet:v3" => "parakeet-tdt-0.6b-v3",
         "canary:180m-flash" => "canary-180m-flash",
         "whisper:small" => "whisper-small",
         "whisper:turbo" => "whisper-large-v3-turbo",
         "tinyasr:en-es-it-pt" => "tinyasr-en-es-it-pt",
-        _ => "whisper-1",
+        _ => "parakeet-tdt-0.6b-v2",
     }
 }
 
@@ -88,15 +89,27 @@ pub struct LocalSttModelSpec {
 
 pub const LOCAL_STT_MODELS: &[LocalSttModelSpec] = &[
     LocalSttModelSpec {
+        id: "parakeet:v2",
+        slug: "parakeet-v2",
+        name: "Parakeet v2 (English, Default)",
+        size_label: "661 MB",
+        note: "Default. Complete 4-file sherpa-onnx pack (encoder, decoder, joiner, tokens). Runs offline in-process.",
+        recommended: true,
+        download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/1ab9323565ddb038682214b292f588070a538ce2/encoder.int8.onnx",
+        filename: "encoder.int8.onnx",
+        hf_cache_dir: "models--csukuangfj--sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8",
+        whisper_cache_file: None,
+    },
+    LocalSttModelSpec {
         id: "parakeet:v3",
         slug: "parakeet-v3",
-        name: "Parakeet v3",
+        name: "Parakeet v3 (Multilingual)",
         size_label: "670 MB",
-        note: "Recommended. Accurate and quick, 25 European languages.",
-        recommended: true,
-        download_url: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
-        filename: "encoder-model.int8.onnx",
-        hf_cache_dir: "models--istupakov--parakeet-tdt-0.6b-v3-onnx",
+        note: "Complete 4-file sherpa-onnx pack (25 European languages). Runs offline in-process.",
+        recommended: false,
+        download_url: "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/2bda32ec70b097a55adaa07d9a7173915b43cc78/encoder.int8.onnx",
+        filename: "encoder.int8.onnx",
+        hf_cache_dir: "models--csukuangfj--sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8",
         whisper_cache_file: None,
     },
     LocalSttModelSpec {
@@ -516,18 +529,102 @@ pub fn detect_python_stt_runtime() -> (bool, String) {
     )
 }
 
-/// Stream-download a speech model file into `%LOCALAPPDATA%\Aries\models\stt\<slug>\<file>`
-/// via a `.part` temp file so cancelled/failed downloads never look installed.
+/// Default local STT model ID (pinned per refactor decision).
+pub const DEFAULT_LOCAL_STT_MODEL_ID: &str = "parakeet:v2";
+
+/// Stream-download a complete speech model pack into `%LOCALAPPDATA%\Aries\models\stt\<slug>\`.
+/// For `sherpa-onnx` transducer packs (`parakeet:v2`, `parakeet:v3`), downloads ALL 4 pinned files
+/// (`encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt`), verifies byte sizes
+/// and SHA-256 checksums, and runs an in-process smoke-test decode before returning `Ok`.
 pub fn download_model_blocking<F>(
     id: &str,
     cancel: Arc<AtomicBool>,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<PathBuf, String>
 where
     F: FnMut(u8),
 {
     let spec = find_spec(id).ok_or_else(|| format!("Unknown speech model: {id}"))?;
     let dir = model_dir(spec);
+    if let Some(pack) = pinned_pack_for_model(spec.id) {
+        fs::create_dir_all(&dir).map_err(|e| format!("Could not create model folder: {e}"))?;
+        let total_bytes: u64 = pack.iter().map(|f| f.bytes).sum::<u64>().max(1);
+        let mut done_bytes: u64 = 0;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Async runtime error: {e}"))?;
+        let client = reqwest::Client::builder()
+            .user_agent("Aries/0.1 (local-stt-downloader)")
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        for entry in pack {
+            if cancel.load(Ordering::Acquire) {
+                return Err("Download cancelled.".into());
+            }
+            let final_path = dir.join(entry.filename);
+            let already_valid = fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() == entry.bytes)
+                && file_sha256_hex(&final_path)
+                    .is_ok_and(|sha| sha.eq_ignore_ascii_case(entry.sha256));
+            if already_valid {
+                done_bytes = done_bytes.saturating_add(entry.bytes);
+                let pct = ((done_bytes.saturating_mul(100)) / total_bytes).min(99) as u8;
+                on_progress(pct);
+                continue;
+            }
+            let part_path = dir.join(format!("{}.part", entry.filename));
+            rt.block_on(async {
+                let resp = client
+                    .get(entry.url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("Download failed for {}: {e}", entry.filename))?;
+                if !resp.status().is_success() {
+                    return Err(format!(
+                        "HTTP {} while downloading {}",
+                        resp.status().as_u16(),
+                        entry.filename
+                    ));
+                }
+                let mut file = fs::File::create(&part_path)
+                    .map_err(|e| format!("Could not create {}: {e}", part_path.display()))?;
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = fs::remove_file(&part_path);
+                        return Err("Download cancelled.".into());
+                    }
+                    let bytes = chunk.map_err(|e| format!("Stream error on {}: {e}", entry.filename))?;
+                    file.write_all(&bytes)
+                        .map_err(|e| format!("Write error on {}: {e}", entry.filename))?;
+                    done_bytes = done_bytes.saturating_add(bytes.len() as u64);
+                    let pct = ((done_bytes.saturating_mul(100)) / total_bytes).min(99) as u8;
+                    on_progress(pct);
+                }
+                file.flush()
+                    .map_err(|e| format!("Flush error on {}: {e}", entry.filename))?;
+                Ok::<(), String>(())
+            })?;
+            let actual_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+            if actual_len != entry.bytes {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!(
+                    "Size mismatch for {} (got {actual_len} bytes, expected {})",
+                    entry.filename, entry.bytes
+                ));
+            }
+            let actual_sha = file_sha256_hex(&part_path)?;
+            if !actual_sha.eq_ignore_ascii_case(entry.sha256) {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("SHA-256 mismatch for {}", entry.filename));
+            }
+            fs::rename(&part_path, &final_path)
+                .map_err(|e| format!("Could not finalize {}: {e}", entry.filename))?;
+        }
+        verify_pack_ready(&dir, pack)?;
+        on_progress(100);
+        return Ok(dir);
+    }
     download_into(&dir, spec, cancel, on_progress)
 }
 
@@ -671,6 +768,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "parakeet:v2",
                 "parakeet:v3",
                 "canary:180m-flash",
                 "whisper:small",
@@ -678,7 +776,7 @@ mod tests {
                 "tinyasr:en-es-it-pt"
             ]
         );
-        assert!(find_spec("parakeet:v3").unwrap().recommended);
+        assert!(find_spec("parakeet:v2").unwrap().recommended);
         let tiny = find_spec("tinyasr:en-es-it-pt").unwrap();
         assert!(tiny.download_url.contains("TelegramMessenger/TinyASR"));
     }
@@ -716,11 +814,12 @@ mod tests {
 
     #[test]
     fn local_stt_model_id_maps_catalog_specs_and_defaults() {
+        assert_eq!(local_stt_model_id_for_spec("parakeet:v2"), "parakeet-tdt-0.6b-v2");
         assert_eq!(local_stt_model_id_for_spec("parakeet:v3"), "parakeet-tdt-0.6b-v3");
         assert_eq!(local_stt_model_id_for_spec("whisper:small"), "whisper-small");
         assert_eq!(local_stt_model_id_for_spec("whisper:turbo"), "whisper-large-v3-turbo");
-        assert_eq!(local_stt_model_id_for_spec(""), "whisper-1");
-        assert_eq!(local_stt_model_id_for_spec("unknown"), "whisper-1");
+        assert_eq!(local_stt_model_id_for_spec(""), "parakeet-tdt-0.6b-v2");
+        assert_eq!(local_stt_model_id_for_spec("unknown"), "parakeet-tdt-0.6b-v2");
     }
 
     fn test_spec(filename: &'static str, url: &'static str) -> LocalSttModelSpec {

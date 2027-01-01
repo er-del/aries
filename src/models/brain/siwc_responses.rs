@@ -41,13 +41,6 @@ const FORBIDDEN_FIELDS: &[&str] = &[
     "previous_response_id",
 ];
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "WIP model listing type preserved during OAuth/model migration"
-    )
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiwcModelOption {
     pub slug: String,
@@ -62,26 +55,12 @@ pub enum StreamOutcome {
     Interrupted { partial_text: String },
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "WIP model listing envelope preserved during OAuth/model migration"
-    )
-)]
 #[derive(Deserialize)]
 struct ModelsEnvelope {
     #[serde(default)]
     models: Vec<RawModel>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "WIP model listing entry preserved during OAuth/model migration"
-    )
-)]
 #[derive(Deserialize)]
 struct RawModel {
     slug: String,
@@ -95,13 +74,6 @@ struct RawModel {
 
 /// Filter `GET /v1/models` keeping only items with `visibility == "list"` and
 /// `supported_in_api != false` in server order.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "WIP model listing parser preserved during OAuth/model migration"
-    )
-)]
 pub fn parse_listed_models(json_text: &str) -> Result<Vec<SiwcModelOption>, ModelError> {
     let env: ModelsEnvelope = serde_json::from_str(json_text)
         .map_err(|e| ModelError::Protocol(format!("Invalid models response: {e}")))?;
@@ -338,18 +310,10 @@ impl SiwcResponsesClient {
         }
     }
 
-    #[expect(
-        dead_code,
-        reason = "WIP client constructor preserved during OAuth/model migration"
-    )]
     pub fn production(auth: std::sync::Arc<SiwcAuthManager>) -> Self {
         Self::new(DEFAULT_API_BASE_URL, auth)
     }
 
-    #[expect(
-        dead_code,
-        reason = "WIP model listing request preserved during OAuth/model migration"
-    )]
     pub async fn list_models(&self) -> Result<Vec<SiwcModelOption>, ModelError> {
         let mut refreshed = false;
         loop {
