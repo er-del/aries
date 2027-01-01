@@ -23,6 +23,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 resvg = { version = "0.49.0", default-features = false }
 ring = "0.17"
 rmp-serde = "1"
+sherpa-onnx = "=2.0.4"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1"

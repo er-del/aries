@@ -1,5 +1,6 @@
 mod eot;
 mod keyword;
+pub mod local_sherpa;
 mod openai;
 
 pub use eot::with_eot;
@@ -127,6 +128,9 @@ pub(super) fn bind(
     let speech: Arc<dyn Speech> = match profile.adapter.as_str() {
         "disabled" => return Ok(Arc::new(Disabled)),
         "passthrough" => Arc::new(Passthrough),
+        "local-stt" | "sherpa-local" | "sherpa-onnx" => {
+            Arc::new(local_sherpa::LocalSherpaSpeech::new(profile)?)
+        }
         "gemini-live" => {
             Arc::new(super::brain::gemini_live::Live::new(profile, api_key)?.routed(billing, false))
         }
@@ -147,6 +151,14 @@ pub(super) fn bind(
                 ));
             }
             Arc::new(openai::Transcriber::new(profile, api_key, billing)?)
+        }
+        "gemini-stt" | "gemini-transcribe" | "gemini-transcription" => {
+            if transcription_language(&billing).is_some_and(|tag| !valid_language_tag(tag)) {
+                return Err(ModelError::Config(
+                    "Invalid transcription language tag".into(),
+                ));
+            }
+            Arc::new(openai::Transcriber::new_gemini(profile, api_key, billing)?)
         }
         _ => return Err(ModelError::Config("Unknown speech adapter".into())),
     };

@@ -30,6 +30,7 @@ pub enum EnginePresetId {
     LegacyVlx,
     Dexter,
     Aggregate,
+    LocalStt,
     Custom,
 }
 
@@ -47,7 +48,12 @@ impl EnginePresetId {
             "anthropic" => Self::Anthropic,
             "deepseek" | "deepseek-chat" => Self::DeepSeek,
             "cerebras" => Self::Cerebras,
-            "gemini" | "gemini-live" | "gemini-http" => Self::Gemini,
+            "gemini"
+            | "gemini-live"
+            | "gemini-http"
+            | "gemini-stt"
+            | "gemini-transcribe"
+            | "gemini-transcription" => Self::Gemini,
             "qwen" | "qwen-omni-realtime" => Self::Qwen,
             "ollama" => Self::Ollama,
             "vllm" => Self::Vllm,
@@ -61,6 +67,7 @@ impl EnginePresetId {
             "vlx" | "os_then_vlx" | "systemone" => Self::LegacyVlx,
             "dexter" | "vla-msgpack" => Self::Dexter,
             "aggregate" => Self::Aggregate,
+            "local-stt" | "sherpa-local" | "sherpa-onnx" => Self::LocalStt,
             _ => Self::Custom,
         }
     }
@@ -86,6 +93,7 @@ impl EnginePresetId {
             Self::LegacyVlx => "vlx",
             Self::Dexter => "dexter",
             Self::Aggregate => "aggregate",
+            Self::LocalStt => "local-stt",
             Self::Custom => "custom",
         }
     }
@@ -103,6 +111,7 @@ impl EnginePresetId {
                 | Self::LlamaCpp
                 | Self::LegacyVlx
                 | Self::Dexter
+                | Self::LocalStt
         )
     }
 }
@@ -116,6 +125,7 @@ pub enum WireProtocol {
     OpenAiRealtime,
     OpenAiDecisions,
     OpenAiTranscribe,
+    LocalSherpa,
     AnthropicMessages,
     GeminiHttp,
     GeminiDecisions,
@@ -147,6 +157,7 @@ impl WireProtocol {
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
                 Some(Self::OpenAiTranscribe)
             }
+            "local-stt" | "sherpa-local" | "sherpa-onnx" => Some(Self::LocalSherpa),
             "anthropic" | "anthropic-messages" => Some(Self::AnthropicMessages),
             "gemini-http" => Some(Self::GeminiHttp),
             "gemini-decision" | "gemini-decisions" => Some(Self::GeminiDecisions),
@@ -170,6 +181,7 @@ impl WireProtocol {
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
             Self::OpenAiTranscribe => "openai-transcribe",
+            Self::LocalSherpa => "local-stt",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiHttp => "gemini-http",
             Self::GeminiDecisions => "gemini-decisions",
@@ -192,6 +204,7 @@ impl WireProtocol {
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
             Self::OpenAiTranscribe => "openai-transcribe",
+            Self::LocalSherpa => "local-stt",
             Self::AnthropicMessages => "anthropic",
             Self::GeminiHttp => "gemini-http",
             Self::GeminiDecisions => "gemini-decisions",
@@ -476,6 +489,7 @@ impl Catalog {
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
                 WireProtocol::OpenAiTranscribe
             }
+            "local-stt" | "sherpa-local" | "sherpa-onnx" => WireProtocol::LocalSherpa,
             "anthropic" => WireProtocol::AnthropicMessages,
             "deepseek" | "deepseek-chat" => WireProtocol::OpenAiChat,
             "gemini" => {
@@ -490,7 +504,10 @@ impl Catalog {
                     WireProtocol::GeminiLive
                 }
             }
-            "gemini-http" => WireProtocol::GeminiHttp,
+            "gemini-http"
+            | "gemini-stt"
+            | "gemini-transcribe"
+            | "gemini-transcription" => WireProtocol::GeminiHttp,
             "gemini-decision" | "gemini-decisions" => WireProtocol::GeminiDecisions,
             "gemini-live" => WireProtocol::GeminiLive,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
@@ -581,7 +598,9 @@ impl Catalog {
                 | WireProtocol::LegacyVlx => {
                     matches!(role, CapabilityRole::Decide | CapabilityRole::Verify)
                 }
-                WireProtocol::OpenAiTranscribe => role == CapabilityRole::Speech,
+                WireProtocol::OpenAiTranscribe | WireProtocol::LocalSherpa => {
+                    role == CapabilityRole::Speech
+                }
                 WireProtocol::GeminiLive => {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
@@ -606,6 +625,14 @@ impl Catalog {
             CapabilityRole::Speech => {
                 matches!(
                     kind,
+                    "local-stt"
+                        | "sherpa-local"
+                        | "sherpa-onnx"
+                        | "gemini-stt"
+                        | "gemini-transcribe"
+                        | "gemini-transcription"
+                ) || (matches!(
+                    kind,
                     "gemini"
                         | "gemini-live"
                         | "openai-realtime"
@@ -620,7 +647,7 @@ impl Catalog {
                         | "strata"
                         | "seppia"
                         | "aggregate"
-                ) && protocol != WireProtocol::GeminiHttp
+                ) && protocol != WireProtocol::GeminiHttp)
             }
             CapabilityRole::Brain => matches!(
                 kind,
@@ -774,6 +801,7 @@ impl Catalog {
                     | WireProtocol::GeminiHttp
                     | WireProtocol::OllamaChat
                     | WireProtocol::OpenAiTranscribe
+                    | WireProtocol::LocalSherpa
                     | WireProtocol::OpenAiRealtime
                     | WireProtocol::OpenAiDecisions
                     | WireProtocol::GeminiDecisions
@@ -890,6 +918,7 @@ pub(crate) fn resolve_endpoint(
         (_, WireProtocol::VlaMsgpack) => Some("ws://127.0.0.1:8765/ws"),
         (_, WireProtocol::OpenAiRealtime) => Some("wss://api.openai.com/v1/realtime"),
         (_, WireProtocol::CodexOAuth) => Some("https://chatgpt.com/backend-api/codex"),
+        (_, WireProtocol::LocalSherpa) => Some("http://127.0.0.1"),
         (
             EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat,
             WireProtocol::OpenAiChat
@@ -1045,7 +1074,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             prompt_caching: true,
             thinking_toggle: false,
         },
-        WireProtocol::OpenAiTranscribe => Capabilities {
+        WireProtocol::OpenAiTranscribe | WireProtocol::LocalSherpa => Capabilities {
             speech_input: true,
             ..Capabilities::default()
         },

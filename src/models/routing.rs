@@ -163,9 +163,13 @@ impl ProfileConfig {
         }
         Some(match self.adapter.as_str() {
             "deepseek-chat" => "DEEPSEEK_API_KEY",
-            "gemini-live" | "gemini-http" | "gemini-decision" | "gemini-decisions" => {
-                "GEMINI_API_KEY"
-            }
+            "gemini-live"
+            | "gemini-http"
+            | "gemini-decision"
+            | "gemini-decisions"
+            | "gemini-stt"
+            | "gemini-transcribe"
+            | "gemini-transcription" => "GEMINI_API_KEY",
             "jev" | "typesafe" => "TYPESAFE_API_KEY",
             "qwen-omni-realtime" => "DASHSCOPE_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
@@ -205,7 +209,10 @@ impl ProfileConfig {
                 }
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
-                "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-http"
+                | "gemini-stt"
+                | "gemini-transcribe"
+                | "gemini-transcription" => Some("https://generativelanguage.googleapis.com"),
                 "gemini-decision" | "gemini-decisions" => {
                     Some("https://generativelanguage.googleapis.com/v1beta")
                 }
@@ -321,6 +328,74 @@ pub async fn endpoint_reachable(url: &Url) -> bool {
         .await,
         Ok(Ok(_))
     )
+}
+
+fn speech_unreachable_error(endpoint: &str) -> ModelError {
+    if speech::is_loopback_endpoint(endpoint) {
+        ModelError::Unavailable(format!(
+            "Local speech server is not reachable at {endpoint}. Start a local speech-to-text server on that address, set ARIES_LOCAL_STT_URL to a running loopback server, or turn off 'Voice stays on this PC'."
+        ))
+    } else {
+        ModelError::Unavailable(format!(
+            "Speech endpoint is not reachable at {endpoint}. Check your network connection or choose another model."
+        ))
+    }
+}
+
+fn active_speech_endpoint(app: &crate::config::AppConfig) -> Result<Option<String>, ModelError> {
+    let plan = super::RoutePlan::resolve(app, &super::Catalog::builtin())?;
+    let SpeechPlan::Remote(route) = plan.speech else {
+        return Ok(None);
+    };
+    if route.protocol == WireProtocol::LocalSherpa {
+        return Ok(None);
+    }
+    Ok(Some(route.endpoint.0))
+}
+
+/// Check that the active speech route accepts TCP connections before speech is bound.
+/// Disabled/passthrough speech needs no check. Errors name the unreachable endpoint
+/// and the remedy without exposing credentials.
+pub async fn preflight_speech_endpoint(app: &crate::config::AppConfig) -> Result<(), ModelError> {
+    let Some(raw) = active_speech_endpoint(app)? else {
+        return Ok(());
+    };
+    let url = Url::parse(&raw)
+        .map_err(|_| ModelError::Config(format!("Invalid speech endpoint: {raw}")))?;
+    if endpoint_reachable(&url).await {
+        Ok(())
+    } else {
+        Err(speech_unreachable_error(&raw))
+    }
+}
+
+/// Fail fast for loopback speech endpoints when only a synchronous check is available.
+/// Hosted endpoints are checked by [`preflight_speech_endpoint`] before UI binding.
+pub fn preflight_local_speech_endpoint(app: &crate::config::AppConfig) -> Result<(), ModelError> {
+    let Some(raw) = active_speech_endpoint(app)? else {
+        return Ok(());
+    };
+    if !speech::is_loopback_endpoint(&raw) {
+        return Ok(());
+    }
+    let url = Url::parse(&raw)
+        .map_err(|_| ModelError::Config(format!("Invalid speech endpoint: {raw}")))?;
+    let addrs = url
+        .socket_addrs(|| {
+            Some(match url.scheme() {
+                "https" => 443,
+                _ => 80,
+            })
+        })
+        .map_err(|_| speech_unreachable_error(&raw))?;
+    let reachable = addrs
+        .iter()
+        .any(|addr| std::net::TcpStream::connect_timeout(addr, Duration::from_millis(500)).is_ok());
+    if reachable {
+        Ok(())
+    } else {
+        Err(speech_unreachable_error(&raw))
+    }
 }
 
 fn resolve_key(name: &str, profile: &ProfileConfig) -> Result<Option<SecretValue>, ModelError> {
@@ -739,7 +814,14 @@ fn assemble_bundle(
     visual_verification: bool,
     blocks: bool,
 ) -> Result<ModelBundle, ModelError> {
-    let speech_profile = speech_route.for_role("openai-transcribe")?;
+    let speech_profile = if matches!(
+        speech_route.profile.adapter.as_str(),
+        "local-stt" | "sherpa-local" | "sherpa-onnx"
+    ) {
+        speech_route.for_role("local-stt")?
+    } else {
+        speech_route.for_role("openai-transcribe")?
+    };
     let brain_profile = brain_route.for_role("openai-compat")?;
     let motor_profile = motor_route.for_role("openai-grounding")?;
     let motor_mode = match motor_profile.adapter.as_str() {
@@ -818,12 +900,11 @@ fn assemble_bundle(
             motor_mode,
             blocks,
         )?,
-        Some(WireProtocol::CodexOAuth) => {
-            let model = brain_profile
-                .model_id()
-                .ok_or_else(|| ModelError::Config("CodexOAuth requires a model".into()))?;
-            Arc::new(brain::codex_responses::CodexOAuthBrain::production(model))
-        }
+        Some(WireProtocol::CodexOAuth) => brain_route.http_brain(
+            brain::codex_responses::CodexOAuthCodec::wire(&brain_profile)?,
+            motor_mode,
+            blocks,
+        )?,
         Some(WireProtocol::ChatGptSiwc) => {
             let model = brain_profile
                 .model_id()
@@ -1203,5 +1284,51 @@ mod tests {
         selected.key = Some(SecretValue::new("hidden"));
         assert_eq!(selected.key(), Some("hidden"));
         assert_eq!(format!("{:?}", selected.key), "Some([REDACTED])");
+    }
+
+    fn speech_config(endpoint: &str) -> crate::config::AppConfig {
+        crate::config::AppConfig::from_toml_str(&format!(
+            r#"
+            version = 1
+            [routing]
+            speech = "local_stt"
+            [providers.local_stt]
+            kind = "openai-stt"
+            model = "whisper-1"
+            endpoint = "{endpoint}"
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn preflight_speech_endpoint_rejects_unreachable_loopback_and_accepts_listening_one() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = dead.local_addr().unwrap();
+        drop(dead);
+        let endpoint = format!("http://{addr}/v1");
+        let err = preflight_speech_endpoint(&speech_config(&endpoint))
+            .await
+            .unwrap_err();
+        let ModelError::Unavailable(msg) = err else {
+            panic!("expected Unavailable speech preflight error");
+        };
+        assert!(msg.contains(&endpoint), "{msg}");
+        assert!(msg.contains("ARIES_LOCAL_STT_URL"), "{msg}");
+        assert!(msg.contains("Voice stays on this PC"), "{msg}");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        preflight_speech_endpoint(&speech_config(&format!("http://{addr}/v1")))
+            .await
+            .unwrap();
+        accept.abort();
+
+        // Disabled speech needs no preflight.
+        let disabled = crate::config::AppConfig::from_toml_str("version = 1").unwrap();
+        preflight_speech_endpoint(&disabled).await.unwrap();
     }
 }
