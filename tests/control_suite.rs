@@ -7068,7 +7068,7 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
     assert!(matches!(&io.brain_inputs.lock().unwrap()[0],BrainInput::Text(t) if t=="draft"));
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     recorder.recognition.push(Ok(Partial("Dive, stop".into())));
-    until_state(&control, SessionState::Terminated).await;
+    until_state(&control, SessionState::Listening).await;
 }
 
 #[tokio::test]

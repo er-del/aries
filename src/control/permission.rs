@@ -1239,7 +1239,7 @@ pub fn classify_update_risk(
     // query labels can be destructive in any language. Ordinary vision point/node
     // clicks proceed in Preview/Ask mode once risky text, password-field, and
     // own-window checks have already passed.
-    let click_risk = match update {
+    match update {
         Update::Ready(Action::Click { target, .. }) => match target {
             super::Target::Query(label) if !is_known_safe_click_label(label) => {
                 Some(RiskCategory::UnclassifiedAction)
@@ -1250,8 +1250,7 @@ pub fn classify_update_risk(
             (!is_known_safe_click_label(target)).then_some(RiskCategory::UnclassifiedAction)
         }
         _ => None,
-    };
-    click_risk
+    }
 }
 
 /// The single authoritative permission gate evaluated before every action from

@@ -120,10 +120,19 @@ impl GeminiLive {
             .into_iter()
             .map(|text| json!({"text":text}))
             .collect();
-        // Only a session that can act has a task to interrupt.
+        // Only a session that can act has a task to interrupt. Fold these rules
+        // into the first instruction part so the stable prefix stays one part
+        // and never shifts across rotations.
         if tools.as_ref().is_some_and(|list| !list.is_empty()) {
-            parts.push(json!({"text":INTERRUPTION_RULES}));
-            parts.push(json!({"text":"Aim clicks carefully at the exact visual center of the target control using normalized [0,1] coordinates (x from left edge 0.0 to right edge 1.0, y from top edge 0.0 to bottom edge 1.0). Autonomous workflow: (1) start with the single most useful action immediately; (2) prefer OS keyboard shortcuts (Ctrl+L address bar, Ctrl+T new tab, Alt+Tab switch app, Ctrl+C/V, Tab, Enter) over hunting tiny icons; (3) after opening an app, loading a page, or opening a dialog, end the turn so you get a fresh screenshot before acting again; (4) verify from the fresh screenshot that the intended element reacted — if a click missed slightly or a step failed, shift coordinates or try a different route instead of repeating the same step; (5) dismiss harmless cookie/consent pop-ups cleanly; (6) finish with a brief plain summary only once the goal is visibly complete, or clearly state what is blocking you."}));
+            let rules = format!(
+                "{INTERRUPTION_RULES}\nAim clicks carefully at the exact visual center of the target control using normalized [0,1] coordinates (x from left edge 0.0 to right edge 1.0, y from top edge 0.0 to bottom edge 1.0). Autonomous workflow: (1) start with the single most useful action immediately; (2) prefer OS keyboard shortcuts (Ctrl+L address bar, Ctrl+T new tab, Alt+Tab switch app, Ctrl+C/V, Tab, Enter) over hunting tiny icons; (3) after opening an app, loading a page, or opening a dialog, end the turn so you get a fresh screenshot before acting again; (4) verify from the fresh screenshot that the intended element reacted — if a click missed slightly or a step failed, shift coordinates or try a different route instead of repeating the same step; (5) dismiss harmless cookie/consent pop-ups cleanly; (6) finish with a brief plain summary only once the goal is visibly complete, or clearly state what is blocking you."
+            );
+            if let Some(first) = parts.first_mut() {
+                let base = first["text"].as_str().unwrap_or_default().to_owned();
+                first["text"] = json!(format!("{base}\n{rules}"));
+            } else {
+                parts.push(json!({"text": rules}));
+            }
         }
         if !parts.is_empty() {
             setup["systemInstruction"] = json!({"parts":parts});

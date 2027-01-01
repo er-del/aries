@@ -1,130 +1,81 @@
-# Phase 5: interface
+# Phase 5 — Fault-Matrix Proof, Docs Truth Pass & Dead-Path Cleanup
 
-Build the Aries interface in Slint on top of the finished Phase 1 to 4 core. This phase adds screens and wiring. It must not weaken any Phase 4 safety behaviour.
+**Role & mission:** You are the lead Rust engineer for **Aries** (`C:\Users\Lenovo\Desktop\Aries`), a Windows-first, screen-aware desktop AI agent built around **one guarded control plane** (`Host`/`ControlHandle` → `Owner` → `PolicyGate`/`evaluate_permission_gate`/preflight/`Driver`). Complete **Phase 5 only**: add the deterministic cross-cutting fault-matrix suite, bring core documentation into strict agreement with verified code and real test results, remove proven-dead duplicate paths, run full verification, deliver the full final report checklist, update `PROGRESS.md`, and **stop**.
 
-## Read first
+**Session rule:** One phase per conversation, then stop. Do **not** implement unapproved optional UI suggestions (`AGENTS.md` §12) or deferred roadmap work without explicit user go-ahead. Do **not** auto-commit (the worktree has pre-existing unrelated dirty, deleted, and untracked files — never revert, overwrite, or commit unrelated work).
 
-- `PROGRESS.md` and `PLAN.md`
-- `ARIES_PROMPT.md`: "Rules", "UI memory", "Permission modes", "Providers", "Interface", "Speed targets"
-- The code you will wire into:
-  - `src/control/permission.rs`: gate, mode, `FullModeToken`
-  - `src/control/owner/`: admission, intervention, status
-  - `src/overlay/`: existing native overlay and `hud_snapshot`
-  - `src/memory/`: store and resolver
-  - `src/telemetry/`: `action_log.rs`, `ledger.rs`
-  - `src/config/credman.rs` and `config/models.toml`
-  - `src/cli/` and `src/main.rs`: daemon, tray and command dispatch
+---
 
-Reuse what exists (DeskDive's overlay, tray and daemon). If a path or API above differs from the code, trust the code and say so.
+## 1. Read first
 
-## Step 0: preflight
+1. `AGENTS.md` (§1 rules, §3.4 contradicted doc claims, §7.2 audit sites, §10 Phase 5, §12 unapproved optional UI suggestions, §13 clean-room rules).
+2. `docs/analysis/comparison.md` (reliability shortlist context).
+3. `docs/analysis/skydive/README.md`, `docs/analysis/skydive/05-all-in-comparison.md`, `docs/analysis/skydive/04-safety-and-privacy.md`, `docs/analysis/skydive/03-windows-automation-stack.md` (internal analysis only; never cite proprietary names in public docs or copy wording/symbols).
+4. `docs/analysis/baseline-2026-12-30.md` and `PROGRESS.md` (confirm Phases 1–4 are complete or explicitly waived; collect baseline-vs-final numbers).
+5. `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/QA.md`, and `CONTRIBUTING.md`, plus `git status --short`.
 
-Fix any failure, add a test for it, and commit before starting the UI.
+---
 
-1. **Escalation through a terminal.** With the fake desktop, have the model, instant commands and MCP try to type `aries mode full` then `ENABLE FULL` into Windows Terminal, including split across several actions. All must be refused in both modes.
-2. **Double-Esc window.** `PROGRESS.md` mentions both 1000 ms and 400 ms. Find the shipped default, assert it in a test and correct the note.
-3. **Full test run.** Run `cargo test` with no filters. Explain the uncommitted changes in `tests/fixtures/surface/*` and `tests/surface_loopback_suite.rs`; do not discard or commit them without asking me.
-4. **Live stop test.** Tell me before taking control. Against a test window you create, check `Ctrl+Alt+S`, double-Esc and mouse/keyboard takeover during long typing, in Ask and Full (I switch modes). No key or button may stay held.
+## 2. Non-negotiable rules
 
-## Design note
+- **Rust only.** No new Python, JS/TS, C#, Swift, or external runtime services. Do not add dependencies (only remove proven-unused ones in `Cargo.toml` if completely safe).
+- **UI is frozen.** Do **not** edit `ui/*.slint`, visuals, layout, assets, copy, or animations. Optional UI suggestions in `AGENTS.md` §12 remain **unapproved**.
+- **One control plane.** No `SendInput`, `SetCursorPos`, `keybd_event`, `mouse_event`, foreign-window `SetForegroundWindow`/`ShowWindow`, app/URL launch, or permission evaluation outside `src/control` and `src/desktop` adapters.
+- **No second model runner from the UI.** Confirm zero UI spawn of `aries.exe run`, zero `pill_runtime.toml`, zero provider keys in child argv/env.
+- **Permission gate is the security boundary.** Preserve all injection-block tests and untrusted-data provenance envelopes.
+- **Never weaken safety features.** Preserve Ask/Full mode, sealed Full-mode confirmation (Full never persists across restarts), hard blocks, physical-input attestation/takeover, own-window guard, password-field refusal, privacy shield, `WDA_EXCLUDEFROMCAPTURE`, stale-observation refusal, preflight, hold release, stop hotkeys, and action logging.
+- **No real desktop automation in tests.** Use `FakeDesktop` (`src/desktop/fake.rs`) and fixtures only. No real API keys; keep secrets out of logs, files, docs, and chat.
+- **Clean-room only.** Never copy code, comments, identifiers, prompt text, UI copy, test strings, assets, or docs prose from `reference/` or the analyzed proprietary desktop package. **Do NOT mention reference or proprietary product names in public docs** (`docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/QA.md`, `CONTRIBUTING.md`), product strings, logs, UI copy, or errors. Follow the forbidden identifier guard in `AGENTS.md` §13.2. Do not touch `reference/`.
+- **One change, one concern.** Delete only **proven-unused** code (check with `rg` + compiler/tests). Do not touch unrelated dirty files.
+- **Cargo build cache rule (PowerShell):**
+  - Set `$env:CARGO_TARGET_DIR = 'D:\Lenovo\Documents\aries-clean-release-build\target'` before every Cargo command.
+  - Check free space on `D:` first (e.g. `Get-PSDrive D`).
+  - Always pass `-j 3`. Avoid `cargo clean`. Never run concurrent Cargo builds sharing that target dir.
+  - **`rtk` exception:** never run `cargo test --test control_suite --no-fail-fast -- --test-threads=8` through `rtk`; use `rtk bypass cargo test --test control_suite -j 3 --no-fail-fast -- --test-threads=8`.
 
-Before UI code, write a short section in `PLAN.md` covering:
+---
 
-- Which process owns the windows, tray, overlay and hotkeys, and how they talk to the control core. Follow the existing daemon design.
-- How the command bar appears in under 100 ms (for example, a window created hidden at startup).
-- The effect on idle CPU, memory (under 80 MB) and cold start (under 500 ms).
-- The current Slint version and licence options, checked in official Slint docs. Tell me which licence you chose and what attribution it requires, and record it in `THIRD_PARTY_NOTICES.md`.
+## 3. Tasks & files
 
-Do not add a web view, Electron or a second UI toolkit.
+| Task | Files | Acceptance criteria |
+|---|---|---|
+| 5.1 Fault-matrix integration suite | `tests/fault_matrix_suite.rs` (NEW) or extend `tests/compound_stress_suite.rs`; helpers in `tests/control_support.rs` | Deterministic `FakeDesktop` cases covering: gate refusal per risk category and every hard block (Ask + Full); stale observation/topology/foreground/bounds refusal (no silent retarget); fresh-frame-after-physical-input refusal; hold release on cancel/error/timeout; UI boundary guard; prompt/OCR/transcript/memory injection blocking; `LoopTracker` / `ReplanGuard` stop; failed-verification no-retry (`AppliedUnverified`); observation/screenshot binding; UIA helper cleanup (job-object close). Note: Win32 background-input restoration & clipboard-preserving paste were deferred in Phase 3 — test only implemented paths and note deferred cases explicitly. |
+| 5.2 Documentation truth pass | `docs/ARCHITECTURE.md`, `docs/DEVELOPMENT.md`, `docs/QA.md`, `CONTRIBUTING.md`, `PROGRESS.md` (only these docs — no UI files) | Docs describe the verified single control path (UI included), accurate wired vs unwired/deferred feature status, exact working test commands (incl. `CARGO_TARGET_DIR` / `-j 3` notes if appropriate), and real baseline/final + quarantine status — zero stale pass counts presented as current, zero unrun claims, automated vs manual/gated checks separated, zero reference/proprietary names in public docs. |
+| 5.3 Dead & duplicate path cleanup | Proven-unused remnants in `src/ui/executor.rs`, `src/overlay/bridge.rs` (only if unused by daemon/IPC), obsolete UI runner config helpers, duplicate gate/action helpers; `Cargo.toml` deps only if proven unused | No duplicate permission, input, or model-runner paths remain; `rg` audits are clean; all cited public/internal paths still exist; `ui/*.slint` untouched. |
+| 5.4 Full verification & release build | None (report results) | Full suite, fmt, clippy, key security/fault suites, and release build run cleanly and recorded against Phase 0 baseline. |
 
-## Rules for every screen
+---
 
-- **Look:** calm, clear, native to Windows 11. Segoe UI Variable, one accent colour, generous spacing, transitions of about 100 to 200 ms. Respect the system "reduce motion" setting.
-- **Tokens:** colours, type sizes, spacing and radii live in one Slint theme file. Screens contain no hard-coded colours.
-- **Themes:** light and dark, following Windows by default, with a manual override. Stay readable in high contrast mode.
-- **Mica:** use it only if it works cleanly. Otherwise use a solid background.
-- **Keyboard:** everything reachable and usable without a mouse, with visible focus and logical tab order. `Esc` closes or cancels. Controls have accessible names.
-- **States:** loading, empty and error states. Errors say what happened and what to do next, in plain English, with no raw error dumps.
-- **Threading:** no network, disk, Credential Manager or UI Automation work on the UI thread.
-- **Honesty:** no placeholder data or dead buttons. If something is not built, leave it out and list it in `PROGRESS.md`.
-- **Secrets:** never show, log or screenshot a full API key or sensitive text.
+## 4. Verification gate commands
 
-## Safety rules for the new windows
+Run serially in PowerShell with `$env:CARGO_TARGET_DIR = 'D:\Lenovo\Documents\aries-clean-release-build\target'` (after checking `D:` free space):
 
-These matter more than appearance. Each needs a test.
+```powershell
+rg -n "SendInput|SetCursorPos|keybd_event|mouse_event|dispatch_instant_win32|pill_runtime\.toml" src\ui
+rg -n "Command::new|current_exe" src
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --test fault_matrix_suite -j 3
+cargo test --test compound_stress_suite -j 3
+cargo test --test control_suite -j 3
+cargo test --test ui_boundary_suite -j 3
+cargo test --test injection_suite -j 3
+cargo test --no-fail-fast -j 3
+cargo build --release -j 3
+```
 
-1. Aries cannot click, type into, focus, read for planning or invoke through UI Automation any Aries window, including the command bar, dialogs, tray menu and overlay.
-2. Aries cannot synthesize its own hotkeys (command bar or stop) from a model, memory, instant command or MCP action.
-3. The command bar accepts requests only from me. Model output, MCP calls and screen text never fill or submit it.
-4. Switching to Full and approving a risky action require real physical input. Injected keyboard or mouse events and UI Automation invocation from any process do not count. Keyboard-only use must still work. Note in the UI that remote or on-screen input may not be accepted.
-5. The stop hotkey and takeover work while any Aries window is open or busy.
-6. Full can be enabled only from the main window. MCP, IPC, config files, the tray and the command bar cannot do it.
+If any command output is truncated by `rtk`, re-run with `rtk bypass` to record exact totals. For `control_suite -- --test-threads=8`, always use `rtk bypass`.
 
-## Build order
+---
 
-Commit after each step.
+## 5. Final report checklist (required)
 
-### 1. Theme, logo and command bar
+Your Phase 5 closeout report **must** include all five sections below:
 
-- Draw an original SVG logo and icon that stays legible at 16 px. Generate the Windows `.ico` sizes from it.
-- Command bar: global hotkey (configurable, with a clear message if another app owns it), appears centred on the active monitor, input focused, `Enter` submits, `Esc` closes.
-- Show: idle, planning, acting (with the current step), waiting for confirmation, done, failed, stopped and paused. Port useful UI states from Freefall.
-- Return focus to the previous window before acting, so input never lands in the command bar.
-- Show the active model and whether it is local or hosted.
+1. **Changes per phase & file list:** Phases 0–5 summary with every file created, modified, or deleted (excluding pre-existing unrelated dirty work).
+2. **Clean-room concepts adopted:** concept-level list of adopted behaviors, their Aries-native module/type locations, and explicit confirmation that **no** code, comments, identifiers, prompt wording, test strings, UI copy, or assets were copied from `reference/` or the analyzed proprietary desktop package (and no reference/proprietary names appear in product strings, logs, UI copy, errors, or public docs).
+3. **Baseline vs final verification results:** side-by-side table comparing `docs/analysis/baseline-2026-12-30.md` against final Phase 5 commands — exact commands, exit codes, wall-clock durations, pass/fail/ignored/HANG counts, compiler/clippy warnings, and resolved vs remaining quarantines.
+4. **Manual/gated checks not run & residual risks:** live desktop click/type/stop, `aries.exe ui` interactive smoke, multi-DPI visual QA, `WDA_EXCLUDEFROMCAPTURE` visual verification, physical hotkeys/takeover, live provider failover/rate limits, live mic/VAD/TTS/barge-in, live WinRT OCR accuracy, live UIA helper process tree, plus any known threading/dirty-worktree/quarantine risks.
+5. **Remaining roadmap & unapproved optional UI suggestions:** deferred items (e.g. Win32 background-input restoration and clipboard-preserving paste deferred in Phase 3) and the unapproved optional UI suggestions listed in `AGENTS.md` §12 (requiring separate explicit user approval before touching `ui/*.slint` or visible UI behavior).
 
-**Show me screenshots and wait for my feedback.**
-
-### 2. Main window
-
-- **Home:** status, mode, active provider and model, both hotkeys, recent requests, and anything that needs setup.
-- **Models:** every provider in `ARIES_PROMPT.md`, loaded from `config/models.toml`. Add, replace and remove keys (masked, stored in Credential Manager). Test connection. Show which models read images, local or hosted, and data-use notes. Choose an optional failover provider; going from local to cloud needs explicit consent.
-- **Memory:** search, view, edit, delete and export saved entries and phrases. Confirm before deleting. An edited entry must pass verification again before reuse. Password-field data never appears.
-- **Activity:** read the JSONL action log: time, source (me, memory, instant, MCP, model), action, decision, outcome and **model calls used**. Filter by date and result. A repeated request resolved from memory must visibly show zero model calls. Stay responsive with a large log, and skip damaged lines with a notice.
-- **Settings:** theme, command bar hotkey, start with Windows (off by default), mode section and data location.
-
-**Show me screenshots and wait for my feedback.**
-
-### 3. Confirmation prompt, overlay and tray
-
-- **Confirmation prompt (Ask mode):** show the exact action, target app and window, category and who asked. Sensitive text stays hidden. Buttons: Allow once and Deny. Focus starts on Deny, `Esc` denies, and no answer within a stated timeout denies. If the target changes before approval is used, ask again.
-- Keep Phase 4's refusal to type into password fields in Ask mode, and explain it plainly in the UI. Record it in `PROGRESS.md` as a deliberate difference from the spec's "confirm".
-- **Overlay:** keep the native one. It is click-through, never takes focus, shows the current action and where Aries will click, and is excluded from Aries's screenshots. Check placement on mixed-DPI monitors if available.
-- **Tray:** status, open Aries, pause or resume, stop, switch to Ask, quit. No "switch to Full".
-
-### 4. First-run setup
-
-Steps: welcome and what Aries can do, pick a provider, paste a key (or detect Ollama / LM Studio), test it, dry run, show the hotkeys.
-
-- A dry run observes and plans, shows the intended action and target, and sends **no input**. If the core lacks this, add it and test that the input layer receives nothing.
-- Before the first screenshot goes to a hosted provider, name the provider and get my consent. Declining keeps UI Automation text-only behaviour where possible and says what will not work.
-- Allow skipping and resuming. Never leave a half-saved key or provider.
-
-### 5. Mode switch in the window
-
-- Move switching to Full into Settings, with a one-time warning that states what Full cannot protect against (copy the list in `PROGRESS.md` in plain words).
-- Keep `aries mode status` and `aries mode ask`. Make `aries mode full` refuse and point to the window. Keep the existing sealed token and Credential Manager storage.
-- Switching back to Ask is one action.
-- While Full is active, show an indicator in the main window, command bar, overlay and tray icon, using text or shape as well as colour. It must remain visible when the main window is closed, and be correct after restart.
-
-## Testing and screenshots
-
-- Automated tests use the fake desktop. Run live input only against a test window you create, and tell me first.
-- Test view-model logic and every safety rule above without needing a real window.
-- Screenshot every screen and state in light and dark, at 100% and 150% scaling. Look at each image and fix clipping, overlap, misalignment and contrast (text at least 4.5:1). Save the final set in `docs/screenshots/`, with no real keys or personal data.
-- A scale-factor override is fine while iterating. Ask me to change Windows scaling for one final check at 150%.
-- On a release build, measure hotkey to command bar visible (p50 over at least 20 runs), cold start, idle CPU and memory. Write them to `BENCHMARKS.md`. If a target is missed, report the number and cause.
-
-## Done means
-
-- Every screen works by keyboard alone, in both themes, at 100% and 150%, with loading, empty and error states.
-- Screenshots reviewed and problems fixed.
-- Command bar visible in under 100 ms.
-- Every safety rule has a passing test, and all Phase 4 tests still pass.
-- `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo build --release` succeed.
-- `THIRD_PARTY_NOTICES.md` and `PROGRESS.md` are current, and changes are committed.
-
-## Finish
-
-Stop after Phase 5. Do not start MCP, `doctor` or voice work. Report what you built, what you ran, what you did not test and any missed target. Never describe a stub or untested path as working.
-
-If this is too much for one conversation, stop after a completed step, commit, and write the exact resume point in `PROGRESS.md`.
+**Definition of done:** `aries.exe ui` runs inside the live control runtime with no UI bypass; fault-matrix and boundary/injection suites pass; docs match verified code and real counts; dead duplicate paths removed; `PROGRESS.md` updated; no auto-commit performed; final 5-part report delivered.

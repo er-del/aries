@@ -457,6 +457,7 @@ impl Owner {
                     .apply(SpeechTurnEvent::PreviewTranscript(text.clone()));
             }
             dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::Final(text)))) => {
+                wake_policy_for_transcript(&self.config, &mut self.turn_policy, text);
                 self.turn_policy
                     .apply(SpeechTurnEvent::CommittedTranscript(text.clone()));
             }
@@ -2521,5 +2522,88 @@ impl Owner {
             .await;
             (work, Completion::Annotated(reply, result, receipt))
         }));
+    }
+}
+
+/// The wake word is checked on the transcript, so address the turn policy at
+/// the same point the real wake path accepts an utterance.
+fn wake_policy_for_transcript(
+    config: &ControlConfig,
+    policy: &mut crate::audio::TurnPolicy,
+    text: &str,
+) {
+    use crate::audio::{SpeechTurnEvent, SpeechTurnState};
+    if config.wake_enabled
+        && policy.state() == SpeechTurnState::Idle
+        && dialogue::addressed(config, text).is_some()
+    {
+        policy.apply(SpeechTurnEvent::Wake);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wake_policy_for_transcript;
+    use crate::{
+        audio::{SpeechTurnAction, SpeechTurnEvent, SpeechTurnState, TurnPolicy, TurnPolicyConfig},
+        control::ControlConfig,
+    };
+
+    fn wake_config(wake_enabled: bool) -> ControlConfig {
+        ControlConfig {
+            wake_enabled,
+            wake_words: vec!["Dive".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn addressed_transcript_wakes_an_idle_policy_before_committing() {
+        let config = wake_config(true);
+        let mut policy = TurnPolicy::new(TurnPolicyConfig {
+            wake_required: true,
+        });
+
+        // An unaddressed final gets no wake, so it cannot commit.
+        wake_policy_for_transcript(&config, &mut policy, "Diver in the room");
+        assert_eq!(policy.state(), SpeechTurnState::Idle);
+        let actions = policy.apply(SpeechTurnEvent::CommittedTranscript(
+            "Diver in the room".into(),
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SpeechTurnAction::CommitUtterance(_)))
+        );
+
+        // An addressed final arms the policy and commits the utterance.
+        wake_policy_for_transcript(&config, &mut policy, "Dive, draft a reply");
+        assert_eq!(policy.state(), SpeechTurnState::Armed);
+        let actions = policy.apply(SpeechTurnEvent::CommittedTranscript(
+            "Dive, draft a reply".into(),
+        ));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SpeechTurnAction::CommitUtterance(u) if u.raw_redacted() == "Dive, draft a reply"
+        )));
+        assert_eq!(policy.state(), SpeechTurnState::Idle);
+    }
+
+    #[test]
+    fn wake_is_not_applied_when_disabled_or_already_listening() {
+        let mut policy = TurnPolicy::new(TurnPolicyConfig {
+            wake_required: true,
+        });
+        wake_policy_for_transcript(&wake_config(false), &mut policy, "Dive, draft");
+        assert_eq!(policy.state(), SpeechTurnState::Idle);
+
+        let config = wake_config(true);
+        let mut listening = TurnPolicy::new(TurnPolicyConfig {
+            wake_required: false,
+        });
+        listening.apply(SpeechTurnEvent::SpeechStarted);
+        assert_eq!(listening.state(), SpeechTurnState::Listening);
+        wake_policy_for_transcript(&config, &mut listening, "Dive, draft");
+        assert_eq!(listening.state(), SpeechTurnState::Listening);
     }
 }

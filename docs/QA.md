@@ -1,93 +1,92 @@
-# Aries — Feature Inventory & Live QA Report
+# Aries — Feature Inventory & QA Report
+
+> [!IMPORTANT]
+> **Status (Phase 0–5 automated verification complete, 2026-12-31):** `clippy --all-targets -- -D warnings` passed (**0 warnings**), `cargo build --release` passed (`40,942,592` bytes), and combined Phase 5 test totals are **`1,943 passed / 16 failed / 12 ignored`** across 44 targets (**`0` lib failures, `0` hangs**; down from Phase 0 baseline `1,821 passed / 25 failed / 12 ignored` in [analysis/baseline-2026-12-30.md](analysis/baseline-2026-12-30.md)). All 16 remaining failures are pre-existing baseline integration-suite failures across 7 suites (plus 1 quarantined hang: `decision_wire_suite::m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank`). Live desktop results from 2026-12-26 are archived in Section 4 below and are **historical only**.
+
+---
+
+## 1. Current Architecture & Implementation Summary
+
+- **Single guarded control plane (UI included):** `aries ui` starts the in-process control runtime (`LocalHost` + `UiOverlayBridge` in `src/host/`) **before** opening the Slint UI (`src/main.rs`). There is no child `aries.exe run` model runner from the UI, no `pill_runtime.toml`, and no UI-side Win32 input injection.
+- **Wired subsystems:** `ElementCache` (`src/desktop/semantic/cache.rs`), offline `WinRtOcr` (`src/desktop/semantic/ocr.rs`), `TargetBinding`-gated `background_click` / `background_scroll` / `background_set_value` (`src/desktop/driver.rs`, `src/desktop/win32.rs`), `verify_with_optional_event` / `verify_by_event` (`src/control/execution.rs`, hook-ready with `None` event source in `src/control/work.rs`), `ReplanGuard::check_before_action`, `LoopTracker`, `UntrustedText` envelopes across all 7 channels (`src/context/untrusted.rs`), pre-persistence redaction (`src/memory/session_journal.rs`, `src/memory/store.rs`, `src/privacy_shield.rs`), `FailoverBrain` / `ProviderHealthTracker`, `TurnPolicy` (`src/audio/turn_policy.rs`), redacted `PointerAccuracyRecord` (`src/models/motor/telemetry.rs`, `src/telemetry/ledger.rs`), and `GrantScope::{Observe, Actuate}` + `MAX_GRANT_TTL`.
+- **Deferred (Phase 3):** Win32 background-input restoration and clipboard-preserving paste.
+- **Tracked progress:** see [PROGRESS.md](../PROGRESS.md).
+
+---
+
+## 2. Automated Verification (`FakeDesktop` — No Real Desktop Input)
+
+All suites below use `FakeDesktop` and local fixtures only (no API keys, no real mouse or keyboard input). Run with `$env:CARGO_TARGET_DIR` pointing at the shared build cache (see [DEVELOPMENT.md](DEVELOPMENT.md)).
+
+| Suite / Check | Exact Command | Exit | Wall (s) | Current Status |
+| --- | --- | ---: | ---: | --- |
+| Format | `cargo fmt --all -- --check` | `1` | `12.34` | Pre-existing backlog across 126 files (`tests/fault_matrix_suite.rs` clean) |
+| Clippy (post-fix) | `cargo clippy --all-targets -j 3 -- -D warnings` | `0` | `94.38` | **PASS** — 0 warnings *(initial run: exit `0`, `112.68s`; rerun after fault-matrix fix: `5.81s`)* |
+| Library unit tests (post-fix, Step 13b) | `cargo test --lib -j 3` | `0` | `115.54` | **`852p / 0f / 5i`** *(all 7 `privacy_shield::tests::*` pass after `src/privacy_shield.rs:246-249` fix)* |
+| Fault matrix (Phase 5.1) | `cargo test --test fault_matrix_suite -j 3` | `0` | `13.42` | **`11p / 0f / 0i`** *(initial run: exit `101`, `9p / 2f`, `80.11s` — fixed)* |
+| Compound stress | `cargo test --test compound_stress_suite -j 3` | `0` | `67.18` | **`6p / 0f / 1i`** |
+| Control runtime | `cargo test --test control_suite -j 3` | `101` | `48.52` | **`208p / 2f / 0i`** *(improved from `4f` in Phase 0; 2 known baseline timeouts)* |
+| UI boundary guard | `cargo test --test ui_boundary_suite -j 3` | `0` | `22.82` | **`10p / 0f / 0i`** |
+| Prompt / UIA / OCR / memory / MCP injection (post-fix, Step 13c) | `cargo test --test injection_suite -j 3` | `0` | `82.65` | **`12p / 0f / 0i`** *(initial run: exit `0`, `21.22s`)* |
+| Full suite (Step 11a, `--no-fail-fast`) | `cargo test --no-fail-fast -j 3` | `101` | `664.00` | Step 11a: `1,942p / 17f / 12i` (44 targets, 8 failed, 0 hangs). **Combined with post-fix Step 13b (`852p / 0f / 5i`):** **`1,943p / 16f / 12i`** (7 failed integration suites, `0` lib failures, `0` hangs) |
+| Release build (post-fix, Step 13d) | `cargo build --release -j 3` | `0` | `735.67` | **PASS** — `release\aries.exe` = **`40,942,592` bytes** *(initial Step 11b: `482.52s`, `40,945,152` bytes)* |
+
+*Note: runs executed serially with direct `C:\Users\Lenovo\.cargo\bin\cargo.exe` (`-j 3`, `rtk` bypassed) and `CARGO_TARGET_DIR=D:\Lenovo\Documents\aries-clean-release-build\target` (`D:` 145.86 GB free). Targeted suites included in Step 11a (`surface_loopback_suite`: `103p/0f/1i`, improved from `6f -> 0f`; `models_brain_suite`: `111p/2f/0i`, improved from `3f -> 2f` with close-code privacy leak passing).*
+
+### Phase 5 vs. Phase 0 Baseline Comparison & Remaining 16 Failures
+
+- **Phase 0 baseline ([analysis/baseline-2026-12-30.md](analysis/baseline-2026-12-30.md)):** `1,821 passed / 25 failed / 12 ignored` (40 targets, 0 hangs after quarantining 1 test).
+- **Phase 5 combined (Step 11a + Step 13b):** **`1,943 passed / 16 failed / 12 ignored`** (44 targets, `0` lib failures, `0` hangs).
+  - Fixed vs. baseline: `surface_loopback_suite` (`6f -> 0f`), `control_suite` (`4f -> 2f`), `models_brain_suite` (`3f -> 2f`; `websocket_provider_close_code_is_reported_without_private_reason` now PASS).
+  - Regression caught and fixed in Phase 5: `privacy_shield::tests::redacts_inline_kv_secrets_and_preserves_benign_prose` (`src/privacy_shield.rs:863`, fixed at `:246-249`).
+- **Remaining 16 baseline failures (7 integration suites) + 1 quarantined hang:**
+  1. `tests/authority_suite.rs` (`40p / 2f / 0i`): `disabled_brain_rejects_prompts_without_a_turn_or_grant_loss` (`:951`), `external_turn_settles_ready_or_listening_and_records_monitor_local_geometry` (`:1254`).
+  2. `tests/brains_v04_suite.rs` (`6p / 2f / 0i`): `http_brain_resizes_to_the_default_or_explicit_edge_without_upscaling` (`:109`: `(1600, 900) != (1280, 720)`), `realtime_keeps_its_1024_default_and_caps_base64_even_with_an_override` (`:157`: `(1440, 810) != (1024, 576)`).
+  3. `tests/control_suite.rs` (`208p / 2f / 0i`): `each_physically_confirmed_brain_action_counts_once` (`:418`: timeout), `wake_filters_pcm_and_background_before_provisional_and_committed_commands` (`:408`: timeout).
+  4. `tests/decision_wire_suite.rs` (`16p / 1f / 1i`): `rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses` (`:268`: `Ambiguous motor target`); **quarantined hang (1):** `m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank` (`#[ignore]`).
+  5. `tests/issue1_gemini_suite.rs` (`39p / 6f / 0i`): `gemini_prefix_keeps_fixed_instructions_stable_across_direct_and_routed_rotations` (`:2293`), `idle_rotation_keeps_setup_for_usage_only_and_retries_after_new_work` (`:2884`), `live_local_eviction_reuses_the_socket_until_one_granted_go_away` (`:1712`), `live_commits_frame_then_drains_before_replacing_the_prefix` (`:1920`), `live_only_counts_consecutive_bad_calls_and_stops_before_the_third_correction` (`:42`: `ResetWithoutClosingHandshake`), `malformed_arguments_point_to_the_field_and_never_consume_a_sequence_number` (`:42`: `ResetWithoutClosingHandshake`).
+  6. `tests/models_brain_suite.rs` (`111p / 2f / 0i`): `deepseek_advances_scene_only_with_accepted_screens_and_sees_tool_result_screens` (`:2176`: `"high" != "auto"`), `openai_resizes_and_replaces_screens_including_post_tool_images` (`:815`: `"high" != "auto"`).
+  7. `tests/realtime_suite.rs` (`19p / 1f / 0i`): `image_is_a_conversation_item_without_pcm_and_microphone_keeps_its_rate_across_packets` (`:1077`: `(32, 24) != (16, 12)`).
+
+*(Note: `cargo test --lib` recreated `docs/screenshots/confirm/{confirm_dark,confirm_light,confirm_password_refused_light}.png` as a test side effect.)*
+
+---
+
+## 3. Manual / Gated Live Desktop & Provider Checks
+
+These checks **require explicit user consent** on a real Windows 11 desktop or live provider credentials and are **not** run in automated suites:
+
+| # | Check | What to Verify | Status |
+| --- | --- | --- | --- |
+| 1 | Live click / type / stop | Simple click, multi-line text entry, and immediate stop releasing held keys | **Needs manual test** |
+| 2 | `aries.exe ui` interactive smoke | Launch in-process control runtime + Orb / Pill / Panel / Main Window / Tray; verify zero child `aries.exe run` processes | **Needs manual test** |
+| 3 | Multi-DPI visual QA | Layout, hitboxes, and coordinate alignment across `100%`, `125%`, `150%`, `200%` scaling and multi-monitor edges | **Needs manual test** |
+| 4 | `WDA_EXCLUDEFROMCAPTURE` | Visual confirmation that Orb, Pill, Panel, and cursor overlay render over wallpaper and stay excluded from `BitBlt` captures | **Needs manual test** |
+| 5 | Physical hotkeys & takeover | `Alt+A`, `Alt+S`, `Ctrl+Alt+S`, `Alt+Space`, single `Esc` immediate terminate, `F8`, physical mouse/keyboard takeover, `Allow once`, and `Enable Full` attestation | **Needs manual test** |
+| 6 | Live provider failover & rate limits | Real provider requests (Gemini HTTP/Live, OpenAI SIWC OAuth, OpenRouter, Groq, NVIDIA NIM, local Ollama/LM Studio), cooldowns, and rate-limit errors | **Needs manual test** |
+| 7 | Live mic / VAD / TTS / barge-in | Real microphone capture, silence endpointing, speech playback, barge-in flush, and no execution of partial transcripts | **Needs manual test** |
+| 8 | Live `WinRtOcr` accuracy | Real Windows display text recognition across DPI/themes (offline, zero network) | **Needs manual test** |
+| 9 | Live UIA helper process tree | Helper spawns cleanly, stays contained in its Job Object, and exits cleanly with zero orphan processes on stop/crash | **Needs manual test** |
+
+---
+
+## 4. Historical Live QA Notes (2026-12-26 — Superseded)
 
 > [!NOTE]
-> **Update Notice (2026-12-29):** The body below documents the **2026-12-26 Phase 5 baseline**. Later work — Phase 5.4 (no auto-pause by default, open-app reuse), Phase 6 / 6.1 / 6.2 (12 MCP tools, confirmation pipe, universal cursor / action timer), Phase 7 voice (in progress), Benson UI port, Freefall-inspired main menu redesign, OpenAI SIWC (`chatgpt_siwc`), Privacy Shield (`src/privacy_shield.rs`), Provider Quota usage card (`src/ui/quota_vm.rs`), and autonomous `LoopTracker` / `repair_tool_args` (`src/control/autonomy.rs`) — is tracked in [PROGRESS.md](../PROGRESS.md) and includes **several items that have not yet been live-verified on a real desktop**, plus known legacy takeover/double-Esc test failures listed under `PROGRESS.md` → *Known Failing / Hanging Tests*.
+> Everything in this section records an **early historical snapshot (2026-12-26)** prior to the Phase 0–4 control-plane consolidation, `LocalHost`/`UiOverlayBridge` rewiring, single-`Esc` immediate termination, updated hotkeys (`Alt+A` / `Alt+S` / `Alt+Space`), and current `38×38` / `364×42` / `332 px` surface dimensions. Old pass counts (`1,677 passed / 0 failed` from 2026-12-26) are **not current** and must not be cited as today's status.
 
-Last updated: **2026-12-26** (Phase 5 complete — final release build `30.57 MiB`, `45.4 ms` cold start, `1,677 passed / 0 failed`, `clippy` clean, `MODE=ask`).
-Status legend: **Works (seen)** · **Broken** · **Untested / Not wired yet** · **Needs my test** · **Not built / hidden**
+### Historical Live Observations (2026-12-26)
 
-> **Final Phase 5 Verification:** `cargo clippy --all-targets -- -D warnings` (**No issues found**), `cargo test --no-fail-fast` (**1,677 passed, 11 ignored, 0 failed** across **63 suites**), `cargo build --release` (**0 errors**, `30.57 MiB` / `32,051,712 B`, cold start **`45.4 ms` p50**, `MODE=ask`). Zero edits to `assets/` or uncommitted test files.
+- **Pill essay task (Ask mode, historical runner):** launched `Notepad`, typed 696 characters (`outcome: "allowed"`, `decider_calls_saved: 1`, `images_sent: 3`, child exited cleanly after `47.5 s`). A newline-omission bug in `\n` typing was subsequently fixed in `src/desktop/win32/input.rs` (to send `VK_RETURN` and skip `\r`).
+- **Stop halfway (`Ctrl+Alt+S`):** stopped active child task cleanly (`5 ms` exit, UI stayed alive).
+- **Floating surface & idle memory:** idle RAM measured at `33.4 MB`; hover glow did not open Pill; clicking Orb focused Pill; short model ID rendered cleanly; `Dark` label centered in Panel; `"open Notepad"` executed as an instant command; stop updated status text.
+- **Hosted screenshot consent (`aries run`):** verified with a local live-run TOML config with zero `hosted_screenshot_omitted_no_consent` warnings (`images_sent: 2`).
+- **Physical-input takeover (`aries run`):** physical mouse motion paused automation and logged `action_kind: "takeover"`, `outcome: "takeover"`.
+- **Historical scratch captures inspected (not committed in repo):** `surface_orb.png`, `surface_pill.png`, `surface_panel.png`, `settings_full_dark.png`.
 
-## Phase 5 Final Changes (Post-`c747e02`, not yet live-run)
-- **Escape stops working immediately:** `VK_ESCAPE` inside Pill/Panel during active/paused/reviewing states emits `SurfaceEvent::Stop`; single `Esc` in `control/owner/intervention.rs` pauses with no auto-resume (double-`Esc` terminates).
-- **Custom Aries cursor in direct CLI `aries run`:** added `CursorOnlyOverlay` (`src/overlay/bridge.rs`) + `spawn_cursor_overlay()` in `src/main.rs`; upgraded `src/ui/cursor_win32.rs` with real DPI (`GetDpiForSystem`), `120 ms` cubic ease-out glide (respects `SPI_GETCLIENTAREAANIMATION`), and `200 ms` click-ripple hold.
-- **Website cookie / consent pop-ups:** added concise visual-cursor dismissal guidance in `src/models/exchange/interactive.rs` (benign banners only; Ask-mode checks unchanged).
-- **Multi-line typing fix:** `src/desktop/win32/input.rs` now sends `VK_RETURN` for `\n` (skipping `\r`).
-- *Note: these four items passed full `cargo test` + `clippy` + `--release` build; they have **not** been live-exercised on the desktop yet (listed honestly as untested until tried).*
+### Historical Gap Notes (2026-12-26 — Status Changed by Phases 1–4)
 
-## Live Findings From Phase 5.3 (Pill Essay + Stop)
-- **Pill essay task (`"Why Stars Twinkle"`, `gemini-live-1`, Ask mode):**
-  - **Works (seen):** launched `Notepad` (`PID 11760`, `verified`), typed **696 characters** (`outcome: "allowed"`, `waiting_confirm=False`, `overlay_unavail=False`, `decider_calls_saved: 1`, `images_sent: 3`, `micro_usd: 11392`), child exited cleanly on its own (`T1_CHILD_EXITED_SELF=True`, `47.5 s`).
-  - **Minor typing polish:** `\n` inside `Action::Text` was omitted while typing into Notepad (`TwinkleWhen`, `air.As`, `fluctuate.In`).
-- **Stop halfway (`Ctrl+Alt+S` on second Pill task):**
-  - **Works (seen):** spawned child (`PID 2156`), stopped and exited cleanly in **`5 ms`** (`child_exited_on_stop=True`, `ui_alive=True`).
-- **Not seen live yet:**
-  - Live `ConfirmPromptWindow` popup triggered by a Pill model task with a real human Allow/Deny click (unit-tested in `overlay::bridge`).
-  - Live 3 s `TakeoverAutoResume` after moving the mouse during a Pill task.
-  - Live re-run of `open_url` → `launch_app("Notepad")` (`stale_target` fix is unit-tested in `control::gate`).
-  - Visual eyeball of `Aries.Cursor` over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides it from BitBlt).
-
-## Live Findings From `a9a7aa2` (Skydive Phase 5.2)
-### Passing Live (verified on real desktop)
-- **Idle RAM:** **`33.4 MB`** RAM (`< 80 MB`, down from `33.98 MB`), `Aries.CommandSurface` (`HWND 0x604EA`), `Aries.Cursor` (`HWND 0x905B0`).
-- **Orb / Pill / Panel (`Aries.CommandSurface`):**
-  - **Hover-glow only:** `HOVER_OPENED_PILL=False`.
-  - **Click Orb → Pill:** `CLICK_PILL=True FOCUSED=True`.
-  - **Short model name in Pill & Panel:** inspected live dumps `surface_pill.png` and `surface_panel.png` — shows **`gemini-live-1`** cleanly (previous `"Google Gemini..."` fixed).
-  - **Centered `Dark` label in Panel:** inspected `surface_panel.png` — **`Dark`** text is centered inside its pill button, alongside `"Ask mode (safe)"` and real `0 calls` recents.
-  - **Pill instant command & Stop:** `"open Notepad"` (`0 -> 1`, `action_log`: `open`/`dispatched`/`ask`), `Ctrl+Alt+S` (`action_log`: `stop`/`stopped`, `ALIVE_AFTER_STOP=True`), `surface_pill.png` displays `"Stopped · Cancelled immediately. Held keys released."`.
-- **Hosted screenshot consent in CLI `aries.exe run`:**
-  - Tested with `skydive_live_notepad.toml` (no `pause_on_user_input = false`, no `interrupt_on_external_input = false`).
-  - Zero `hosted_screenshot_omitted_no_consent` warnings in stderr (previous `aad6525` emitted it every turn). `usage-2026-12-26.jsonl` recorded `model: "gemini-live-1"`, `images_sent: 2`, `input_tokens: 10635`, `output_tokens: 69`, `micro_usd: 8287`.
-  - *(Note: `image_input_tokens: 0` reflects Gemini Live WS usage-metadata reporting, same as prior runs with `images_sent: 5..10`.)*
-- **Always-on Skydive takeover (`aries.exe run`, default config, Ask mode):**
-  - Both live runs caught real physical mouse motion immediately and logged `{"action_kind":"takeover","target_summary":"motion","outcome":"takeover","reason":"Paused - you took over"}` in `action_log-2026-12-26.jsonl`.
-  - Run 1 exited at `turn=1` with `Aries: Action blocked by session state` after mouse motion paused it (`pause=1`).
-  - Run 2 launched `Notepad` (`launch_app`/`allowed`), ran `focus_window` (`allowed`), sent 2 frames (`images_sent: 2`), then paused cleanly on mouse motion (`Physical input paused automation.` on stderr).
-
-### Honest Gaps / Not Yet Wired or Untested
-1. **`TakeoverAutoResume` (3 s screen re-check auto-resume):** unit-tested in `src/ui/state.rs`, **not yet connected** to `src/control/owner`'s live auto-resume timer.
-2. **`ActionHighlight` (`guide_only` box) & per-step cursor glide:** `ActionHighlight` is stored in `src/overlay/hud_snapshot.rs` but **not yet drawn** inside `src/ui/cursor_win32.rs`; `run_model_task_from_pill` does not yet push per-step glide coordinates to `cursor_win32.rs`.
-3. **Pill model loop child exit (`run_model_task_from_pill`):** `aries.exe run --text-only --headless --prompt ...` enters the interactive `Ready` loop waiting on `stdin` (`EXITED=False` after 30 s in live test), and `run_model_task_from_pill` keeps `stdin` piped without sending `quit\n`. Needs EOF/`quit\n` or single-shot exit so completed Pill model tasks terminate promptly.
-4. **CLI stderr wording mismatch:** `action_log` records `"reason":"Paused - you took over"`, while CLI stderr prints `"Physical input paused automation."`.
-5. **Stale key in user prefs:** `ui_state.json` still carries `"pause_on_user_input": false` from an earlier build (ignored by always-on takeover).
-6. **Needs live test:** Pill non-instant model task + follow-up steering, `Ctrl+Alt+Space` stopping an active task, double-Esc (1 s) during a live task, `Settings` new controls (`Custom instructions`, `Cursor speed`, `Reset memory`) clicked live, visual eyeball of `Aries.Cursor` unchanged SVGs & translucent surface over wallpaper (`WDA_EXCLUDEFROMCAPTURE` hides them from BitBlt), `Enable Full…` and `Allow once` physical-input checks, `Models` key Save/Remove/Test, `Memory` JSON CRUD, `Activity` filter clicks, `Setup` wizard, tray right-click menu, `150%` scaling, and repeat UI-memory action after moving a window.
-
-## Feature Status Matrix
-
-| # | Feature | Where in UI / CLI | Code Location | Status |
-|---|---|---|---|---|
-| 1 | Resting Orb (`48×48`, transparent stacked-depth logo, light glass rim, hover glow only) | Floating desktop surface | `src/ui/surface_win32.rs` | **Works (seen)** (`surface_orb.png`, `HOVER_OPENED_PILL=False`) |
-| 2 | Pill (`420×52`, click-to-expand, Collapse/Esc back, drag anywhere, expand inward, short model ID `gemini-live-1`) | Floating desktop surface | `src/ui/surface_win32.rs`, `src/ui/app.rs` | **Works (seen)** (`surface_pill.png`, `CLICK_PILL=True FOCUSED=True`) |
-| 3 | Pill `Ctrl+Alt+Space` global hotkey + focus + caret (and stop during active task) | Global hotkey → Pill | `src/ui/app.rs`, `src/ui/surface_win32.rs` | **Works (seen)** (focus) / **Untested** (stop during active task) |
-| 4 | Pill `"open Notepad"`, `"scroll down"`, `"minimize this"` | Pill text submit | `src/ui/executor.rs` | **Works (seen)** (`0 -> 1` Notepad in `a9a7aa2`) |
-| 5 | Pill multi-step AI commands (Gemini Live) & follow-up steering | Pill text submit | `src/ui/executor.rs`, `src/ui/app.rs` | **Untested / Not wired cleanly** (`stdin` waits for `quit`; live Pill model run not tested) |
-| 6 | Panel (`420×320`, real recents, `0 calls`, centered `Dark` pill, `Ask mode (safe)`) | Pill Expand button | `src/ui/surface_win32.rs` | **Works (seen)** (`surface_panel.png`, `PANEL_OPENED=True`) |
-| 7 | Orb/Pill drag position persistence | Surface → `ui_state.json` | `src/ui/surface_win32.rs` | **Works (seen)** (`aad6525`: `(1827,81) -> (1727,141)`) |
-| 8 | Click-through Aries tilted cursor window (`Aries.Cursor`, `AFF=17`, unchanged SVGs via `resvg`) | Desktop overlay | `src/ui/cursor_win32.rs`, `src/overlay/aries_cursor.rs` | **Untested / Needs my test** (window flags verified; live visual glide & `ActionHighlight` not yet drawn) |
-| 9 | Global Stop hotkey (`Ctrl+Alt+S`) & Stop button | Pill / Tray / global | `src/ui/app.rs`, `src/control/owner/intervention.rs` | **Works (seen)** (`ALIVE_AFTER_STOP=True`, `action_log`: `stopped`) |
-| 10 | Always-on Skydive takeover (pause switch removed, `"Always on"` badge) | Settings + Control core | `ui/main_window.slint`, `src/control/owner/intervention.rs` | **Works (seen)** (`action_log`: `"Paused - you took over"`) / **Untested** (3 s `TakeoverAutoResume` not wired to live timer) |
-| 11 | Permission gate & `aries mode full` CLI refusal | Core / CLI | `src/control/permission.rs`, `src/main.rs` | **Works (seen)** (`phase4_permissions_suite` 12/12) |
-| 12 | Physical-input attestation (`Allow once` / `Enable Full`) | Hooks + Confirm + Settings | `src/control/physical_gate.rs` | **Needs my test** (human physical click) |
-| 13 | Confirmation prompt (Ask mode) + password refusal | Popup dialog | `ui/confirm_prompt.slint`, `src/ui/confirm.rs` | **Needs my test** |
-| 14 | System tray (no `Switch to Full`) | Notification area | `src/tray/win32.rs` | **Needs my test** (live menu click) |
-| 15 | Main Window (`Home`, `Models`, `Memory`, `Activity`, `Settings`, Custom instructions, Cursor speed, Reset memory) | Desktop window | `ui/main_window.slint`, `src/ui/main_vm.rs`, `src/ui/app.rs` | **Works (seen)** (renders verified in `settings_full_dark.png`) / **Needs my test** (live clicks on new Settings controls) |
-| 16 | Models (`config/models.toml`, `gemini_live` / `gemini-live-1`, Credential Manager) | Models tab | `src/ui/keys_vm.rs` | **Needs my test** (live key entry/Test) |
-| 17 | Memory CRUD & read-only `memory/*.md` notes | Memory tab | `src/ui/memory_vm.rs` | **Needs my test** (live JSON CRUD) |
-| 18 | Activity filters (`All`/`Allowed`/`Blocked`/`0 calls`) | Activity tab | `src/ui/main_vm.rs` | **Needs my test** (live filter click) |
-| 19 | First-run Setup wizard | Startup / Settings | `ui/setup_wizard.slint`, `src/ui/setup.rs` | **Needs my test** |
-| 20 | Hosted screenshot consent enforcement in CLI `aries run` | Model routing | `src/main.rs`, `src/models/exchange/{bounded,interactive}.rs` | **Works (seen)** (zero `hosted_screenshot_omitted_no_consent` warnings; `images_sent: 2`) |
-| 21 | Gemini Live (`gemini-live-1` over `BidiGenerateContent` `v1beta` WS) | `aries.exe run` | `src/models/brain/gemini_live.rs`, `config/models.toml` | **Works (seen)** (`aad6525` typed `Aries Test` -> `finished`; `a9a7aa2` launched & focused Notepad before physical takeover pause) |
-| 22 | Legacy DeskDive HUD removed / Freefall conflict audit | Build / `doctor` | `src/overlay/mod.rs`, `src/main.rs` | **Works (seen)** |
-| 23 | `Reduce motion` (`SPI_GETCLIENTAREAANIMATION`) & High contrast | Theme / surface | `ui/theme.slint`, `src/ui/surface_win32.rs` | **Needs my test** |
-| 24 | Repeat UI-memory action after moving window (`0 calls`) | Core / CLI | `src/memory/` | **Needs my test** |
-| 25 | Voice / mic button | Phase 7 (excluded) | `assets/ui/icons/mic*.svg` | **Not built / hidden** |
-
-## Verification Summary (`a9a7aa2`)
-- `cargo test --lib -- ui:: overlay::aries_cursor` → **34 passed**
-- `cargo test --test phase4_permissions_suite` → **12 passed**
-- `cargo test --test control_suite -- takeover_is_always_on` → **1 passed**
-- `cargo clippy --all-targets -- -D warnings` → **No issues found**
-- `cargo build --release` → **0 errors** (`7m 41s`)
-- Live UI dumps inspected: `surface_orb.png`, `surface_pill.png`, `surface_panel.png` (scratch dir).
-- Live `%LOCALAPPDATA%\Aries` backup: `15` files backed up & restored (`MODE=ask`).
+- The old child-process Pill model runner (`stdin` waiting on `quit`) was **removed** in Phase 1 when `aries ui` switched to the in-process control plane (`LocalHost` + `UiOverlayBridge`).
+- Single `Esc` immediate termination replaced the old double-`Esc` pause/terminate flow (`src/control/owner/intervention.rs`).
+- Default registered hotkeys were simplified to `Alt+A` (command bar), `Alt+S` (stop, plus `Ctrl+Alt+S` via `KeyEdges`), `Alt+Space` (mic), `Esc`, and `F8`.
+- `ActionHighlight` visual drawing, live `ConfirmPromptWindow` human clicks, visual cursor glide inspection, and multi-DPI scaling checks remain in Section 3 (Manual / Gated).

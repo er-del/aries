@@ -558,7 +558,7 @@ pub(in crate::models) fn instruction_parts(
         "When browsing websites, if a benign cookie banner, consent prompt, or newsletter pop-up blocks the page, visually move the cursor and click its Dismiss/Close/Reject/Essential-only button (never accept downloads, payments, sign-ins, or deceptive ads) before continuing.".to_owned(),
     );
     lines.push(
-        "Batch consecutive safe steps when the outcome is predictable (for example launch an app and type, or click a field and type) instead of waiting for an extra turn between them. Never batch risky, destructive, or password steps.".to_owned(),
+        "Batch consecutive safe steps when the outcome is predictable (for example launch an app and type, or click a field and type) instead of waiting for another turn between them. Never batch risky, destructive, or password steps.".to_owned(),
     );
     lines.push(
         "Plan -> act -> check -> replan: after any action, check the result on screen before continuing. If a step returns applied_unverified (such as open_url) or fails, do not blindly repeat the identical action — check the screen, replan with a different approach, or ask one short clarifying question.".to_owned(),

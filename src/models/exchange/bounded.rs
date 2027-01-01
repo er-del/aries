@@ -120,6 +120,63 @@ impl<'a> BoundedWire<'a> {
         })
     }
 
+    async fn start_authorized<C: Codec>(
+        ctx: &Ctx,
+        billing: &'a Billing,
+        timeout_secs: Option<u64>,
+        reports: Reports<'a>,
+        codec: &C,
+        request: impl Fn(bool, &str) -> Result<RequestBuilder, ModelError>,
+    ) -> Result<Self, AttemptError> {
+        // One deadline and one admission permit cover the initial attempt and
+        // the single 401 refresh retry, so a retry can never exceed ctx.deadline
+        // or double-charge the concurrency limit.
+        let deadline = Instant::now()
+            .checked_add(request_timeout(billing, timeout_secs))
+            .unwrap_or(ctx.deadline)
+            .min(ctx.deadline);
+        let permit = timeout_at(deadline, async {
+            let permit = billing.reserve_http().await?;
+            ctx.check_budget()?;
+            Ok::<_, AttemptError>(permit)
+        })
+        .await
+        .map_err(|_| ModelError::DeadlineExceeded)??;
+        let mut refreshed = false;
+        loop {
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let attempt = timeout_at(deadline, async {
+                let req = request(refreshed, &session_id)?;
+                let req = codec.authorize(req, refreshed, &session_id).await?;
+                trace::http_request();
+                Records::attempt(req).await
+            })
+            .await
+            .map_err(|_| ModelError::DeadlineExceeded)?;
+            match attempt {
+                Ok(records) => {
+                    return Ok(Self {
+                        records,
+                        deadline,
+                        billing,
+                        _permit: permit,
+                        reports,
+                        report: Value::Null,
+                        anthropic: false,
+                    });
+                }
+                Err(e)
+                    if !refreshed
+                        && codec.supports_auth_refresh()
+                        && matches!(e.error, ModelError::Http { status: 401, .. }) =>
+                {
+                    refreshed = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     pub(in crate::models) async fn next(&mut self) -> Result<Option<Value>, AttemptError> {
         let Some(mut event) = timeout_at(self.deadline, self.records.next_attempt())
             .await
@@ -171,6 +228,20 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     fn drain_usage(&self) -> bool {
         true
     }
+    /// Return true when this codec attaches dynamic credentials and supports a single 401 refresh retry.
+    fn supports_auth_refresh(&self) -> bool {
+        false
+    }
+    /// Attach per-request dynamic authorization/session headers immediately before sending.
+    /// `session_id` was minted for this request and is reused by `request`.
+    fn authorize<'a>(
+        &'a self,
+        request: RequestBuilder,
+        _force_refresh: bool,
+        _session_id: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<RequestBuilder, ModelError>> {
+        Box::pin(async move { Ok(request) })
+    }
 
     fn user(&self, text: &str) -> Value;
     fn attach_image(
@@ -189,6 +260,7 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
         tools: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        session_id: &str,
     ) -> Result<RequestBuilder, ModelError>;
     fn absorb(&self, reply: &mut Self::Reply, record: Value) -> Result<bool, AttemptError>;
     fn text(reply: &Self::Reply) -> &str;
@@ -539,7 +611,12 @@ impl<C: Codec> Client<C> {
         self
     }
 
-    fn request(&self, history: &Transcript, turn: &Turn<'_>) -> Result<RequestBuilder, ModelError> {
+    fn request(
+        &self,
+        history: &Transcript,
+        turn: &Turn<'_>,
+        session_id: &str,
+    ) -> Result<RequestBuilder, ModelError> {
         let cfg = &self.config;
         let epoch = &history.epoch;
         let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still);
@@ -570,7 +647,7 @@ impl<C: Codec> Client<C> {
                     .attach_image(&mut messages, image, &cfg.vision.image_detail)?;
             }
         }
-        self.codec.request(cfg, tools, epoch, messages)
+        self.codec.request(cfg, tools, epoch, messages, session_id)
     }
 
     async fn complete(
@@ -582,18 +659,21 @@ impl<C: Codec> Client<C> {
         events: &Events<BrainEvent>,
     ) -> Result<Assistant, AttemptError> {
         let cfg = &self.config;
-        let mut wire = BoundedWire::start_checked(
+        let mut wire = BoundedWire::start_authorized(
             ctx,
             &cfg.billing,
             cfg.timeout_secs,
             Reports::Cumulative(Some(&cfg.usage)),
-            || {
+            &self.codec,
+            |is_auth_retry, session_id| {
                 turn.check_response(&history.epoch)?;
-                let request = self.request(history, turn)?;
-                if retry {
+                let request = self.request(history, turn, session_id)?;
+                if retry || is_auth_retry {
                     cfg.usage.record_retry();
                 }
-                history.epoch.count_upload(&cfg.usage);
+                if !is_auth_retry {
+                    history.epoch.count_upload(&cfg.usage);
+                }
                 Ok(request)
             },
         )
@@ -1324,7 +1404,11 @@ pub(in crate::models) mod tests {
             owner: None,
         };
         let body = |history: &Transcript, turn: &Turn| {
-            let request = client.request(history, turn).unwrap().build().unwrap();
+            let request = client
+                .request(history, turn, "test-session")
+                .unwrap()
+                .build()
+                .unwrap();
             serde_json::from_slice::<Value>(request.body().unwrap().as_bytes().unwrap()).unwrap()
         };
         let first = body(&history, &turn);

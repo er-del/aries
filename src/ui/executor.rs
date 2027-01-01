@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use crate::{
     control::{
-        CommandOrigin, CommandOutcome as ControlCommandOutcome, ExecutionMode, SessionState,
+        CommandOrigin, CommandOutcome as ControlCommandOutcome, ExecutionMode, PauseCause,
+        SessionState,
         permission::{ActionSource, PermissionMode, RiskCategory},
     },
     host::{Host, HostError},
@@ -201,7 +202,16 @@ pub fn execute_surface_command_with_style(
 
     // Apply the requested execution mode before submitting; refuse to dispatch if
     // the control plane cannot apply the mode so we never run less strictly than asked.
+    // A previous user-initiated Pause/Stop left Owner in Paused or Terminated; recover
+    // once because the user is explicitly submitting a brand-new command. Safety
+    // pauses (physical takeover, review rejection, ...) are never auto-resumed here.
     let mode = execution_mode_for_style(execution_style);
+    if let Err(detail) = recover_for_new_command(host, runtime_handle) {
+        return CommandOutcome::Failed {
+            title: "Action failed".into(),
+            detail,
+        };
+    }
     if let Err(err) = runtime_handle.block_on(host.set_execution_mode(mode)) {
         return CommandOutcome::Failed {
             title: "Action failed".into(),
@@ -218,8 +228,84 @@ pub fn execute_surface_command_with_style(
         };
     }
 
-    let result = runtime_handle.block_on(host.command(CommandOrigin::LocalText, text.to_string()));
+    let mut result =
+        runtime_handle.block_on(host.command(CommandOrigin::LocalText, text.to_string()));
+    if !stop_flag.load(Ordering::Acquire)
+        && matches!(
+            result,
+            Err(HostError::Blocked(
+                SessionState::Paused | SessionState::Terminated
+            ))
+        )
+    {
+        // A pause/stop landed between the status check and dispatch. The blocked
+        // command was never dispatched; re-check the cause before one retry.
+        match recover_for_new_command(host, runtime_handle) {
+            Ok(true) => {
+                if let Err(err) = runtime_handle.block_on(host.set_execution_mode(mode)) {
+                    return CommandOutcome::Failed {
+                        title: "Action failed".into(),
+                        detail: format!("Could not set execution mode: {err}"),
+                    };
+                }
+                result = runtime_handle
+                    .block_on(host.command(CommandOrigin::LocalText, text.to_string()));
+            }
+            Ok(false) => {}
+            Err(detail) => {
+                return CommandOutcome::Failed {
+                    title: "Action failed".into(),
+                    detail,
+                };
+            }
+        }
+    }
     map_control_result(text, execution_style, stop_flag, result)
+}
+
+/// A brand-new user command may recover a pause the user caused themselves
+/// (Pause hotkey/manual pause) or a session stopped by Stop. Safety pauses
+/// (physical takeover, external input, monitor loss, no progress, review
+/// rejection) stay paused until the user resumes from Aries.
+fn auto_recoverable_pause(cause: Option<PauseCause>) -> bool {
+    matches!(cause, None | Some(PauseCause::Operator))
+}
+
+/// Make the session dispatchable for a brand-new user command, or explain why
+/// it cannot be recovered. If status cannot be read, recovery is skipped and
+/// control decides (it refuses a paused session).
+fn recover_for_new_command(
+    host: &dyn Host,
+    runtime_handle: &tokio::runtime::Handle,
+) -> Result<bool, String> {
+    let status = match runtime_handle.block_on(host.status()) {
+        Ok(status) => status,
+        Err(_) => return Ok(false),
+    };
+    match status.state {
+        SessionState::Paused => {
+            if !auto_recoverable_pause(status.pause_cause) {
+                let cause = status
+                    .pause_cause
+                    .map(|cause| format!("{cause:?}"))
+                    .unwrap_or_else(|| "error".into());
+                return Err(format!(
+                    "Session is paused for safety ({cause}). Resume from Aries before sending a new command."
+                ));
+            }
+            runtime_handle
+                .block_on(host.resume())
+                .map_err(|err| format!("Could not resume session: {err}"))?;
+            Ok(true)
+        }
+        SessionState::Terminated => {
+            runtime_handle
+                .block_on(host.reset_session())
+                .map_err(|err| format!("Could not reset session: {err}"))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn map_control_result(
@@ -319,8 +405,14 @@ mod tests {
         modes: Vec<ExecutionMode>,
         commands: Vec<(CommandOrigin, String)>,
         stop_calls: usize,
+        resume_calls: usize,
+        reset_calls: usize,
+        blocked_once: Option<SessionState>,
         next_mode_err: Option<String>,
         next_command_res: Option<Result<ControlCommandOutcome, String>>,
+        status: Option<(SessionState, Option<PauseCause>)>,
+        resume_err: Option<String>,
+        reset_err: Option<String>,
     }
 
     struct FakeHost {
@@ -355,7 +447,27 @@ mod tests {
 
     impl Host for FakeHost {
         fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
-            Box::pin(async { Err(HostError::Unavailable("unused".into())) })
+            let status = self.state.lock().unwrap().status;
+            Box::pin(async move {
+                let Some((state, pause_cause)) = status else {
+                    return Err(HostError::Unavailable("unused".into()));
+                };
+                Ok(ControlStatus {
+                    supervision: None,
+                    state,
+                    session_id: "test-session".into(),
+                    generation_id: 1,
+                    scene_revision: 1,
+                    observation_id: None,
+                    next_seq: 1,
+                    review_id: None,
+                    execution_epoch: Default::default(),
+                    grant_owner: None,
+                    pause_cause,
+                    error_pause: false,
+                    permission_mode: Default::default(),
+                })
+            })
         }
 
         fn observe(
@@ -380,7 +492,15 @@ mod tests {
         }
 
         fn resume(&self) -> BoxFuture<'_, Result<(), HostError>> {
-            Box::pin(async { Ok(()) })
+            let mut st = self.state.lock().unwrap();
+            st.resume_calls += 1;
+            let err = st.resume_err.take();
+            Box::pin(async move {
+                match err {
+                    Some(msg) => Err(HostError::Unavailable(msg)),
+                    None => Ok(()),
+                }
+            })
         }
 
         fn stop(&self) -> BoxFuture<'_, Result<(), HostError>> {
@@ -389,7 +509,18 @@ mod tests {
         }
 
         fn reset_session(&self) -> BoxFuture<'_, Result<SessionResetOutcome, HostError>> {
-            Box::pin(async { Err(HostError::Unavailable("unused".into())) })
+            let mut st = self.state.lock().unwrap();
+            st.reset_calls += 1;
+            let err = st.reset_err.take();
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    return Err(HostError::Unavailable(msg));
+                }
+                Ok(SessionResetOutcome::Reset {
+                    session_id: "new".into(),
+                    reason: crate::control::SessionResetReason::UserRequested,
+                })
+            })
         }
 
         fn command(
@@ -399,6 +530,9 @@ mod tests {
         ) -> BoxFuture<'_, Result<ControlCommandOutcome, HostError>> {
             let mut st = self.state.lock().unwrap();
             st.commands.push((origin, text));
+            if let Some(blocked) = st.blocked_once.take() {
+                return Box::pin(async move { Err(HostError::Blocked(blocked)) });
+            }
             let res = match st.next_command_res.take() {
                 Some(Ok(outcome)) => Ok(outcome),
                 Some(Err(msg)) => Err(HostError::Invalid(msg)),
@@ -661,6 +795,174 @@ mod tests {
             ),
             CommandOutcome::Stopped { title, .. } if title == "Stopped"
         ));
+    }
+
+    #[test]
+    fn recovers_from_user_paused_and_terminated_on_new_command() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // User-initiated pause (Pause hotkey / manual pause) is recoverable.
+        let host_paused = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Paused, Some(PauseCause::Operator))),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out_p = execute_surface_command_with_style(
+            &host_paused,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out_p, CommandOutcome::Done { title, .. } if title == "Done"));
+        {
+            let st = host_paused.state.lock().unwrap();
+            assert_eq!(st.resume_calls, 1);
+            assert_eq!(st.commands.len(), 1);
+        }
+
+        // Stop leaves the session Terminated; a new user command resets once.
+        let host_term = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Terminated, None)),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out_t = execute_surface_command_with_style(
+            &host_term,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out_t, CommandOutcome::Done { title, .. } if title == "Done"));
+        {
+            let st = host_term.state.lock().unwrap();
+            assert_eq!(st.reset_calls, 1);
+            assert_eq!(st.commands.len(), 1);
+        }
+    }
+
+    #[test]
+    fn safety_pause_is_never_auto_resumed_by_a_new_command() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        for cause in [
+            PauseCause::PhysicalTakeover,
+            PauseCause::ExternalInput,
+            PauseCause::MonitorLost,
+            PauseCause::NoProgress,
+            PauseCause::Review(crate::control::ReviewRejection::FocusChanged),
+        ] {
+            let host = FakeHost {
+                state: Mutex::new(FakeHostState {
+                    status: Some((SessionState::Paused, Some(cause))),
+                    next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                    ..Default::default()
+                }),
+            };
+            let out = execute_surface_command_with_style(
+                &host,
+                rt.handle(),
+                "open chrome",
+                None,
+                "Desktop",
+                "Alt+A",
+                "Alt+S",
+                dir.path(),
+                &stop,
+                false,
+                true,
+                "background",
+            );
+            assert!(
+                matches!(out, CommandOutcome::Failed { ref title, ref detail }
+                    if title == "Action failed" && detail.contains("paused for safety")),
+                "unexpected outcome for {cause:?}: {out:?}"
+            );
+            let st = host.state.lock().unwrap();
+            assert_eq!(st.resume_calls, 0, "must not resume {cause:?}");
+            assert!(st.commands.is_empty(), "must not dispatch for {cause:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_failures_are_surfaced_without_dispatch() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let host = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Paused, Some(PauseCause::Operator))),
+                resume_err: Some("monitor offline".into()),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out = execute_surface_command_with_style(
+            &host,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out, CommandOutcome::Failed { ref detail, .. }
+                if detail.contains("Could not resume session") && detail.contains("monitor offline")));
+        assert!(host.state.lock().unwrap().commands.is_empty());
+
+        let host = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Terminated, None)),
+                reset_err: Some("ipc closed".into()),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out = execute_surface_command_with_style(
+            &host,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out, CommandOutcome::Failed { ref detail, .. }
+                if detail.contains("Could not reset session") && detail.contains("ipc closed")));
+        assert!(host.state.lock().unwrap().commands.is_empty());
     }
 
     #[test]

@@ -96,6 +96,7 @@ impl Codec for Gemini {
         mut tools: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        _session_id: &str,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         for tool in &mut tools {
             strip_additional_properties(tool);

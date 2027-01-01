@@ -65,6 +65,23 @@ fn click(query: &str) -> RiskInput {
     }
 }
 
+/// Unknown query labels require explicit confirmation in Ask mode; confirm the
+/// presented review physically and return its correlated execution outcome.
+async fn confirm_review(
+    owner: &aries::control::ControlHandle,
+    io: &support::Harness,
+) -> Result<aries::control::ResultMsg, Arc<aries::control::ControlError>> {
+    let prompt = io.last_review();
+    let mut outcomes = owner.review_outcomes();
+    io.confirm(prompt.review_id);
+    let (id, result) = tokio::time::timeout(Duration::from_secs(5), outcomes.recv())
+        .await
+        .expect("review outcome timed out")
+        .expect("review outcome channel closed");
+    assert_eq!(id, prompt.review_id);
+    result
+}
+
 #[tokio::test]
 async fn opencode_jev_keeps_prefix_and_named_text_without_uploading_frames() {
     for (base, path, model) in [
@@ -229,16 +246,11 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
     ])
     .await;
     let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
-    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
     let choice = |id: &str, confidence: f64| json!({"answers":{"candidate":{"type":"choice","choice":id,"confidence":confidence}}});
     let (url, requests) = fixture::http(vec![
-        allow.clone(),
         choice("candidate_1", 1.),
-        allow.clone(),
         choice("candidate_0", 1.),
-        allow.clone(),
         choice("candidate_1", 0.5),
-        allow,
         choice("candidate_2", 1.),
     ])
     .await;
@@ -253,7 +265,7 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
     io.observations
         .lock()
         .unwrap()
-        .extend((1..=4).map(observation));
+        .extend((1..=24).map(observation));
     models.motor = motor;
     models.verify = io.clone();
     let owner = start_control(support::config(), io.clone(), io.clone(), None, models)
@@ -265,21 +277,40 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
         owner.submit(envelope, support::query_click(query)).await
     };
     for _ in 0..2 {
-        assert!(matches!(submit().await.unwrap(), ResultMsg::Verified(_)));
+        let response = submit().await.unwrap();
+        assert!(
+            matches!(response, ResultMsg::Nack { .. }),
+            "unclassified query clicks need Ask confirmation: {response:?}"
+        );
+        assert!(
+            matches!(
+                confirm_review(&owner, &io).await,
+                Ok(ResultMsg::Verified(_))
+            ),
+            "confirmed reranked click should verify"
+        );
     }
     for _ in 0..2 {
         assert!(
             matches!(submit().await, Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Ambiguous motor target")
         );
+        // A failed review proposal pauses with evidence unavailable.
+        owner
+            .reset_session(aries::control::SessionResetReason::UserRequested)
+            .await
+            .unwrap();
+        owner.resume().await.unwrap();
     }
     let click = Primitive::Click {
         point: NormPoint { x: 0.7, y: 0.6 },
         button: MouseButton::Left,
         count: 1,
     };
+    // Each Ask-mode review captures the proposal, refresh and post-action frames;
+    // the click applies against the reviewed observation (ids 3 and 7).
     assert_eq!(
         *io.applied.lock().unwrap(),
-        [(1, click.clone()), (2, click)]
+        [(3, click.clone()), (7, click)]
     );
     let bounds = Rect {
         x: -70,
@@ -300,7 +331,7 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
     let requests = requests.await.unwrap();
     let left = ("0.3, 0.4", "x=25, y=15, w=11, h=11");
     let right = ("0.7, 0.6", "x=65, y=25, w=11, h=11");
-    for (i, positions) in [(1, [left, right]), (3, [right, left])] {
+    for (i, positions) in [(0, [left, right]), (1, [right, left])] {
         let body = &requests[i].body;
         let criteria = &body["questions"]["candidate"]["criteria"];
         for (index, (position, bounds)) in positions.into_iter().enumerate() {
@@ -957,19 +988,15 @@ async fn stalled_secondary_check_returns_review_and_stalled_condition_is_uncerta
 }
 
 #[tokio::test]
-#[ignore = "Phase 0 quarantine (2026-12-30): hangs >240s awaiting mock HTTP requests (see docs/analysis/baseline-2026-12-30.md); investigate with rerank_tracks_same_name_targets"]
 async fn m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank() {
     use aries::{
         control::{ControlError, ResultMsg, start_control},
         desktop::NormPoint,
         models::GroundingCandidate,
     };
-    let allow = json!({"answers":{"review":{"type":"noul","noul":0.0}}});
-    let (url, requests) = fixture::http(vec![
-        allow.clone(),
-        json!({"answers":{"candidate":{"type":"score","score":0.23}}}),
-        allow,
-    ])
+    let (url, requests) = fixture::http(vec![json!({
+        "answers":{"candidate":{"type":"score","score":0.23}}
+    })])
     .await;
     let mut models = routes(
         &url,
@@ -1004,15 +1031,30 @@ async fn m1_singleton_candidates_use_typed_score_and_resolved_target_skips_reran
         matches!(submit().await,Err(ControlError::Model(ModelError::Protocol(msg))) if msg=="Ambiguous motor target")
     );
     assert!(io.applied.lock().unwrap().is_empty());
+    // A failed review proposal pauses the session with evidence unavailable;
+    // reset before the confirmed path so both flows run from a clean turn.
+    c.reset_session(aries::control::SessionResetReason::UserRequested)
+        .await
+        .unwrap();
+    c.resume().await.unwrap();
     *io.motor_events.lock().unwrap() = Some(vec![MotorEvent::Target {
-        observation_id: 1,
+        observation_id: 2,
         point,
         bounds: None,
     }]);
-    assert!(matches!(submit().await.unwrap(), ResultMsg::Verified(_)));
+    let response = submit().await.unwrap();
+    assert!(
+        matches!(response, ResultMsg::Nack { .. }),
+        "unclassified query clicks need Ask confirmation: {response:?}"
+    );
+    assert!(matches!(
+        confirm_review(&c, &io).await,
+        Ok(ResultMsg::Verified(_))
+    ));
     assert_eq!(io.applied.lock().unwrap().len(), 1);
     let requests = requests.await.unwrap();
-    assert_eq!(requests[1].body["questions"]["candidate"]["type"], "score");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["questions"]["candidate"]["type"], "score");
     assert_eq!(
         requests
             .iter()
@@ -1037,11 +1079,7 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
         (json!({"type":"score","score":1.1}), false),
         (json!({"type":"score","score":1.0}), true),
     ] {
-        let (url, requests) = fixture::http(vec![
-            json!({"answers":{"review":{"type":"noul","noul":0.0}}}),
-            json!({"answers":{"candidate":answer}}),
-        ])
-        .await;
+        let (url, requests) = fixture::http(vec![json!({"answers":{"candidate":answer}})]).await;
         let mut models = routes(
             &url,
             "kind='seppia'\nprotocol='systemone'\nmodel='local'",
@@ -1050,6 +1088,10 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
         )
         .unwrap();
         let io = Arc::new(support::Harness::default());
+        io.observations
+            .lock()
+            .unwrap()
+            .extend((1..=24).map(observation));
         models.motor = io.clone();
         models.verify = io.clone();
         let c = start_control(support::config(), io.clone(), io.clone(), None, models)
@@ -1071,11 +1113,19 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
             )
             .await;
         if selected {
-            assert!(matches!(result.unwrap(), ResultMsg::Verified(_)));
+            let response = result.unwrap();
+            assert!(
+                matches!(response, ResultMsg::Nack { .. }),
+                "unclassified query clicks need Ask confirmation: {response:?}"
+            );
+            assert!(matches!(
+                confirm_review(&c, &io).await,
+                Ok(ResultMsg::Verified(_))
+            ));
             assert_eq!(
                 *io.applied.lock().unwrap(),
                 [(
-                    1,
+                    3,
                     Primitive::Click {
                         point,
                         button: MouseButton::Left,
@@ -1094,8 +1144,8 @@ async fn singleton_candidate_requires_valid_score_even_when_it_is_the_only_optio
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(requests.len(), 2);
-        let body = &requests[1].body;
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
         assert_eq!(body["questions"]["candidate"]["type"], "score");
         assert_eq!(body["state"]["candidates"].as_array().unwrap().len(), 1);
         assert_eq!(body["images"].as_array().unwrap().len(), 1);
@@ -1133,12 +1183,6 @@ async fn singleton_candidate_score_timeout_never_dispatches() {
         }],
     }]);
     let server = tokio::spawn(async move {
-        let (mut review, _) = listener.accept().await.unwrap();
-        let request = fixture::request(&mut review).await;
-        assert_eq!(request.body["questions"]["review"]["type"], "noul");
-        let body = json!({"answers":{"review":{"type":"noul","noul":0.0}}}).to_string();
-        review.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
-        drop(review);
         let (mut stalled, _) = listener.accept().await.unwrap();
         let request = fixture::request(&mut stalled).await;
         assert_eq!(request.body["questions"]["candidate"]["type"], "score");

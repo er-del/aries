@@ -339,11 +339,20 @@ impl SafetyAdmission {
         }
         let is_plain_enter = gate::is_plain_enter_update(update);
         let enter_window = if is_plain_enter {
-            risk_capture(work)
-                .await?
-                .active_window
-                .as_ref()
-                .map(WindowIdentity::from)
+            if mode == ExecutionMode::StepConfirm {
+                // StepConfirm reviews every action and recaptures the pin itself,
+                // so reuse any caller observation instead of consuming a capture.
+                work.last
+                    .as_ref()
+                    .and_then(|frame| frame.active_window.as_ref())
+                    .map(WindowIdentity::from)
+            } else {
+                risk_capture(work)
+                    .await?
+                    .active_window
+                    .as_ref()
+                    .map(WindowIdentity::from)
+            }
         } else {
             None
         };

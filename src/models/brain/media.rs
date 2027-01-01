@@ -16,8 +16,8 @@ pub struct Vision {
 impl Default for Vision {
     fn default() -> Self {
         Self {
-            vision_max_edge: 1600,
-            image_detail: "high".into(),
+            vision_max_edge: 1280,
+            image_detail: "auto".into(),
         }
     }
 }
@@ -75,7 +75,7 @@ pub(in crate::models) const HIGH_RES_JPEG_QUALITY: u8 = 80;
 
 const DEFAULT_JPEG_QUALITY: u8 = 88;
 const STANDARD_FILTER_MAX_QUALITY: u8 = 70;
-const REALTIME_MAX_BYTES: usize = 384 * 1024;
+const REALTIME_MAX_BYTES: usize = 256 * 1024;
 const IMAGE_PATCH_SIZE: u32 = 28;
 
 /// Model ID substrings on the high-resolution image tier (extend as new families launch).
@@ -262,7 +262,7 @@ async fn encode(
             rgba_to_rgb(frame.as_ref())
         };
         let mut bytes = Vec::with_capacity(96 * 1024);
-        let mut quality = quality.clamp(1, 100);
+        let quality = quality.clamp(1, 100);
         loop {
             bytes.clear();
             JpegEncoder::new_with_quality(&mut bytes, quality)
@@ -285,10 +285,6 @@ async fn encode(
                     );
                 }
                 return Ok(STANDARD.encode(&bytes));
-            }
-            if quality > 72 {
-                quality = quality.saturating_sub(8);
-                continue;
             }
             rgb = image::imageops::resize(
                 &rgb,

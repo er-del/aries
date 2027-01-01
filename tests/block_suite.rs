@@ -688,7 +688,8 @@ async fn unconfirmed_step_aborts_block_after_counting_landed_click() {
         .await
         .unwrap();
         let click = ActionBlockStep::Click {
-            target: aries::models::Target::Query("Save".into()),
+            // Known-safe label: unknown query labels now require confirmation (b064c42 gate).
+            target: aries::models::Target::Query("Search".into()),
             button: MouseButton::Left,
             count: 1,
         };

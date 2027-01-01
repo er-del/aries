@@ -526,7 +526,11 @@ pub(in crate::models) fn checked(
             Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
         };
         let mut normalized = args.clone();
-        repair_tool_args(name, &mut normalized);
+        // Live and strict wires reject malformed arguments so the model gets
+        // field-level correction feedback; only the chat wire repairs slips.
+        if chat {
+            repair_tool_args(name, &mut normalized);
+        }
         normalize_action_targets(name, &mut normalized, true)?;
         let update = parse(name, &normalized).and_then(validated)?;
         check_fields(name, &args, chat)?;

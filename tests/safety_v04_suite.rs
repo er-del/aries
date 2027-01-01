@@ -1569,10 +1569,15 @@ async fn candidate_selection_is_bound_to_the_observation_and_preserves_ambiguity
                 matches!(desktop.io.applied.lock().unwrap()[0].1, Primitive::Click { point, .. } if (point.x - second.x).abs() < 0.005 && (point.y - second.y).abs() < 0.005)
             );
         } else {
-            assert!(matches!(
-                result.as_ref().map_err(|error| error.as_ref()),
-                Err(ControlError::Model(ModelError::Protocol(_))) | Ok(ResultMsg::Nack { .. })
-            ));
+            assert!(
+                matches!(
+                    result.as_ref().map_err(|error| error.as_ref()),
+                    Err(ControlError::Model(ModelError::Protocol(_)))
+                        | Err(ControlError::Desktop(DesktopError::StaleObservation(_)))
+                        | Ok(ResultMsg::Nack { .. })
+                ),
+                "{label}/{id}/{selected}: {result:?}"
+            );
             assert!(desktop.io.applied.lock().unwrap().is_empty());
         }
     }

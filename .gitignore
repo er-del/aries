@@ -58,6 +58,7 @@ logs/
 __pycache__/
 *.py[cod]
 UPdate.txt
+verify_and_build.ps1
 
 # IDE / OS noise
 .vscode/

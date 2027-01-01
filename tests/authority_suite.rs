@@ -2485,8 +2485,11 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
 
     owner.command("open the file".into()).await.unwrap();
     let brain = io.brains.lock().unwrap()[0].1.clone();
-    for i in 0..4 {
-        io.pixel.store(40 + i * 40, Ordering::Relaxed);
+    // Unknown query labels require explicit confirmation in Ask mode since
+    // b064c42; use distinct known-safe labels so this test exercises the
+    // verification-loss cap rather than stalling in review.
+    for (i, label) in ["search", "find", "filter", "sort"].into_iter().enumerate() {
+        io.pixel.store(40 + i as u8 * 40, Ordering::Relaxed);
         let status = owner.status().await.unwrap();
         if status.state == SessionState::Paused {
             break;
@@ -2494,11 +2497,11 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
         brain
             .unbounded_send(BrainEvent::Update {
                 envelope: envelope(&status),
-                update: query_click(&format!("file {i}")),
+                update: query_click(label),
             })
             .unwrap();
         timeout(Duration::from_secs(2), async {
-            while io.applied.lock().unwrap().len() < i as usize + 2 {
+            while io.applied.lock().unwrap().len() < i + 2 {
                 tokio::task::yield_now().await;
             }
         })

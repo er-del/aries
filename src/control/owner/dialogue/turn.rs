@@ -1649,10 +1649,13 @@ impl Owner {
         let duplex = self.models.capabilities.brain_audio_input;
         let events = self.events.clone();
         let overlay = self.overlay.clone();
+        let capture_error = std::sync::Arc::new(AtomicBool::new(false));
+        let capture_error_flag = capture_error.clone();
         let pcm = audio
             .capture_16k()
             .inspect(move |chunk| {
                 if let Err(error) = chunk {
+                    capture_error_flag.store(true, Ordering::Release);
                     let msg = error.to_string();
                     tracing::warn!(
                         target: "aries::control::owner::dialogue",
@@ -1675,6 +1678,7 @@ impl Owner {
 
             onset: SpeechOnset::default(),
             stop,
+            capture_error,
             events: SPEECH_STOP.sync_scope(signal, || {
                 crate::models::speech::open_microphone(
                     self.models.speech.as_ref(),
@@ -1951,9 +1955,12 @@ impl Owner {
             }
             None | Some(Err(_)) => {
                 self.partial(String::new());
-                let should_error = !self.muted && self.status.state == Listening;
+                let capture_error_reported = self
+                    .speech
+                    .as_ref()
+                    .is_some_and(|mic| mic.capture_error.load(Ordering::Acquire));
                 let reason = match &event {
-                    Some(Err(err)) => {
+                    Some(Err(err)) if !capture_error_reported => {
                         let msg = err.to_string();
                         tracing::warn!(
                             target: "aries::control::owner::dialogue",
@@ -1961,13 +1968,6 @@ impl Owner {
                             "voice_input_stopped"
                         );
                         Some(msg)
-                    }
-                    None if should_error => {
-                        tracing::warn!(
-                            target: "aries::control::owner::dialogue",
-                            "voice_input_eof"
-                        );
-                        Some("Voice input stream ended unexpectedly".to_string())
                     }
                     _ => None,
                 };

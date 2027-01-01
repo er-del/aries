@@ -267,6 +267,7 @@ impl Codec for Protocol {
         declarations: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
+        _session_id: &str,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
         let mut payload = json!({"stream":true});
         payload["messages"] = Value::Array(messages);
