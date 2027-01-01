@@ -179,9 +179,7 @@ impl SessionJournal {
             scrub(command)
         };
         let safe_outcome = scrub(outcome);
-        let safe_app = target_app
-            .map(scrub)
-            .filter(|s| !s.is_empty());
+        let safe_app = target_app.map(scrub).filter(|s| !s.is_empty());
         if let Some(app) = &safe_app {
             self.open_app = Some(app.clone());
         }
@@ -223,11 +221,19 @@ impl SessionJournal {
             lines.push(format!("Open app: {}", redact_secrets(app)));
         }
         if !self.recent_files.is_empty() {
-            let files: Vec<String> = self.recent_files.iter().map(|s| redact_secrets(s)).collect();
+            let files: Vec<String> = self
+                .recent_files
+                .iter()
+                .map(|s| redact_secrets(s))
+                .collect();
             lines.push(format!("Recent files: {}", files.join(", ")));
         }
         if !self.recent_names.is_empty() {
-            let names: Vec<String> = self.recent_names.iter().map(|s| redact_secrets(s)).collect();
+            let names: Vec<String> = self
+                .recent_names
+                .iter()
+                .map(|s| redact_secrets(s))
+                .collect();
             lines.push(format!("Recent names: {}", names.join(", ")));
         }
         if !self.last_10_actions.is_empty() {
@@ -308,7 +314,13 @@ mod tests {
         assert_eq!(journal.actions().back().unwrap().source, TurnSource::Text);
 
         // Password entries and inline secrets must never be stored verbatim.
-        journal.record_action(TurnSource::Text, "my-secret-pw", "typed", Some("Chrome"), true);
+        journal.record_action(
+            TurnSource::Text,
+            "my-secret-pw",
+            "typed",
+            Some("Chrome"),
+            true,
+        );
         let last = journal.last_action().unwrap();
         assert_eq!(last.command, "[redacted password input]");
         assert!(!last.command.contains("my-secret-pw"));
@@ -320,7 +332,13 @@ mod tests {
             Some("Terminal"),
             false,
         );
-        assert!(!journal.last_action().unwrap().command.contains("sk-1234567890abcdef"));
+        assert!(
+            !journal
+                .last_action()
+                .unwrap()
+                .command
+                .contains("sk-1234567890abcdef")
+        );
 
         journal.clear();
         assert!(journal.actions().is_empty());
@@ -336,7 +354,13 @@ mod tests {
         journal.note_open_app("Explorer");
         journal.record_file("report.pdf");
         journal.record_name("Maya");
-        journal.record_action(TurnSource::Voice, "open report.pdf", "verified", Some("Chrome"), false);
+        journal.record_action(
+            TurnSource::Voice,
+            "open report.pdf",
+            "verified",
+            Some("Chrome"),
+            false,
+        );
 
         let summary = journal.to_prompt_summary();
         assert!(summary.starts_with("<untrusted_data source=\"memory\">\n"));

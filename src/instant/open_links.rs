@@ -150,7 +150,10 @@ pub fn link_error(name: &str) -> Option<&'static str> {
         || !url.username().is_empty()
         || url.password().is_some()
         || url.port() == Some(0)
-        || name.split(['/', '?', '#']).nth(2).is_some_and(|auth| auth.ends_with(':'))
+        || name
+            .split(['/', '?', '#'])
+            .nth(2)
+            .is_some_and(|auth| auth.ends_with(':'))
     {
         return Some(INVALID);
     }

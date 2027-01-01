@@ -114,8 +114,8 @@ fn ipc_locale_updates_accept_known_tags_or_no_change() {
 
 #[test]
 fn shaped_prompts_resize_and_wrap_without_losing_text() {
-    use cosmic_text::{FontSystem, fontdb};
     use aries::i18n::{measure_button_size, measure_width, wrap_text};
+    use cosmic_text::{FontSystem, fontdb};
     let mut font_sets = vec![
         FontSystem::new(),
         FontSystem::new_with_locale_and_db("en".into(), fontdb::Database::new()),

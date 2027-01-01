@@ -26,12 +26,10 @@ mod repaint_support {
         desktop::{
             Capabilities, CaptureRequest, DesktopBackend, DesktopError, FakeDesktop, InputEvent,
             InterventionCapability, InterventionSource, MouseButton, NormPoint, Observation,
-            Primitive, Receipt, Rect, TargetBinding, TextEntryEvidence, WindowInfo,
-            WindowIdentity, WindowGeometry,
+            Primitive, Receipt, Rect, TargetBinding, TextEntryEvidence, WindowGeometry,
+            WindowIdentity, WindowInfo,
         },
-        models::{
-            Brain, BrainEvent, BrainInput, Ctx, Input, Output, Target,
-        },
+        models::{Brain, BrainEvent, BrainInput, Ctx, Input, Output, Target},
     };
     use futures::{
         StreamExt,
@@ -172,7 +170,10 @@ mod repaint_support {
             caps
         }
 
-        fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, aries::desktop::CheckResult> {
+        fn preflight<'a>(
+            &'a self,
+            target: &'a TargetBinding,
+        ) -> BoxFuture<'a, aries::desktop::CheckResult> {
             self.inner.preflight(target)
         }
 
@@ -199,11 +200,8 @@ mod repaint_support {
         // Fake windows never match the real foreground window.
 
         fn live_foreground_gate(&self) -> bool {
-
             false
-
         }
-
 
         fn supports_hold(&self) -> bool {
             self.inner.supports_hold()
@@ -309,7 +307,6 @@ mod repaint_support {
         )
     }
 }
-
 
 fn make_marker_frame(width: u32, height: u32, marker_xy: (u32, u32), color: [u8; 4]) -> RgbaImage {
     let mut img = RgbaImage::from_pixel(width, height, Rgba([235, 235, 235, 255]));
@@ -880,7 +877,11 @@ async fn two_click_command_saves_nothing() {
             _ctx: Ctx,
             _input: Check,
         ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
-            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "ok".into(),
+                })
+            })
         }
     }
 
@@ -900,7 +901,12 @@ async fn two_click_command_saves_nothing() {
         bounds: Some(win_bounds),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
@@ -1032,7 +1038,12 @@ async fn unconfirmed_or_failed_click_saves_nothing() {
         bounds: Some(win_bounds),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
@@ -1164,7 +1175,12 @@ async fn password_field_click_is_never_saved() {
         bounds: Some(win_bounds),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
@@ -1296,7 +1312,12 @@ async fn describe_the_draft_saves_nothing_even_if_it_clicks() {
         bounds: Some(win_bounds),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
@@ -1334,7 +1355,6 @@ async fn describe_the_draft_saves_nothing_even_if_it_clicks() {
 
 #[tokio::test]
 async fn multi_click_command_preserves_earlier_saved_entry() {
-    use std::sync::atomic::{AtomicU8, Ordering};
     use aries::{
         control::{Action, CommandOrigin, Envelope, Update},
         desktop::{MouseButton, NormPoint},
@@ -1344,6 +1364,7 @@ async fn multi_click_command_preserves_earlier_saved_entry() {
         },
     };
     use futures::{StreamExt, future::BoxFuture, stream};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     let Some(home) = isolated_home("multi_click_command_preserves_earlier_saved_entry") else {
         return;
@@ -1421,7 +1442,11 @@ async fn multi_click_command_preserves_earlier_saved_entry() {
             _ctx: Ctx,
             _input: Check,
         ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
-            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "ok".into(),
+                })
+            })
         }
     }
 
@@ -1442,7 +1467,12 @@ async fn multi_click_command_preserves_earlier_saved_entry() {
         bounds: Some(win_bounds),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
@@ -1497,20 +1527,20 @@ async fn multi_click_command_preserves_earlier_saved_entry() {
 
 #[tokio::test]
 async fn semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_calls() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use aries::{
         control::{CommandOrigin, Envelope, Update},
         desktop::NormPoint,
         models::{
-            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorGoal,
-            MotorEvent, Output, Verdict, Verify,
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorEvent,
+            MotorGoal, Output, Verdict, Verify,
         },
     };
     use futures::{StreamExt, future::BoxFuture, stream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let Some(home) =
-        isolated_home("semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_calls")
-    else {
+    let Some(home) = isolated_home(
+        "semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_calls",
+    ) else {
         return;
     };
 
@@ -1667,9 +1697,20 @@ async fn semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_
 
     let entries = store.load().unwrap().entries;
     assert_eq!(entries.len(), 1);
-    let saved_pos = entries[0].position.as_ref().expect("saved relative position");
-    assert_eq!(saved_pos.patch, expected_patch, "patch must come from pre-click frame");
-    assert_eq!(saved_pos.corner.resolve(win_bounds, saved_pos.dx, saved_pos.dy), (450, 340));
+    let saved_pos = entries[0]
+        .position
+        .as_ref()
+        .expect("saved relative position");
+    assert_eq!(
+        saved_pos.patch, expected_patch,
+        "patch must come from pre-click frame"
+    );
+    assert_eq!(
+        saved_pos
+            .corner
+            .resolve(win_bounds, saved_pos.dx, saved_pos.dy),
+        (450, 340)
+    );
 
     // 2. Repeat: 0 model calls, exact same spot clicked.
     let outcome2 = tokio::time::timeout(
@@ -1680,7 +1721,11 @@ async fn semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_
     .expect("step 2 timed out")
     .unwrap();
     assert_eq!(outcome2, aries::control::CommandOutcome::Completed);
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "repeat must make 0 model calls");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "repeat must make 0 model calls"
+    );
     let clicks: Vec<NormPoint> = desktop
         .recorded()
         .iter()
@@ -1702,8 +1747,8 @@ async fn semantic_action_two_click_saves_nothing() {
         control::{CommandOrigin, Envelope, Update},
         desktop::NormPoint,
         models::{
-            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorGoal,
-            MotorEvent, Output, Verdict, Verify,
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorEvent,
+            MotorGoal, Output, Verdict, Verify,
         },
     };
     use futures::{StreamExt, future::BoxFuture, stream};
@@ -1805,7 +1850,11 @@ async fn semantic_action_two_click_saves_nothing() {
             _ctx: Ctx,
             _input: Check,
         ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
-            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "ok".into(),
+                })
+            })
         }
     }
 
@@ -1824,7 +1873,12 @@ async fn semantic_action_two_click_saves_nothing() {
         }),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();
@@ -1864,8 +1918,8 @@ async fn semantic_action_password_field_is_never_saved() {
         control::{CommandOrigin, Envelope, Update},
         desktop::NormPoint,
         models::{
-            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorGoal,
-            MotorEvent, Output, Verdict, Verify,
+            Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, Motor, MotorEvent,
+            MotorGoal, Output, Verdict, Verify,
         },
     };
     use futures::{StreamExt, future::BoxFuture, stream};
@@ -1958,7 +2012,11 @@ async fn semantic_action_password_field_is_never_saved() {
             _ctx: Ctx,
             _input: Check,
         ) -> BoxFuture<'static, Result<Verdict, aries::models::ModelError>> {
-            Box::pin(async { Ok(Verdict::Confirmed { reason: "ok".into() }) })
+            Box::pin(async {
+                Ok(Verdict::Confirmed {
+                    reason: "ok".into(),
+                })
+            })
         }
     }
 
@@ -1977,7 +2035,12 @@ async fn semantic_action_password_field_is_never_saved() {
         }),
     }));
     desktop
-        .set_frame(make_marker_frame(1280, 720, (450, 340), [20, 110, 230, 255]))
+        .set_frame(make_marker_frame(
+            1280,
+            720,
+            (450, 340),
+            [20, 110, 230, 255],
+        ))
         .unwrap();
 
     let mut models: ModelBundle = build_models(&RoutingConfig::default()).unwrap();

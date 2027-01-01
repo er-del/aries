@@ -116,13 +116,18 @@ impl TurnEffort {
 /// Models documented to return HTTP 400 for `tool_choice` of type `tool` or `any`.
 pub(crate) fn rejects_forced_tool_choice(model_id: &str) -> bool {
     let m = model_id.trim().to_ascii_lowercase();
-    REJECT_FORCED_TOOL_FAMILIES.iter().any(|fam| m.contains(fam))
+    REJECT_FORCED_TOOL_FAMILIES
+        .iter()
+        .any(|fam| m.contains(fam))
 }
 
 /// Models documented to accept a per-message `output_config.effort`.
 pub(crate) fn supports_per_message_effort(model_id: &str) -> bool {
     let m = model_id.trim().to_ascii_lowercase();
-    if PER_MESSAGE_EFFORT_FAMILIES.iter().any(|fam| m.contains(fam)) {
+    if PER_MESSAGE_EFFORT_FAMILIES
+        .iter()
+        .any(|fam| m.contains(fam))
+    {
         return true;
     }
     // Claude Opus 5 (Opus 5.5 and 5.6 are handled above; 4.x models do not support it).
@@ -322,7 +327,10 @@ mod tests {
             "mythos-5-1",
             "mythos-5.2",
         ] {
-            assert!(rejects_forced_tool_choice(model), "expected reject for {model}");
+            assert!(
+                rejects_forced_tool_choice(model),
+                "expected reject for {model}"
+            );
         }
         for model in [
             "claude-haiku-5-5",
@@ -332,7 +340,10 @@ mod tests {
             "gpt-5",
             "",
         ] {
-            assert!(!rejects_forced_tool_choice(model), "expected allow for {model}");
+            assert!(
+                !rejects_forced_tool_choice(model),
+                "expected allow for {model}"
+            );
         }
     }
 
@@ -353,7 +364,10 @@ mod tests {
             "anthropic/claude-opus-5",
             "  CLAUDE-OPUS-5  ",
         ] {
-            assert!(supports_per_message_effort(model), "expected support for {model}");
+            assert!(
+                supports_per_message_effort(model),
+                "expected support for {model}"
+            );
         }
         for model in [
             "claude-opus-5-0",
@@ -364,7 +378,10 @@ mod tests {
             "gpt-5",
             "",
         ] {
-            assert!(!supports_per_message_effort(model), "expected no support for {model}");
+            assert!(
+                !supports_per_message_effort(model),
+                "expected no support for {model}"
+            );
         }
     }
 
@@ -382,10 +399,16 @@ mod tests {
         assert_eq!(effort_rank("MAX"), 4);
 
         for token in ["", "minimal", "lowest", "low", "unknown"] {
-            assert!(!effort_allows_thinking(token), "unexpected thinking for {token}");
+            assert!(
+                !effort_allows_thinking(token),
+                "unexpected thinking for {token}"
+            );
         }
         for token in ["medium", "high", "xhigh", "max"] {
-            assert!(effort_allows_thinking(token), "expected thinking for {token}");
+            assert!(
+                effort_allows_thinking(token),
+                "expected thinking for {token}"
+            );
         }
     }
 
@@ -403,7 +426,10 @@ mod tests {
             "opus-5-vs-sonnet-4",
             "café-opus-5",
         ] {
-            assert!(thinks_by_itself(model), "expected self-thinking for {model}");
+            assert!(
+                thinks_by_itself(model),
+                "expected self-thinking for {model}"
+            );
         }
         for model in [
             "claude-sonnet-4-20250514",
@@ -417,7 +443,10 @@ mod tests {
             "gpt-5",
             "",
         ] {
-            assert!(!thinks_by_itself(model), "expected no self-thinking for {model}");
+            assert!(
+                !thinks_by_itself(model),
+                "expected no self-thinking for {model}"
+            );
         }
     }
 
@@ -448,13 +477,55 @@ mod tests {
 
     #[test]
     fn should_use_auto_tool_choice_covers_every_branch() {
-        assert!(!should_use_auto_tool_choice("claude-sonnet-4-5", "low", false, false, true));
-        assert!(should_use_auto_tool_choice("claude-sonnet-4-5", "low", true, false, true));
-        assert!(should_use_auto_tool_choice("claude-sonnet-4-5", "low", false, true, true));
-        assert!(should_use_auto_tool_choice("claude-sonnet-5-5", "low", false, false, true));
-        assert!(!should_use_auto_tool_choice("claude-opus-5", "low", false, false, true));
-        assert!(should_use_auto_tool_choice("claude-opus-5", "low", false, false, false));
-        assert!(should_use_auto_tool_choice("claude-sonnet-4-5", "medium", false, false, true));
+        assert!(!should_use_auto_tool_choice(
+            "claude-sonnet-4-5",
+            "low",
+            false,
+            false,
+            true
+        ));
+        assert!(should_use_auto_tool_choice(
+            "claude-sonnet-4-5",
+            "low",
+            true,
+            false,
+            true
+        ));
+        assert!(should_use_auto_tool_choice(
+            "claude-sonnet-4-5",
+            "low",
+            false,
+            true,
+            true
+        ));
+        assert!(should_use_auto_tool_choice(
+            "claude-sonnet-5-5",
+            "low",
+            false,
+            false,
+            true
+        ));
+        assert!(!should_use_auto_tool_choice(
+            "claude-opus-5",
+            "low",
+            false,
+            false,
+            true
+        ));
+        assert!(should_use_auto_tool_choice(
+            "claude-opus-5",
+            "low",
+            false,
+            false,
+            false
+        ));
+        assert!(should_use_auto_tool_choice(
+            "claude-sonnet-4-5",
+            "medium",
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -476,7 +547,10 @@ mod tests {
     fn effective_thinking_budget_suppresses_plain_early_turns() {
         let twenty_six = vec!["word"; PLAIN_WORDS + 1].join(" ");
         assert_eq!(effective_thinking_budget(None, &twenty_six, 10), None);
-        assert_eq!(effective_thinking_budget(Some(2048), "open notepad", 1), None);
+        assert_eq!(
+            effective_thinking_budget(Some(2048), "open notepad", 1),
+            None
+        );
         assert_eq!(
             effective_thinking_budget(Some(2048), "open notepad", PLAIN_LOOKS),
             None
@@ -485,7 +559,10 @@ mod tests {
             effective_thinking_budget(Some(2048), "open notepad", PLAIN_LOOKS + 1),
             Some(2048)
         );
-        assert_eq!(effective_thinking_budget(Some(2048), &twenty_six, 1), Some(2048));
+        assert_eq!(
+            effective_thinking_budget(Some(2048), &twenty_six, 1),
+            Some(2048)
+        );
     }
 
     #[test]
@@ -532,8 +609,14 @@ mod tests {
             anthropic_beta_header(false, Some("claude-opus-5-5"), true).as_deref(),
             Some(PER_MESSAGE_EFFORT_BETA)
         );
-        assert_eq!(anthropic_beta_header(false, Some("claude-sonnet-4-5"), true), None);
-        assert_eq!(anthropic_beta_header(false, Some("claude-opus-5-5"), false), None);
+        assert_eq!(
+            anthropic_beta_header(false, Some("claude-sonnet-4-5"), true),
+            None
+        );
+        assert_eq!(
+            anthropic_beta_header(false, Some("claude-opus-5-5"), false),
+            None
+        );
         assert_eq!(
             anthropic_beta_header(true, None, true).as_deref(),
             Some(INTERLEAVED_THINKING_BETA)
@@ -575,7 +658,12 @@ mod tests {
         .build()
         .unwrap();
         assert_eq!(
-            req_ws.headers().get("anthropic-beta").unwrap().to_str().unwrap(),
+            req_ws
+                .headers()
+                .get("anthropic-beta")
+                .unwrap()
+                .to_str()
+                .unwrap(),
             INTERLEAVED_THINKING_BETA
         );
 

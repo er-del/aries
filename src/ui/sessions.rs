@@ -438,7 +438,10 @@ mod tests {
     #[test]
     fn redacts_secrets_strips_newlines_and_backs_up_corrupt_json() {
         let mut store = SessionStore::default();
-        store.record_turn("user", "key=sk-1234567890abcdefghijklmnop\nline2\u{2028}line3");
+        store.record_turn(
+            "user",
+            "key=sk-1234567890abcdefghijklmnop\nline2\u{2028}line3",
+        );
         let text = &store.active().turns[0].text;
         assert!(!text.contains("sk-1234567890abcdefghijklmnop"));
         assert!(!text.contains('\n'));

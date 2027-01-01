@@ -541,10 +541,7 @@ mod tests {
             Box::pin(async move { res })
         }
 
-        fn set_execution_mode(
-            &self,
-            mode: ExecutionMode,
-        ) -> BoxFuture<'_, Result<(), HostError>> {
+        fn set_execution_mode(&self, mode: ExecutionMode) -> BoxFuture<'_, Result<(), HostError>> {
             let mut st = self.state.lock().unwrap();
             if let Some(msg) = st.next_mode_err.take() {
                 return Box::pin(async move { Err(HostError::Unavailable(msg)) });

@@ -410,11 +410,14 @@ pub fn pinned_pack_for_model(id: &str) -> Option<&'static [PinnedPackFile]> {
 
 /// Compute lowercase hex SHA-256 of a file using streaming reads.
 pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("Read error on {}: {e}", path.display()))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Read error on {}: {e}", path.display()))?;
         if n == 0 {
             break;
         }
@@ -441,10 +444,7 @@ pub fn verify_pack_ready(dir: &Path, pack: &[PinnedPackFile]) -> Result<(), Stri
         }
         let actual_sha = file_sha256_hex(&path)?;
         if !actual_sha.eq_ignore_ascii_case(entry.sha256) {
-            return Err(format!(
-                "SHA-256 checksum mismatch for {}",
-                entry.filename
-            ));
+            return Err(format!("SHA-256 checksum mismatch for {}", entry.filename));
         }
     }
     crate::models::speech::local_sherpa::smoke_test_model_pack(dir)?;
@@ -563,7 +563,8 @@ where
                 return Err("Download cancelled.".into());
             }
             let final_path = dir.join(entry.filename);
-            let already_valid = fs::metadata(&final_path).is_ok_and(|m| m.is_file() && m.len() == entry.bytes)
+            let already_valid = fs::metadata(&final_path)
+                .is_ok_and(|m| m.is_file() && m.len() == entry.bytes)
                 && file_sha256_hex(&final_path)
                     .is_ok_and(|sha| sha.eq_ignore_ascii_case(entry.sha256));
             if already_valid {
@@ -594,7 +595,8 @@ where
                         let _ = fs::remove_file(&part_path);
                         return Err("Download cancelled.".into());
                     }
-                    let bytes = chunk.map_err(|e| format!("Stream error on {}: {e}", entry.filename))?;
+                    let bytes =
+                        chunk.map_err(|e| format!("Stream error on {}: {e}", entry.filename))?;
                     file.write_all(&bytes)
                         .map_err(|e| format!("Write error on {}: {e}", entry.filename))?;
                     done_bytes = done_bytes.saturating_add(bytes.len() as u64);
@@ -814,12 +816,27 @@ mod tests {
 
     #[test]
     fn local_stt_model_id_maps_catalog_specs_and_defaults() {
-        assert_eq!(local_stt_model_id_for_spec("parakeet:v2"), "parakeet-tdt-0.6b-v2");
-        assert_eq!(local_stt_model_id_for_spec("parakeet:v3"), "parakeet-tdt-0.6b-v3");
-        assert_eq!(local_stt_model_id_for_spec("whisper:small"), "whisper-small");
-        assert_eq!(local_stt_model_id_for_spec("whisper:turbo"), "whisper-large-v3-turbo");
+        assert_eq!(
+            local_stt_model_id_for_spec("parakeet:v2"),
+            "parakeet-tdt-0.6b-v2"
+        );
+        assert_eq!(
+            local_stt_model_id_for_spec("parakeet:v3"),
+            "parakeet-tdt-0.6b-v3"
+        );
+        assert_eq!(
+            local_stt_model_id_for_spec("whisper:small"),
+            "whisper-small"
+        );
+        assert_eq!(
+            local_stt_model_id_for_spec("whisper:turbo"),
+            "whisper-large-v3-turbo"
+        );
         assert_eq!(local_stt_model_id_for_spec(""), "parakeet-tdt-0.6b-v2");
-        assert_eq!(local_stt_model_id_for_spec("unknown"), "parakeet-tdt-0.6b-v2");
+        assert_eq!(
+            local_stt_model_id_for_spec("unknown"),
+            "parakeet-tdt-0.6b-v2"
+        );
     }
 
     fn test_spec(filename: &'static str, url: &'static str) -> LocalSttModelSpec {
@@ -1067,10 +1084,7 @@ mod tests {
 
     #[test]
     fn content_range_and_content_type_helpers() {
-        assert_eq!(
-            content_range_total("bytes 10-19/100"),
-            Some(100)
-        );
+        assert_eq!(content_range_total("bytes 10-19/100"), Some(100));
         assert_eq!(content_range_total("bytes 10-19/*"), None);
         assert!(is_error_content_type("text/html; charset=utf-8"));
         assert!(is_error_content_type("application/json"));

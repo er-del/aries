@@ -343,7 +343,8 @@ impl ElementCache {
 
     /// Invalidate any revision-bound entry belonging to `window_id`.
     pub fn invalidate_window_id(&mut self, window_id: &str) {
-        self.bound.retain(|_, entry| entry.key.window_id != window_id);
+        self.bound
+            .retain(|_, entry| entry.key.window_id != window_id);
     }
 
     /// Invalidate the cached elements for a single window (e.g. after a

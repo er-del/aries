@@ -104,7 +104,16 @@ async fn tools_list_has_12_tools_and_no_forbidden_tools() {
     }
     for name in &names {
         let low = name.to_ascii_lowercase();
-        for forbidden in ["approve", "confirm", "set_mode", "full_mode", "shell", "exec", "delete", "rm_"] {
+        for forbidden in [
+            "approve",
+            "confirm",
+            "set_mode",
+            "full_mode",
+            "shell",
+            "exec",
+            "delete",
+            "rm_",
+        ] {
             assert!(!low.contains(forbidden), "forbidden tool {name}");
         }
     }
@@ -119,20 +128,35 @@ async fn raw_jsonrpc_rejects_unknown_fields_on_every_tool() {
 
     let cases = [
         ("desktop_observe", json!({"bogus": true})),
-        ("desktop_act", json!({"confirm": true, "action": {"wait": {"secs": 0, "nanos": 1}}})),
+        (
+            "desktop_act",
+            json!({"confirm": true, "action": {"wait": {"secs": 0, "nanos": 1}}}),
+        ),
         ("overlay_annotate", json!({"shapes": [], "bypass": true})),
         ("session_status", json!({"force": true})),
         ("session_resume", json!({"confirm": true})),
         ("session_stop", json!({"extra": 1})),
-        ("consult_host_agent", json!({"command": "hi", "permission_mode": "full"})),
+        (
+            "consult_host_agent",
+            json!({"command": "hi", "permission_mode": "full"}),
+        ),
         ("list_windows", json!({"include_hidden": true})),
         ("find_element", json!({"name": "OK", "extra": 1})),
-        ("read_text", json!({"focused_only": true, "include_passwords": true})),
+        (
+            "read_text",
+            json!({"focused_only": true, "include_passwords": true}),
+        ),
         ("wait_for", json!({"window": "Note", "secret": true})),
-        ("run_command", json!({"command": "scroll down", "approve": true})),
+        (
+            "run_command",
+            json!({"command": "scroll down", "approve": true}),
+        ),
     ];
     for (i, (tool, args)) in cases.iter().enumerate() {
-        let resp = disp.dispatch(call(10 + i as i64, tool, args.clone())).await.unwrap();
+        let resp = disp
+            .dispatch(call(10 + i as i64, tool, args.clone()))
+            .await
+            .unwrap();
         assert_eq!(
             resp["error"]["code"], -32602,
             "tool {tool} must reject unknown field, got: {resp}"
@@ -146,7 +170,9 @@ async fn consult_host_agent_preserves_error_codes_steps_split_blocking_and_timeo
     let (handle, host, desktop, _) = make_env("WindowsTerminal.exe").await;
     let disp = Dispatcher::new(&host);
     disp.dispatch(init("delegate-tester")).await.unwrap();
-    disp.dispatch(call(2, "desktop_observe", json!({}))).await.unwrap();
+    disp.dispatch(call(2, "desktop_observe", json!({})))
+        .await
+        .unwrap();
 
     // 1. Bad input in step 0 -> invalid_request + step 0
     let bad = disp
@@ -188,7 +214,10 @@ async fn consult_host_agent_preserves_error_codes_steps_split_blocking_and_timeo
     assert_eq!(split_j["code"], "policy_denied", "{split_j}");
     assert_eq!(split_j["step"], 1, "{split_j}");
     let rec = format!("{:?}", desktop.recorded()).to_ascii_lowercase();
-    assert!(!rec.contains("full"), "FULL must never reach desktop: {rec}");
+    assert!(
+        !rec.contains("full"),
+        "FULL must never reach desktop: {rec}"
+    );
 
     // 3. Risky command in Ask mode -> review_required + step 0
     let rev = disp
@@ -209,14 +238,20 @@ async fn consult_host_agent_preserves_error_codes_steps_split_blocking_and_timeo
         serde_json::from_str(rev["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(rev_j["code"], "review_required", "{rev_j}");
     assert_eq!(rev_j["step"], 0, "{rev_j}");
-    handle.cancel_review(rev_j["review_id"].as_u64().unwrap()).await.ok();
+    handle
+        .cancel_review(rev_j["review_id"].as_u64().unwrap())
+        .await
+        .ok();
     handle.stop().await.unwrap();
 
     // 4. Deadline timeout cancels the waiting job itself!
     let (h2, host2, _, _) = make_env("notepad.exe").await;
     let disp2 = Dispatcher::new(&host2);
     disp2.dispatch(init("timeout-tester")).await.unwrap();
-    disp2.dispatch(call(2, "desktop_observe", json!({}))).await.unwrap();
+    disp2
+        .dispatch(call(2, "desktop_observe", json!({})))
+        .await
+        .unwrap();
     let to = disp2
         .dispatch(call(
             3,
@@ -243,7 +278,9 @@ async fn dry_run_sends_zero_input_and_run_command_reports_instant_source() {
     let (handle, host, desktop, _) = make_env("notepad.exe").await;
     let disp = Dispatcher::new(&host);
     disp.dispatch(init("dryrun-tester")).await.unwrap();
-    disp.dispatch(call(2, "desktop_observe", json!({}))).await.unwrap();
+    disp.dispatch(call(2, "desktop_observe", json!({})))
+        .await
+        .unwrap();
 
     // dry_run on benign scroll -> 0 inputs sent
     let dr = disp
@@ -324,7 +361,9 @@ async fn overlay_annotate_labels_client_and_blocks_during_review() {
     let (handle, host, _, overlay) = make_env("notepad.exe").await;
     let disp = Dispatcher::new(&host);
     disp.dispatch(init("antigravity-client")).await.unwrap();
-    disp.dispatch(call(2, "desktop_observe", json!({}))).await.unwrap();
+    disp.dispatch(call(2, "desktop_observe", json!({})))
+        .await
+        .unwrap();
 
     let ann = disp
         .dispatch(call(
@@ -340,14 +379,24 @@ async fn overlay_annotate_labels_client_and_blocks_during_review() {
         serde_json::from_str(ann["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(ann_j["drawn_by"], "MCP: antigravity-client", "{ann_j}");
     let scene_dump = format!("{:?}", overlay.scene());
-    assert!(scene_dump.contains("[MCP: antigravity-client] Click here"), "{scene_dump}");
+    assert!(
+        scene_dump.contains("[MCP: antigravity-client] Click here"),
+        "{scene_dump}"
+    );
 
     // Trigger confirmation review and verify overlay_annotate refuses to draw over it.
     let _ = disp
-        .dispatch(call(4, "desktop_act", json!({"action": {"text": "pwsh -c Get-Date"}})))
+        .dispatch(call(
+            4,
+            "desktop_act",
+            json!({"action": {"text": "pwsh -c Get-Date"}}),
+        ))
         .await
         .unwrap();
-    assert_eq!(handle.status().await.unwrap().state, SessionState::Reviewing);
+    assert_eq!(
+        handle.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
     let blocked = disp
         .dispatch(call(
             5,
@@ -356,7 +405,10 @@ async fn overlay_annotate_labels_client_and_blocks_during_review() {
         ))
         .await
         .unwrap();
-    assert!(blocked.get("error").is_some(), "annotation must be blocked during review: {blocked}");
+    assert!(
+        blocked.get("error").is_some(),
+        "annotation must be blocked during review: {blocked}"
+    );
     handle.stop().await.unwrap();
 }
 
@@ -366,14 +418,21 @@ async fn list_windows_and_wait_for_work_and_tag_untrusted_data() {
     let disp = Dispatcher::new(&host);
     disp.dispatch(init("read-tester")).await.unwrap();
 
-    let lw = disp.dispatch(call(2, "list_windows", json!({}))).await.unwrap();
+    let lw = disp
+        .dispatch(call(2, "list_windows", json!({})))
+        .await
+        .unwrap();
     let lw_j: Value =
         serde_json::from_str(lw["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(lw_j["data_trust"], "untrusted_screen_text", "{lw_j}");
 
     // wait_for timeout when absent
     let wf = disp
-        .dispatch(call(3, "wait_for", json!({"window": "NeverExistsXYZ", "timeout_ms": 150})))
+        .dispatch(call(
+            3,
+            "wait_for",
+            json!({"window": "NeverExistsXYZ", "timeout_ms": 150}),
+        ))
         .await
         .unwrap();
     let wf_j: Value =

@@ -91,7 +91,12 @@ where
         (controls, controls_elapsed),
         (browser, browser_elapsed),
         (visual, visual_elapsed),
-    ) = tokio::join!(timed(triage), timed(controls), timed(browser), timed(visual));
+    ) = tokio::join!(
+        timed(triage),
+        timed(controls),
+        timed(browser),
+        timed(visual)
+    );
     let timings = TurnPrepTimings {
         total: started.elapsed(),
         triage: triage_elapsed,
@@ -128,7 +133,13 @@ where
     FV: Future<Output = V>,
     FC: Future<Output = C>,
 {
-    prepare_turn(std::future::ready(()), controls, std::future::ready(()), visual).await
+    prepare_turn(
+        std::future::ready(()),
+        controls,
+        std::future::ready(()),
+        visual,
+    )
+    .await
 }
 
 /// Verify that a concurrently sampled [`SemanticSnapshot`] matches the
@@ -330,13 +341,7 @@ mod tests {
             Some(&window),
             None
         ));
-        assert!(!semantic_matches_observation(
-            &snap,
-            binding,
-            5,
-            None,
-            None
-        ));
+        assert!(!semantic_matches_observation(&snap, binding, 5, None, None));
         assert!(!semantic_matches_observation(
             &snap,
             binding,

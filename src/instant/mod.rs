@@ -210,16 +210,29 @@ fn parse_word_num(word: &str) -> Option<i32> {
 }
 
 fn is_valid_open_name(name: &str) -> bool {
-    name.chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '.' | '\'' | '&' | '+' | '~' | '/' | '-'))
+    name.chars().all(|c| {
+        c.is_alphanumeric() || matches!(c, ' ' | '_' | '.' | '\'' | '&' | '+' | '~' | '/' | '-')
+    })
 }
 
 fn match_shortcut(low: &str) -> Option<&'static str> {
     match low {
-        "find" | "find on page" | "find in page" | "find on this page" | "find in this page"
-        | "find on the page" | "find in the page" | "open find" | "open find bar"
-        | "open the find bar" | "show find" | "show find bar" | "show the find bar"
-        | "search on this page" | "search on the page" | "search this page"
+        "find"
+        | "find on page"
+        | "find in page"
+        | "find on this page"
+        | "find in this page"
+        | "find on the page"
+        | "find in the page"
+        | "open find"
+        | "open find bar"
+        | "open the find bar"
+        | "show find"
+        | "show find bar"
+        | "show the find bar"
+        | "search on this page"
+        | "search on the page"
+        | "search this page"
         | "search the page" => Some("find"),
         "back" | "go back" | "go back a page" => Some("back"),
         "forward" | "go forward" => Some("forward"),
@@ -291,9 +304,16 @@ pub fn match_intent(
     // Exact window-control API commands.
     if matches!(
         collapsed.as_str(),
-        "minimize" | "minimize this" | "minimize window" | "minimize this window"
-            | "minimize the window" | "minimise" | "minimise this" | "minimise window"
-            | "minimise this window" | "minimise the window"
+        "minimize"
+            | "minimize this"
+            | "minimize window"
+            | "minimize this window"
+            | "minimize the window"
+            | "minimise"
+            | "minimise this"
+            | "minimise window"
+            | "minimise this window"
+            | "minimise the window"
     ) {
         return Some(Intent::Minimize);
     }
@@ -410,15 +430,25 @@ pub fn match_intent(
     }
 
     match collapsed.as_str() {
-        "next tab" | "go to next tab" | "go to the next tab" | "switch to next tab"
+        "next tab"
+        | "go to next tab"
+        | "go to the next tab"
+        | "switch to next tab"
         | "switch to the next tab" => {
             return Some(Intent::Press {
                 keys: vec!["ctrl", "tab"],
             });
         }
-        "previous tab" | "prev tab" | "go to previous tab" | "go to prev tab"
-        | "go to the previous tab" | "go to the prev tab" | "switch to previous tab"
-        | "switch to prev tab" | "switch to the previous tab" | "switch to the prev tab" => {
+        "previous tab"
+        | "prev tab"
+        | "go to previous tab"
+        | "go to prev tab"
+        | "go to the previous tab"
+        | "go to the prev tab"
+        | "switch to previous tab"
+        | "switch to prev tab"
+        | "switch to the previous tab"
+        | "switch to the prev tab" => {
             return Some(Intent::Press {
                 keys: vec!["ctrl", "shift", "tab"],
             });
@@ -546,8 +576,13 @@ pub fn match_intent(
     {
         if matches!(
             collapsed.as_str(),
-            "again" | "once more" | "one more time" | "keep going" | "keep scrolling"
-                | "scroll more" | "more"
+            "again"
+                | "once more"
+                | "one more time"
+                | "keep going"
+                | "keep scrolling"
+                | "scroll more"
+                | "more"
         ) {
             return Some(Intent::RepeatScroll {
                 dx: last.dx,
@@ -557,7 +592,11 @@ pub fn match_intent(
         }
         if matches!(
             collapsed.as_str(),
-            "a little more" | "little more" | "a tiny bit more" | "a bit more" | "bit more"
+            "a little more"
+                | "little more"
+                | "a tiny bit more"
+                | "a bit more"
+                | "bit more"
                 | "a wee bit more"
         ) {
             return Some(Intent::RepeatScroll {
@@ -588,8 +627,13 @@ fn match_scroll(collapsed: &str, last_scroll: Option<LastScroll>, now: Instant) 
     }
     if matches!(
         collapsed,
-        "another page" | "one more page" | "next page" | "another full page"
-            | "another screen" | "another" | "another one"
+        "another page"
+            | "one more page"
+            | "next page"
+            | "another full page"
+            | "another screen"
+            | "another"
+            | "another one"
     ) {
         if let Some(last) = last_scroll
             && now.saturating_duration_since(last.at) <= REPEAT_WINDOW
@@ -640,7 +684,10 @@ fn match_scroll(collapsed: &str, last_scroll: Option<LastScroll>, now: Instant) 
     }
     let tail = rest.join(" ");
     // Page scrolls: "half a page", "2 pages", "a full page"
-    if matches!(tail.as_str(), "half a page" | "half page" | "half of a page" | "half a screen") {
+    if matches!(
+        tail.as_str(),
+        "half a page" | "half page" | "half of a page" | "half a screen"
+    ) {
         return Some(Intent::Scroll {
             dx: 0,
             dy: 0,
@@ -855,7 +902,10 @@ mod tests {
             match_intent("close tab", None, now, Some("msedge.exe")),
             Some(Intent::CloseTab)
         );
-        assert_eq!(match_intent("close tab", None, now, Some("notepad.exe")), None);
+        assert_eq!(
+            match_intent("close tab", None, now, Some("notepad.exe")),
+            None
+        );
     }
 
     #[test]
@@ -890,7 +940,12 @@ mod tests {
             dy: 360,
         };
         assert_eq!(
-            match_intent("a little more", Some(last), t0 + Duration::from_secs(5), None),
+            match_intent(
+                "a little more",
+                Some(last),
+                t0 + Duration::from_secs(5),
+                None
+            ),
             Some(Intent::RepeatScroll {
                 dx: 0,
                 dy: 360,

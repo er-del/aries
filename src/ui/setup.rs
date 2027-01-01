@@ -183,7 +183,9 @@ mod tests {
             ComponentHandle,
             platform::{
                 Platform, PlatformError, WindowAdapter,
-                software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+                software_renderer::{
+                    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+                },
             },
         };
         use std::{cell::RefCell, path::PathBuf, rc::Rc};

@@ -12,9 +12,7 @@ use std::{
 use futures::{StreamExt, stream};
 
 use crate::{
-    audio::{
-        VoiceSessionEvent, VoiceSessionMachine, VoiceStage, log_voice_stage,
-    },
+    audio::{VoiceSessionEvent, VoiceSessionMachine, VoiceStage, log_voice_stage},
     models::{Ctx, Input, ModelError, Output, Pcm, ProfileConfig, Speech, SpeechEvent},
 };
 
@@ -128,7 +126,9 @@ impl LocalSherpaSpeech {
         let model_dir = profile
             .endpoint
             .as_deref()
-            .filter(|e| !e.trim().is_empty() && !e.starts_with("http") && !e.starts_with("local://"))
+            .filter(|e| {
+                !e.trim().is_empty() && !e.starts_with("http") && !e.starts_with("local://")
+            })
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 resolve_model_dir(&model_id)

@@ -12,8 +12,8 @@ use super::{
 use crate::{
     control::{
         ActionPacing, CommandOrigin, CommandOutcome, ControlError, ControlHandle, ControlStatus,
-        Envelope, ExecutionMode, FullModeToken, GrantOwner, ResultMsg, ReviewOutcome,
-        SessionEvent, SessionResetOutcome, SessionResetReason, SessionState, Update,
+        Envelope, ExecutionMode, FullModeToken, GrantOwner, ResultMsg, ReviewOutcome, SessionEvent,
+        SessionResetOutcome, SessionResetReason, SessionState, Update,
     },
     desktop::{CaptureRequest, FRAME_HISTORY_BYTES, Observation, Rect},
 };
@@ -51,10 +51,7 @@ impl LocalHost {
 
     /// Attach the shared platform audio backend so UI surfaces can poll its
     /// lock-free [`crate::audio::AudioMeter`] and diagnostics snapshot directly.
-    pub fn with_audio(
-        mut self,
-        audio: Option<Arc<dyn crate::audio::AudioBackend>>,
-    ) -> Self {
+    pub fn with_audio(mut self, audio: Option<Arc<dyn crate::audio::AudioBackend>>) -> Self {
         self.audio = audio;
         self
     }

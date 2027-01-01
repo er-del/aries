@@ -94,7 +94,11 @@ pub fn parse_listed_models(json_text: &str) -> Result<Vec<SiwcModelOption>, Mode
 
 /// Build a compliant SIWC `/v1/responses` JSON body (`store: false`, `stream: true`, no forbidden fields,
 /// explicit `role: "system"` items converted to `developer`).
-pub fn build_responses_body(model_slug: &str, instructions: Option<&str>, mut input: Vec<Value>) -> Value {
+pub fn build_responses_body(
+    model_slug: &str,
+    instructions: Option<&str>,
+    mut input: Vec<Value>,
+) -> Value {
     for item in &mut input {
         if item.get("role").and_then(Value::as_str) == Some("system") {
             item["role"] = json!("developer");
@@ -453,7 +457,8 @@ impl crate::models::Brain for SiwcBrain {
         let client = self.client.clone();
         let model = self.model.clone();
         let history = self.history.clone();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<crate::models::BrainEvent, ModelError>>();
+        let (tx, rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<crate::models::BrainEvent, ModelError>>();
         tokio::spawn(async move {
             use futures::StreamExt as _;
             while let Some(item) = input.next().await {
@@ -473,7 +478,8 @@ impl crate::models::Brain for SiwcBrain {
                 let tx_delta = tx.clone();
                 let res = client
                     .stream_responses(&model, None, snapshot, move |delta| {
-                        let _ = tx_delta.send(Ok(crate::models::BrainEvent::TextDelta(delta.to_string())));
+                        let _ = tx_delta
+                            .send(Ok(crate::models::BrainEvent::TextDelta(delta.to_string())));
                     })
                     .await;
                 match res {
@@ -551,9 +557,21 @@ mod tests {
     fn distinguishes_completed_failed_incomplete_and_interrupted() {
         let mut deltas = String::new();
         let mut p = SseParser::default();
-        assert!(consume_sse_chunk(&mut p, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n", &mut |d| deltas.push_str(d)).is_none());
+        assert!(
+            consume_sse_chunk(
+                &mut p,
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n",
+                &mut |d| deltas.push_str(d)
+            )
+            .is_none()
+        );
         let done = consume_sse_chunk(&mut p, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"lo\"}\n\ndata: {\"type\":\"response.completed\"}\n\n", &mut |d| deltas.push_str(d)).unwrap();
-        assert_eq!(done, StreamOutcome::Completed { text: "Hello".into() });
+        assert_eq!(
+            done,
+            StreamOutcome::Completed {
+                text: "Hello".into()
+            }
+        );
         assert_eq!(deltas, "Hello");
 
         let mut p2 = SseParser::default();
@@ -578,7 +596,12 @@ mod tests {
             &mut |_| {},
         )
         .unwrap();
-        assert_eq!(inc, StreamOutcome::Incomplete { reason: "max_tokens".into() });
+        assert_eq!(
+            inc,
+            StreamOutcome::Incomplete {
+                reason: "max_tokens".into()
+            }
+        );
     }
 
     #[test]
@@ -596,9 +619,18 @@ mod tests {
         let split_idx = full.windows(2).position(|w| w == [0xF0, 0x9F]).unwrap() + 2;
         let mut parser = SseParser::default();
         let mut deltas = String::new();
-        assert!(consume_sse_bytes(&mut parser, &full[..split_idx], &mut |d| deltas.push_str(d)).is_none());
-        let done = consume_sse_bytes(&mut parser, &full[split_idx..], &mut |d| deltas.push_str(d)).unwrap();
-        assert_eq!(done, StreamOutcome::Completed { text: "café 🚀".into() });
+        assert!(
+            consume_sse_bytes(&mut parser, &full[..split_idx], &mut |d| deltas.push_str(d))
+                .is_none()
+        );
+        let done = consume_sse_bytes(&mut parser, &full[split_idx..], &mut |d| deltas.push_str(d))
+            .unwrap();
+        assert_eq!(
+            done,
+            StreamOutcome::Completed {
+                text: "café 🚀".into()
+            }
+        );
         assert_eq!(deltas, "café 🚀");
 
         let msg = format_siwc_error_code(
@@ -628,6 +660,10 @@ mod tests {
 
     #[tokio::test]
     async fn responses_refreshes_once_on_401_and_retries_with_new_token() {
+        use crate::models::siwc_auth::{
+            REQUIRED_DIRECT_SCOPE, SiwcAccountRecord, SiwcEndpoints, SiwcError, SiwcRegistry,
+            SiwcSecretStore, SiwcTokenSet, now_unix,
+        };
         use std::sync::{
             Arc, Mutex as StdMutex,
             atomic::{AtomicUsize, Ordering},
@@ -635,10 +671,6 @@ mod tests {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
-        };
-        use crate::models::siwc_auth::{
-            REQUIRED_DIRECT_SCOPE, SiwcAccountRecord, SiwcEndpoints, SiwcError, SiwcRegistry,
-            SiwcSecretStore, SiwcTokenSet, now_unix,
         };
 
         #[derive(Default)]
@@ -669,7 +701,9 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = server.accept().await else { break };
+                let Ok((mut s, _)) = server.accept().await else {
+                    break;
+                };
                 let mut buf = vec![0u8; 8192];
                 let Ok(n) = s.read(&mut buf).await else { break };
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -695,10 +729,17 @@ mod tests {
                         body.len()
                     )
                 } else if path == "/v1/responses" {
-                    if let Some(auth_val) = req.lines().skip(1).take_while(|l| !l.is_empty()).find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
-                    }) {
+                    if let Some(auth_val) = req
+                        .lines()
+                        .skip(1)
+                        .take_while(|l| !l.is_empty())
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                    {
                         sa.lock().unwrap().push(auth_val);
                     }
                     let hit = rh.fetch_add(1, Ordering::AcqRel) + 1;
@@ -716,7 +757,8 @@ mod tests {
                         )
                     }
                 } else {
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .into()
                 };
                 let _ = s.write_all(resp.as_bytes()).await;
             }
@@ -764,9 +806,12 @@ mod tests {
         let client = SiwcResponsesClient::new(format!("{base}/v1"), auth);
         let mut deltas = String::new();
         let out = client
-            .stream_responses("gpt-6-luna", None, vec![json!({"role":"user","content":"hi"})], |d| {
-                deltas.push_str(d)
-            })
+            .stream_responses(
+                "gpt-6-luna",
+                None,
+                vec![json!({"role":"user","content":"hi"})],
+                |d| deltas.push_str(d),
+            )
             .await
             .unwrap();
         assert_eq!(out, StreamOutcome::Completed { text: "ok".into() });
@@ -786,6 +831,9 @@ mod tests {
         assert!(msg.contains("HTTP 500"), "{msg}");
 
         let msg_403 = format_siwc_error_code(403, "", "token sk-1234567890abcdefghijklmnop");
-        assert!(!msg_403.contains("sk-1234567890abcdefghijklmnop"), "{msg_403}");
+        assert!(
+            !msg_403.contains("sk-1234567890abcdefghijklmnop"),
+            "{msg_403}"
+        );
     }
 }

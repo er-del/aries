@@ -246,9 +246,11 @@ impl JsonlLedger {
         &self,
         days: usize,
     ) -> io::Result<Vec<super::action_log::ActionLogRecord>> {
-        self.read("action_log", days, |r: &super::action_log::ActionLogRecord, day| {
-            date(r.timestamp_ms / DAY_MS) == day
-        })
+        self.read(
+            "action_log",
+            days,
+            |r: &super::action_log::ActionLogRecord, day| date(r.timestamp_ms / DAY_MS) == day,
+        )
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -289,8 +291,15 @@ impl TelemetrySink for JsonlLedger {
                     };
                     eprintln!(
                         "[TOKENS] role={} provider={} model={} in={} (cached={}) out={} imgs={} retries={} cost={}",
-                        r.role, r.provider, r.model, r.input_tokens, r.cached_tokens,
-                        r.output_tokens, r.images_sent, r.retries, cost
+                        r.role,
+                        r.provider,
+                        r.model,
+                        r.input_tokens,
+                        r.cached_tokens,
+                        r.output_tokens,
+                        r.images_sent,
+                        r.retries,
+                        cost
                     );
                 }
                 self.append("usage", r.timestamp_ms, &r)
@@ -322,7 +331,12 @@ impl TelemetrySink for JsonlLedger {
                         .unwrap_or_default();
                     eprintln!(
                         "[ACTION] {:?} ({:?}) {} {} -> {:?}{}",
-                        r.source, r.permission_mode, r.action_kind, r.target_summary, r.outcome, reason
+                        r.source,
+                        r.permission_mode,
+                        r.action_kind,
+                        r.target_summary,
+                        r.outcome,
+                        reason
                     );
                 }
                 self.append("action_log", r.timestamp_ms, &r)

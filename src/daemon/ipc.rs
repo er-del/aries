@@ -9,8 +9,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::{
-    DaemonServer, DaemonStatus, GrantOwner, InstanceMetadata,
-    RuntimeSettings, RuntimeSettingsPatch,
+    DaemonServer, DaemonStatus, GrantOwner, InstanceMetadata, RuntimeSettings, RuntimeSettingsPatch,
 };
 #[cfg(unix)]
 #[path = "ipc/unix.rs"]
@@ -239,9 +238,7 @@ pub fn default_ipc_endpoint() -> PathBuf {
     {
         crate::config::default_config_dir()
             .map(|dir| transport::resolve_endpoint(dir.join("run").join("aries.sock")))
-            .unwrap_or_else(|| {
-                PathBuf::from(format!("/tmp/aries-{}/aries.sock", transport::uid()))
-            })
+            .unwrap_or_else(|| PathBuf::from(format!("/tmp/aries-{}/aries.sock", transport::uid())))
     }
     #[cfg(windows)]
     {

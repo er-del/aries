@@ -4,7 +4,6 @@ pub mod support;
 
 use std::{sync::Arc, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     control::{
         Action, ControlHandle, ExecutionMode, PauseCause, ResultMsg, SessionEvent, SessionState,
@@ -20,6 +19,7 @@ use aries::{
         aggregate, brain, speech,
     },
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{
     SinkExt, StreamExt,
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
@@ -2451,9 +2451,7 @@ async fn a_stalled_pointing_canvas_cannot_block_physical_escape() {
 
 #[tokio::test]
 async fn pointer_hint_is_replaced_by_physical_f8_and_only_the_clear_restores_clean_evidence() {
-    use aries::host::{
-        CompanionSignal, ExternalHost, ExternalReply, ExternalRequest, PointerHint,
-    };
+    use aries::host::{CompanionSignal, ExternalHost, ExternalReply, ExternalRequest, PointerHint};
 
     let (io, owner, mut ws, source, clean, mut events) =
         pointing_session_with_receipts(ExecutionMode::Standard, true).await;

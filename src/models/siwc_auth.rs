@@ -88,7 +88,9 @@ impl Default for SiwcEndpoints {
 pub enum SiwcError {
     #[error("Sign-in cancelled or denied: {0}")]
     AccessDenied(String),
-    #[error("Permission '{REQUIRED_DIRECT_SCOPE}' was not granted. ChatGPT plan usage cannot run without it.")]
+    #[error(
+        "Permission '{REQUIRED_DIRECT_SCOPE}' was not granted. ChatGPT plan usage cannot run without it."
+    )]
     MissingDirectScope,
     #[error("OAuth state verification failed (possible stale or tampered callback).")]
     InvalidState,
@@ -165,12 +167,15 @@ impl SiwcRegistry {
             fs::create_dir_all(parent).map_err(|e| SiwcError::Storage(e.to_string()))?;
         }
         let tmp = path.with_extension(format!("json.{}.tmp", Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| SiwcError::Storage(e.to_string()))?;
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|e| SiwcError::Storage(e.to_string()))?;
         {
             use std::io::Write;
             let mut file = fs::File::create(&tmp).map_err(|e| SiwcError::Storage(e.to_string()))?;
-            file.write_all(&bytes).map_err(|e| SiwcError::Storage(e.to_string()))?;
-            file.sync_all().map_err(|e| SiwcError::Storage(e.to_string()))?;
+            file.write_all(&bytes)
+                .map_err(|e| SiwcError::Storage(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| SiwcError::Storage(e.to_string()))?;
         }
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -363,7 +368,10 @@ fn load_tokens_chunked(
         for idx in 0..manifest.chunks {
             let cname = format!("{base_name}_c{idx}");
             let part = kv.read_entry(&cname)?.ok_or_else(|| {
-                SiwcError::Storage(format!("Missing SIWC token chunk {idx}/{}", manifest.chunks))
+                SiwcError::Storage(format!(
+                    "Missing SIWC token chunk {idx}/{}",
+                    manifest.chunks
+                ))
             })?;
             combined.push_str(part.expose());
         }
@@ -408,7 +416,13 @@ impl CredManSiwcStore {
     fn key_name(account_id: &str) -> String {
         let safe: String = account_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         format!("siwc_tok_{safe}")
     }
@@ -628,8 +642,8 @@ pub fn build_authorize_url(
     id_token_hint: Option<&str>,
     login_hint: Option<&str>,
 ) -> Result<String, SiwcError> {
-    let base =
-        Url::parse(&endpoints.authorize_url).map_err(|e| SiwcError::InvalidClient(e.to_string()))?;
+    let base = Url::parse(&endpoints.authorize_url)
+        .map_err(|e| SiwcError::InvalidClient(e.to_string()))?;
     let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(12);
     if let Some(issued) = &pending.existing_client_id {
         pairs.push(("client_id", issued));
@@ -655,7 +669,13 @@ pub fn build_authorize_url(
 
     let query = pairs
         .into_iter()
-        .map(|(k, v)| format!("{}={}", percent_encode_rfc3986(k), percent_encode_rfc3986(v)))
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                percent_encode_rfc3986(k),
+                percent_encode_rfc3986(v)
+            )
+        })
         .collect::<Vec<_>>()
         .join("&");
     let mut out: String = base.into();
@@ -784,7 +804,9 @@ pub fn verify_id_token(
     } else if jwks.keys.len() == 1 {
         &jwks.keys[0]
     } else {
-        return Err(SiwcError::InvalidIdToken("Missing kid for multi-key JWKS".into()));
+        return Err(SiwcError::InvalidIdToken(
+            "Missing kid for multi-key JWKS".into(),
+        ));
     };
 
     match header.alg.as_str() {
@@ -816,7 +838,9 @@ pub fn verify_id_token(
             let der = rsa_jwk_to_der(&n, &e);
             UnparsedPublicKey::new(&signature::RSA_PKCS1_2048_8192_SHA256, der)
                 .verify(signed_input.as_bytes(), &sig)
-                .map_err(|_| SiwcError::InvalidIdToken("RS256 signature verification failed".into()))?;
+                .map_err(|_| {
+                    SiwcError::InvalidIdToken("RS256 signature verification failed".into())
+                })?;
         }
         "ES256" => {
             if jwk.kty != "EC" || jwk.crv.as_deref() != Some("P-256") {
@@ -844,7 +868,9 @@ pub fn verify_id_token(
                 )
                 .map_err(|_| SiwcError::InvalidIdToken("Invalid EC y".into()))?;
             if x.len() != 32 || y.len() != 32 {
-                return Err(SiwcError::InvalidIdToken("Invalid P-256 coordinate length".into()));
+                return Err(SiwcError::InvalidIdToken(
+                    "Invalid P-256 coordinate length".into(),
+                ));
             }
             let mut uncompressed = Vec::with_capacity(65);
             uncompressed.push(0x04);
@@ -852,7 +878,9 @@ pub fn verify_id_token(
             uncompressed.extend_from_slice(&y);
             UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, uncompressed)
                 .verify(signed_input.as_bytes(), &sig)
-                .map_err(|_| SiwcError::InvalidIdToken("ES256 signature verification failed".into()))?;
+                .map_err(|_| {
+                    SiwcError::InvalidIdToken("ES256 signature verification failed".into())
+                })?;
         }
         other => {
             return Err(SiwcError::InvalidIdToken(format!(
@@ -876,7 +904,9 @@ pub fn verify_id_token(
     if let Some(azp) = claims.azp.as_deref()
         && azp != expected_client_id
     {
-        return Err(SiwcError::InvalidIdToken("Authorized party mismatch".into()));
+        return Err(SiwcError::InvalidIdToken(
+            "Authorized party mismatch".into(),
+        ));
     }
     if matches!(&claims.aud, AudienceClaim::Many(list) if list.len() > 1)
         && claims.azp.as_deref() != Some(expected_client_id)
@@ -933,10 +963,12 @@ pub fn parse_callback_query(request_line: &str) -> Result<CallbackParams, SiwcEr
     if let Some(raw_query) = url.query() {
         for pair in raw_query.split('&').filter(|p| !p.is_empty()) {
             let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-            let k = percent_decode_strict(raw_k)
-                .ok_or_else(|| SiwcError::Callback("Invalid percent encoding in callback.".into()))?;
-            let v = percent_decode_strict(raw_v)
-                .ok_or_else(|| SiwcError::Callback("Invalid percent encoding in callback.".into()))?;
+            let k = percent_decode_strict(raw_k).ok_or_else(|| {
+                SiwcError::Callback("Invalid percent encoding in callback.".into())
+            })?;
+            let v = percent_decode_strict(raw_v).ok_or_else(|| {
+                SiwcError::Callback("Invalid percent encoding in callback.".into())
+            })?;
             match k.as_str() {
                 "code" => {
                     if out.code.is_some() {
@@ -1214,8 +1246,8 @@ impl SiwcAuthManager {
             .port();
         let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
 
-        let existing = existing_account_id
-            .and_then(|id| reg.accounts.iter().find(|a| a.account_id == id));
+        let existing =
+            existing_account_id.and_then(|id| reg.accounts.iter().find(|a| a.account_id == id));
         // Keep saved JWTs out of browser URLs (OS openers expose command-line args);
         // the verified `sub` claim binds returning profiles instead.
         let login_hint = existing
@@ -1325,8 +1357,12 @@ impl SiwcAuthManager {
             }
 
             let html = match &result {
-                Ok(_) => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Signed in to Aries</h2><p>You can close this browser tab and return to Aries.</p></body></html>",
-                Err(_) => "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Sign-in did not complete</h2><p>Return to Aries for details.</p></body></html>",
+                Ok(_) => {
+                    "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Signed in to Aries</h2><p>You can close this browser tab and return to Aries.</p></body></html>"
+                }
+                Err(_) => {
+                    "<html><body style='font-family:sans-serif;background:#000;color:#fff;padding:40px'><h2>Sign-in did not complete</h2><p>Return to Aries for details.</p></body></html>"
+                }
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
@@ -1597,8 +1633,8 @@ impl SiwcAuthManager {
                 return (Err(SiwcError::InvalidClient(msg)), None, false);
             }
             if err_code == "invalid_grant" {
-                let is_unverified_pending = pending.existing_account_id.is_none()
-                    && pending.existing_client_id.is_some();
+                let is_unverified_pending =
+                    pending.existing_account_id.is_none() && pending.existing_client_id.is_some();
                 if is_unverified_pending {
                     let _ = self.clear_pending_registration();
                 }
@@ -1616,7 +1652,11 @@ impl SiwcAuthManager {
                     true,
                 );
             }
-            return (Err(SiwcError::Transient(msg)), Some(issued_client_id), false);
+            return (
+                Err(SiwcError::Transient(msg)),
+                Some(issued_client_id),
+                false,
+            );
         }
 
         let res = self
@@ -1631,7 +1671,6 @@ impl SiwcAuthManager {
         issued_client_id: String,
         body: &str,
     ) -> Result<SiwcAccountSummary, SiwcError> {
-
         let tok_resp: TokenEndpointResponse = serde_json::from_str(body)
             .map_err(|_| SiwcError::Transient("Malformed token endpoint JSON".into()))?;
         trace_siwc("token_exchange_ok");
@@ -1676,7 +1715,10 @@ impl SiwcAuthManager {
         let label = if !identity.email.is_empty() {
             identity.email.clone()
         } else {
-            format!("ChatGPT ({})", &issued_client_id[..issued_client_id.len().min(10)])
+            format!(
+                "ChatGPT ({})",
+                &issued_client_id[..issued_client_id.len().min(10)]
+            )
         };
         let now = now_unix();
         let token_set = SiwcTokenSet {
@@ -1766,10 +1808,9 @@ impl SiwcAuthManager {
         let acct = reg
             .active_account()
             .ok_or_else(|| SiwcError::ReauthRequired("No ChatGPT account connected.".into()))?;
-        let tokens = self
-            .secrets
-            .load_tokens(&acct.account_id)?
-            .ok_or_else(|| SiwcError::ReauthRequired("Saved session cleared; please sign in.".into()))?;
+        let tokens = self.secrets.load_tokens(&acct.account_id)?.ok_or_else(|| {
+            SiwcError::ReauthRequired("Saved session cleared; please sign in.".into())
+        })?;
 
         if !tokens.has_direct_scope() {
             return Err(SiwcError::MissingDirectScope);
@@ -1782,7 +1823,9 @@ impl SiwcAuthManager {
                 return Ok(SecretValue::new(tokens.access_token.clone()));
             }
             if still_usable
-                && tokens.earliest_refresh_at.is_some_and(|earliest| now < earliest)
+                && tokens
+                    .earliest_refresh_at
+                    .is_some_and(|earliest| now < earliest)
             {
                 return Ok(SecretValue::new(tokens.access_token.clone()));
             }
@@ -1824,12 +1867,8 @@ impl SiwcAuthManager {
         let req_id = extract_request_id(resp.headers());
         let body = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            let (code, msg) = parse_oauth_error(
-                status.as_u16(),
-                req_id.as_deref(),
-                &body,
-                "Refresh failed",
-            );
+            let (code, msg) =
+                parse_oauth_error(status.as_u16(), req_id.as_deref(), &body, "Refresh failed");
             trace_siwc(&format!("refresh_err msg={msg}"));
             if TERMINAL_REFRESH_CODES.contains(&code.as_str()) {
                 let _ = self.secrets.delete_tokens(&acct.account_id);
@@ -1984,7 +2023,9 @@ mod tests {
             None,
             None,
         );
-        let u_new = build_authorize_url(&ep, "urn:uuid:abc", &p_new.redirect_uri, &p_new, None, None).unwrap();
+        let u_new =
+            build_authorize_url(&ep, "urn:uuid:abc", &p_new.redirect_uri, &p_new, None, None)
+                .unwrap();
         assert!(u_new.contains("client_id=dynamic_agent_client"));
         assert!(u_new.contains("agent_name_hint=Aries"));
         assert!(u_new.contains("chatgpt.tokens.use.direct"));
@@ -1997,7 +2038,15 @@ mod tests {
             Some("acct1".into()),
             Some("oaiapp_123".into()),
         );
-        let u_ret = build_authorize_url(&ep, "urn:uuid:abc", &p_ret.redirect_uri, &p_ret, Some("idt"), Some("a@b.com")).unwrap();
+        let u_ret = build_authorize_url(
+            &ep,
+            "urn:uuid:abc",
+            &p_ret.redirect_uri,
+            &p_ret,
+            Some("idt"),
+            Some("a@b.com"),
+        )
+        .unwrap();
         assert!(u_ret.contains("client_id=oaiapp_123"));
         assert!(!u_ret.contains("agent_name_hint="));
         assert!(u_ret.contains("id_token_hint=idt"));
@@ -2028,12 +2077,60 @@ mod tests {
             "email": "user@example.com"
         });
         let (jwt, jwks) = sign_es256_jwt(&kp, "k1", &claims);
-        let id = verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now).unwrap();
+        let id = verify_id_token(
+            &jwt,
+            &jwks,
+            "https://auth.openai.com",
+            "oaiapp_test",
+            "nonce_ok",
+            now,
+        )
+        .unwrap();
         assert_eq!(id.sub, "user_42");
-        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "wrong", "nonce_ok", now).is_err());
-        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "bad_nonce", now).is_err());
-        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now + 659).is_ok()); // 59s skew within 60s tolerance
-        assert!(verify_id_token(&jwt, &jwks, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now + 661).is_err());
+        assert!(
+            verify_id_token(
+                &jwt,
+                &jwks,
+                "https://auth.openai.com",
+                "wrong",
+                "nonce_ok",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            verify_id_token(
+                &jwt,
+                &jwks,
+                "https://auth.openai.com",
+                "oaiapp_test",
+                "bad_nonce",
+                now
+            )
+            .is_err()
+        );
+        assert!(
+            verify_id_token(
+                &jwt,
+                &jwks,
+                "https://auth.openai.com",
+                "oaiapp_test",
+                "nonce_ok",
+                now + 659
+            )
+            .is_ok()
+        ); // 59s skew within 60s tolerance
+        assert!(
+            verify_id_token(
+                &jwt,
+                &jwks,
+                "https://auth.openai.com",
+                "oaiapp_test",
+                "nonce_ok",
+                now + 661
+            )
+            .is_err()
+        );
         let multi_aud = serde_json::json!({
             "iss": "https://auth.openai.com",
             "aud": ["oaiapp_test", "other_aud"],
@@ -2042,7 +2139,17 @@ mod tests {
             "sub": "user_42"
         });
         let (jwt_no_azp, jwks_m) = sign_es256_jwt(&kp, "k1", &multi_aud);
-        assert!(verify_id_token(&jwt_no_azp, &jwks_m, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now).is_err());
+        assert!(
+            verify_id_token(
+                &jwt_no_azp,
+                &jwks_m,
+                "https://auth.openai.com",
+                "oaiapp_test",
+                "nonce_ok",
+                now
+            )
+            .is_err()
+        );
         let bad_azp = serde_json::json!({
             "iss": "https://auth.openai.com",
             "aud": ["oaiapp_test", "other_aud"],
@@ -2052,7 +2159,17 @@ mod tests {
             "sub": "user_42"
         });
         let (jwt_bad_azp, jwks_b) = sign_es256_jwt(&kp, "k1", &bad_azp);
-        assert!(verify_id_token(&jwt_bad_azp, &jwks_b, "https://auth.openai.com", "oaiapp_test", "nonce_ok", now).is_err());
+        assert!(
+            verify_id_token(
+                &jwt_bad_azp,
+                &jwks_b,
+                "https://auth.openai.com",
+                "oaiapp_test",
+                "nonce_ok",
+                now
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2086,11 +2203,19 @@ mod tests {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = server.accept().await else { break };
+                let Ok((mut s, _)) = server.accept().await else {
+                    break;
+                };
                 let mut buf = vec![0u8; 8192];
                 let Ok(n) = s.read(&mut buf).await else { break };
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let reply = if path == "/.well-known/openid-configuration" {
                     serde_json::json!({
@@ -2137,7 +2262,10 @@ mod tests {
                     })
                     .to_string()
                 } else if path == "/token" && body.contains("grant_type=refresh_token") {
-                    assert!(!body.contains("scope="), "refresh must omit scope per SIWC docs");
+                    assert!(
+                        !body.contains("scope="),
+                        "refresh must omit scope per SIWC docs"
+                    );
                     let count = rc_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     serde_json::json!({
                         "access_token": format!("tok_v{}", count + 1),
@@ -2525,7 +2653,9 @@ mod tests {
         let err_srv = token_err.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = server.accept().await else { break };
+                let Ok((mut s, _)) = server.accept().await else {
+                    break;
+                };
                 let mut buf = vec![0u8; 4096];
                 let _ = s.read(&mut buf).await;
                 let code = *err_srv.lock().unwrap();
@@ -2616,7 +2746,9 @@ mod tests {
             .unwrap_err();
 
         // Explicit reset clears pending_client_id while preserving ext_agent_host_id
-        let host_before = SiwcRegistry::load_or_create(&path).unwrap().ext_agent_host_id;
+        let host_before = SiwcRegistry::load_or_create(&path)
+            .unwrap()
+            .ext_agent_host_id;
         assert!(mgr.clear_pending_registration().unwrap());
         let reg_after_reset = SiwcRegistry::load_or_create(&path).unwrap();
         assert!(reg_after_reset.pending_client_id.is_none());
@@ -2658,7 +2790,9 @@ mod tests {
         let form_srv = last_form.clone();
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = server.accept().await else { break };
+                let Ok((mut s, _)) = server.accept().await else {
+                    break;
+                };
                 let mut buf = vec![0u8; 8192];
                 let Ok(n) = s.read(&mut buf).await else { break };
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
@@ -2722,7 +2856,11 @@ mod tests {
             .trim();
         let loc_url = Url::parse(loc).unwrap();
         assert_eq!(
-            loc_url.query_pairs().find(|(k, _)| k == "client_id").unwrap().1,
+            loc_url
+                .query_pairs()
+                .find(|(k, _)| k == "client_id")
+                .unwrap()
+                .1,
             "oaiapp_retry1"
         );
         assert!(loc_url.query_pairs().all(|(k, _)| k != "agent_name_hint"));
@@ -2785,7 +2923,12 @@ mod tests {
         assert!(matches!(err, SiwcError::ReauthRequired(_)));
         assert!(err.to_string().contains("req_attempt_2"));
         assert_eq!(token_hits.load(Ordering::Acquire), 2);
-        assert!(last_form.lock().unwrap().contains("client_id=oaiapp_retry1"));
+        assert!(
+            last_form
+                .lock()
+                .unwrap()
+                .contains("client_id=oaiapp_retry1")
+        );
         assert_eq!(
             SiwcRegistry::load_or_create(&path)
                 .unwrap()

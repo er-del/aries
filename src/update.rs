@@ -68,7 +68,15 @@ pub fn os_sha256(data: &[u8]) -> Result<[u8; 32], UpdateError> {
         ) -> i32;
     }
 
-    const SHA256_UTF16: &[u16] = &[b'S' as u16, b'H' as u16, b'A' as u16, b'2' as u16, b'5' as u16, b'6' as u16, 0];
+    const SHA256_UTF16: &[u16] = &[
+        b'S' as u16,
+        b'H' as u16,
+        b'A' as u16,
+        b'2' as u16,
+        b'5' as u16,
+        b'6' as u16,
+        0,
+    ];
     let mut alg: *mut c_void = null_mut();
     let status = unsafe { BCryptOpenAlgorithmProvider(&mut alg, SHA256_UTF16.as_ptr(), null(), 0) };
     if status != 0 || alg.is_null() {
@@ -101,7 +109,10 @@ pub fn os_sha256(_data: &[u8]) -> Result<[u8; 32], UpdateError> {
 }
 
 /// Validate manifest security invariants before downloading.
-pub fn validate_manifest(manifest: &UpdateManifest, current_version: &str) -> Result<(), UpdateError> {
+pub fn validate_manifest(
+    manifest: &UpdateManifest,
+    current_version: &str,
+) -> Result<(), UpdateError> {
     if !manifest.url.starts_with("https://") {
         return Err(UpdateError::InsecureUrl);
     }
@@ -134,7 +145,10 @@ pub fn validate_manifest(manifest: &UpdateManifest, current_version: &str) -> Re
 /// Verify downloaded payload bytes against the manifest's expected SHA-256 hex digest.
 pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), UpdateError> {
     let actual = os_sha256(bytes)?;
-    let actual_hex = actual.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let actual_hex = actual
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     if actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
         Ok(())
     } else {
@@ -168,14 +182,22 @@ mod tests {
 
     #[test]
     fn updates_stay_disabled_and_reject_tampered_payload_or_manifest() {
-        const { assert!(!UPDATES_ENABLED, "updates must stay disabled without a certificate") };
+        const {
+            assert!(
+                !UPDATES_ENABLED,
+                "updates must stay disabled without a certificate"
+            )
+        };
 
         let payload = b"abc";
         let nist_abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         #[cfg(windows)]
         {
             assert_eq!(verify_sha256(payload, nist_abc), Ok(()));
-            assert_eq!(verify_sha256(b"tampered", nist_abc), Err(UpdateError::HashMismatch));
+            assert_eq!(
+                verify_sha256(b"tampered", nist_abc),
+                Err(UpdateError::HashMismatch)
+            );
         }
 
         let valid = UpdateManifest {
@@ -196,21 +218,48 @@ mod tests {
 
         // Tampered manifest fields must be rejected.
         assert_eq!(
-            validate_manifest(&UpdateManifest { url: "http://evil/x".into(), ..valid.clone() }, "0.1.0"),
+            validate_manifest(
+                &UpdateManifest {
+                    url: "http://evil/x".into(),
+                    ..valid.clone()
+                },
+                "0.1.0"
+            ),
             Err(UpdateError::InsecureUrl)
         );
         assert_eq!(
-            validate_manifest(&UpdateManifest { signature: None, ..valid.clone() }, "0.1.0"),
+            validate_manifest(
+                &UpdateManifest {
+                    signature: None,
+                    ..valid.clone()
+                },
+                "0.1.0"
+            ),
             Err(UpdateError::MissingSignature)
         );
         assert_eq!(
-            validate_manifest(&UpdateManifest { publisher: None, ..valid.clone() }, "0.1.0"),
+            validate_manifest(
+                &UpdateManifest {
+                    publisher: None,
+                    ..valid.clone()
+                },
+                "0.1.0"
+            ),
             Err(UpdateError::InvalidPublisherSignature)
         );
         assert_eq!(
-            validate_manifest(&UpdateManifest { sha256: "bad".into(), ..valid.clone() }, "0.1.0"),
+            validate_manifest(
+                &UpdateManifest {
+                    sha256: "bad".into(),
+                    ..valid.clone()
+                },
+                "0.1.0"
+            ),
             Err(UpdateError::InvalidSha256)
         );
-        assert_eq!(validate_manifest(&valid, "0.2.0"), Err(UpdateError::NotNewer));
+        assert_eq!(
+            validate_manifest(&valid, "0.2.0"),
+            Err(UpdateError::NotNewer)
+        );
     }
 }

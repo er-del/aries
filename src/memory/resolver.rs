@@ -144,11 +144,8 @@ impl ModelLookup for BrainModelLookup {
                 stream::iter([BrainInput::Text(prompt)]).boxed(),
             );
             let mut guard = StreamGuard::new();
-            let mut parser = LineParser::new(
-                Some(ctx.bounds.width),
-                Some(ctx.bounds.height),
-                self.space,
-            );
+            let mut parser =
+                LineParser::new(Some(ctx.bounds.width), Some(ctx.bounds.height), self.space);
             while let Some(event) = events.next().await {
                 let event = event.map_err(|e| e.to_string())?;
                 if let BrainEvent::TextDelta(chunk) = event {
@@ -422,7 +419,8 @@ impl FourTierResolver {
                         && pos.patch.matches(&live_patch, PATCH_MAD_THRESHOLD)
                     {
                         let act_t = Instant::now();
-                        if let Ok(exec) = backend.execute_at(&entry.action, Some((px, py)), ctx).await
+                        if let Ok(exec) =
+                            backend.execute_at(&entry.action, Some((px, py)), ctx).await
                             && exec.verified
                             && !exec.target_is_password
                         {
@@ -767,7 +765,13 @@ mod tests {
             .await
             .unwrap();
         assert!(!timeout_res.record.discarded_stale);
-        assert!(resolver.store().find("click save", "notepad.exe").unwrap().is_some());
+        assert!(
+            resolver
+                .store()
+                .find("click save", "notepad.exe")
+                .unwrap()
+                .is_some()
+        );
 
         // 2. Completed search returning Ok(None) MUST delete the stale selector.
         let miss_res = resolver
@@ -782,7 +786,13 @@ mod tests {
             .await
             .unwrap();
         assert!(miss_res.record.discarded_stale);
-        assert!(resolver.store().find("click save", "notepad.exe").unwrap().is_none());
+        assert!(
+            resolver
+                .store()
+                .find("click save", "notepad.exe")
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

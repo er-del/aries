@@ -192,7 +192,10 @@ impl ConfirmationController {
     }
 
     /// Consume a previously granted one-time approval, re-verifying target identity.
-    pub fn consume_approval(&mut self, current_target: &TargetFingerprint) -> Result<(), ApprovalError> {
+    pub fn consume_approval(
+        &mut self,
+        current_target: &TargetFingerprint,
+    ) -> Result<(), ApprovalError> {
         if self.outcome != ConfirmationOutcome::ApprovedOnce {
             return Err(ApprovalError::AlreadyResolved);
         }
@@ -262,7 +265,10 @@ mod tests {
         c2.remaining_seconds = 1;
         assert_eq!(c2.tick_second(), ConfirmationOutcome::TimedOut);
         assert_eq!(
-            c2.try_allow_once(ConfirmationInputOrigin::PhysicalMouse, &target(10, "Compose")),
+            c2.try_allow_once(
+                ConfirmationInputOrigin::PhysicalMouse,
+                &target(10, "Compose")
+            ),
             Err(ApprovalError::TimedOut)
         );
     }
@@ -280,7 +286,10 @@ mod tests {
         let mut c2 = pending();
         c2.try_allow_once(ConfirmationInputOrigin::PhysicalKeyboard, &orig)
             .unwrap();
-        assert_eq!(c2.consume_approval(&changed), Err(ApprovalError::TargetChanged));
+        assert_eq!(
+            c2.consume_approval(&changed),
+            Err(ApprovalError::TargetChanged)
+        );
     }
 
     #[test]
@@ -347,7 +356,9 @@ mod tests {
             ComponentHandle,
             platform::{
                 Platform, PlatformError, WindowAdapter,
-                software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+                software_renderer::{
+                    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+                },
             },
         };
         use std::{cell::RefCell, path::PathBuf, rc::Rc};
@@ -400,14 +411,7 @@ mod tests {
                 }
                 .into(),
             );
-            ui.set_category_label(
-                if pw_refused {
-                    "Credentials"
-                } else {
-                    "Sending"
-                }
-                .into(),
-            );
+            ui.set_category_label(if pw_refused { "Credentials" } else { "Sending" }.into());
             ui.show().unwrap();
 
             let mut pixels = vec![

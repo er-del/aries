@@ -365,7 +365,9 @@ impl Owner {
                 }
             }
             (_, V::Confirmed) => crate::telemetry::ActionOutcome::Verified,
-            (_, V::Unavailable | V::Uncertain) => crate::telemetry::ActionOutcome::AppliedUnverified,
+            (_, V::Unavailable | V::Uncertain) => {
+                crate::telemetry::ActionOutcome::AppliedUnverified
+            }
             (_, V::Contradicted) => crate::telemetry::ActionOutcome::Failed,
             (_, V::NotRequested) => crate::telemetry::ActionOutcome::Dispatched,
         };

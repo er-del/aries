@@ -1187,9 +1187,7 @@ impl Owner {
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                     return;
                 }
-                if matches!(self.status.state, Paused | Editing)
-                    && self.resume().await.is_ok()
-                {
+                if matches!(self.status.state, Paused | Editing) && self.resume().await.is_ok() {
                     self.turn_policy
                         .apply(crate::audio::SpeechTurnEvent::Resume);
                 }

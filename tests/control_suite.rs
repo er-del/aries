@@ -1625,13 +1625,19 @@ async fn cancellation_paths_discard_reviews_including_clicks_outside_the_hud() {
                     pressed: true,
                     on_overlay: false,
                 });
-                assert_eq!(control.status().await.unwrap().state, SessionState::Reviewing);
+                assert_eq!(
+                    control.status().await.unwrap().state,
+                    SessionState::Reviewing
+                );
                 control.cancel_review(id).await.unwrap();
             }
             3 => {
                 // Default mouse_pauses=false: scroll does NOT approve or pause.
                 io.physical(InputKind::Scroll { delta: 1 });
-                assert_eq!(control.status().await.unwrap().state, SessionState::Reviewing);
+                assert_eq!(
+                    control.status().await.unwrap().state,
+                    SessionState::Reviewing
+                );
                 control.cancel_review(id).await.unwrap();
             }
             _ => io.physical(key("Escape")),
@@ -2107,9 +2113,12 @@ async fn physical_takeover_drops_remaining_motor_rows_during_held_drag() {
     let (io, control, pending) = trajectory().await;
     control.set_interrupt_prefs(true, false).await.unwrap();
     io.physical(InputKind::Motion { dx: -10., dy: 0. });
-    timeout(Duration::from_secs(2), until_state(&control, SessionState::Paused))
-        .await
-        .expect("expected Paused when mouse_pauses is enabled");
+    timeout(
+        Duration::from_secs(2),
+        until_state(&control, SessionState::Paused),
+    )
+    .await
+    .expect("expected Paused when mouse_pauses is enabled");
     assert!(pending.await.unwrap().is_err());
     assert!(io.trace.lock().unwrap().contains(&"release"));
     assert!(
@@ -10012,7 +10021,10 @@ async fn user_input_never_pauses_and_esc_or_ctrl_alt_s_stops_task() {
         key: "Escape".into(),
         pressed: true,
     });
-    assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
 
     // Ctrl+Alt+S global stop terminates immediately and never resumes.
     let io2 = Arc::new(Harness::default());
@@ -10037,12 +10049,9 @@ async fn user_input_never_pauses_and_esc_or_ctrl_alt_s_stops_task() {
 
 #[tokio::test(start_paused = true)]
 async fn interrupt_switches_all_four_combinations_and_resume() {
-    for (mouse_pauses, keyboard_pauses) in [
-        (false, false),
-        (true, false),
-        (false, true),
-        (true, true),
-    ] {
+    for (mouse_pauses, keyboard_pauses) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let io = Arc::new(Harness::default());
         let control = io
             .start_with_config(ControlConfig {
@@ -10112,7 +10121,10 @@ async fn interrupt_switches_all_four_combinations_and_resume() {
             key: "Escape".into(),
             pressed: true,
         });
-        assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+        assert_eq!(
+            control.status().await.unwrap().state,
+            SessionState::Terminated
+        );
     }
 }
 

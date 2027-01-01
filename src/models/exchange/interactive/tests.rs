@@ -680,7 +680,11 @@ async fn lost_socket_resumes_and_a_replayed_call_does_not_act_twice() {
     let setup = read(&mut ws).await;
     assert!(setup["setup"]["sessionResumption"]["handle"].is_null());
     write(&mut ws, json!({"setupComplete":{}})).await;
-    write(&mut ws, json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"h1"}})).await;
+    write(
+        &mut ws,
+        json!({"sessionResumptionUpdate":{"resumable":true,"newHandle":"h1"}}),
+    )
+    .await;
     write(&mut ws, call("c")).await;
     timeout(WAIT, updates.next()).await.unwrap().unwrap();
     input

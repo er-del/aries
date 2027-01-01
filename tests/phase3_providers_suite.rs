@@ -405,13 +405,21 @@ fn models_registry_and_screenshot_disclosure_end_to_end() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut consent = ScreenshotConsent::load(dir.path().join("screenshot_consent.json"));
-    assert!(consent.disclosure_needed("ollama", ProviderHosting::Local).is_none());
+    assert!(
+        consent
+            .disclosure_needed("ollama", ProviderHosting::Local)
+            .is_none()
+    );
     let prompt = consent
         .disclosure_needed("gemini", ProviderHosting::Hosted)
         .expect("hosted provider requires first-screenshot disclosure");
     assert!(prompt.contains("gemini"));
     consent.acknowledge("gemini").unwrap();
-    assert!(consent.disclosure_needed("gemini", ProviderHosting::Hosted).is_none());
+    assert!(
+        consent
+            .disclosure_needed("gemini", ProviderHosting::Hosted)
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -548,9 +556,22 @@ fn keys_import_uses_isolated_prefix_and_deletes_only_when_all_verify() {
     assert!(!rendered2.contains("fake_or_2"));
     assert!(!rendered2.contains("fake_nv_2"));
 
-    assert_eq!(store.lookup("GEMINI_API_KEY").unwrap().unwrap().expose(), "fake_gem_2");
-    assert_eq!(store.lookup("OPENROUTER_API_KEY").unwrap().unwrap().expose(), "fake_or_2");
-    assert_eq!(store.lookup("NVIDIA_API_KEY").unwrap().unwrap().expose(), "fake_nv_2");
+    assert_eq!(
+        store.lookup("GEMINI_API_KEY").unwrap().unwrap().expose(),
+        "fake_gem_2"
+    );
+    assert_eq!(
+        store
+            .lookup("OPENROUTER_API_KEY")
+            .unwrap()
+            .unwrap()
+            .expose(),
+        "fake_or_2"
+    );
+    assert_eq!(
+        store.lookup("NVIDIA_API_KEY").unwrap().unwrap().expose(),
+        "fake_nv_2"
+    );
 
     // Clean up test credentials only.
     for name in ["GEMINI_API_KEY", "OPENROUTER_API_KEY", "NVIDIA_API_KEY"] {
@@ -574,7 +595,9 @@ fn isolation_guard_blocks_default_credman_and_redirects_memory_including_spawned
         let default_store = aries::config::CredManStore::default();
         assert!(default_store.names().unwrap().is_empty());
         assert!(default_store.lookup("GEMINI_API_KEY").unwrap().is_none());
-        assert!(!aries::models::routing::credential_present("GEMINI_API_KEY"));
+        assert!(!aries::models::routing::credential_present(
+            "GEMINI_API_KEY"
+        ));
 
         // Isolated test prefix STILL works when ARIES_DISABLE_CREDMAN=1.
         use aries::config::CredentialsStore;
@@ -588,7 +611,10 @@ fn isolation_guard_blocks_default_credman_and_redirects_memory_including_spawned
 
         // UI memory resolves strictly to ARIES_UI_MEMORY_DIR.
         let resolved = aries::memory::UiMemoryStore::default_dir().unwrap();
-        assert_eq!(resolved, std::path::PathBuf::from(std::env::var_os("ARIES_UI_MEMORY_DIR").unwrap()));
+        assert_eq!(
+            resolved,
+            std::path::PathBuf::from(std::env::var_os("ARIES_UI_MEMORY_DIR").unwrap())
+        );
         return;
     }
 

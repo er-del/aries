@@ -89,7 +89,8 @@ impl Reply {
                 continue;
             }
             state.scanned_bytes = call.arguments.len();
-            let elapsed_ms = u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let elapsed_ms =
+                u64::try_from(state.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mut emitted_now = 0usize;
             state.actions.feed(delta, |_step| {
                 emitted_now += 1;

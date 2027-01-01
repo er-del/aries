@@ -163,7 +163,12 @@ async fn run_split_case(
                 image::Rgba([shade, 24, 28, 255]),
             ))
             .unwrap();
-        let obs = rpc(&mut cw, &mut cr, call(100 + i as i64, "desktop_observe", json!({}))).await;
+        let obs = rpc(
+            &mut cw,
+            &mut cr,
+            call(100 + i as i64, "desktop_observe", json!({})),
+        )
+        .await;
         let obs_text = obs["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or_else(|| panic!("desktop_observe failed at step {i} for {label}: {obs}"));
@@ -174,8 +179,8 @@ async fn run_split_case(
             args["request_id"] = json!(format!("{}", i + 1));
         }
         let resp = rpc(&mut cw, &mut cr, call(200 + i as i64, "desktop_act", args)).await;
-        let is_err = resp["result"]["isError"].as_bool().unwrap_or(false)
-            || resp.get("error").is_some();
+        let is_err =
+            resp["result"]["isError"].as_bool().unwrap_or(false) || resp.get("error").is_some();
         if i + 1 == steps.len() {
             blocked_at_last = is_err;
             last_resp = resp;

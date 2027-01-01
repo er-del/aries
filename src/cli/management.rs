@@ -452,11 +452,7 @@ pub fn dispatch_credentials_credman(
     }
 }
 
-pub const IMPORT_KEY_NAMES: [&str; 3] = [
-    "GEMINI_API_KEY",
-    "OPENROUTER_API_KEY",
-    "NVIDIA_API_KEY",
-];
+pub const IMPORT_KEY_NAMES: [&str; 3] = ["GEMINI_API_KEY", "OPENROUTER_API_KEY", "NVIDIA_API_KEY"];
 
 fn parse_env_value(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim();
@@ -484,10 +480,10 @@ pub fn dispatch_keys_import(
     use std::collections::BTreeMap;
     use zeroize::Zeroizing;
 
-    let content = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .map_err(|e| ModelError::Unavailable(format!("Cannot read env file ({})", e.kind())))?,
-    );
+    let content =
+        Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+            ModelError::Unavailable(format!("Cannot read env file ({})", e.kind()))
+        })?);
 
     let mut parsed: BTreeMap<&str, &str> = BTreeMap::new();
     for line in content.lines() {

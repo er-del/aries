@@ -63,7 +63,9 @@ use super::{
         set_hosted_screenshot_consent,
     },
     state::UiPreferences,
-    surface_win32::{SurfaceConfirm, SurfaceEvent, SurfaceHandle, SurfaceInit, SurfaceRecent, spawn_surface},
+    surface_win32::{
+        SurfaceConfirm, SurfaceEvent, SurfaceHandle, SurfaceInit, SurfaceRecent, spawn_surface,
+    },
 };
 
 /// Read the active provider's real base URL and credential name from `config/models.toml`.
@@ -178,11 +180,11 @@ fn start_physical_input_hooks(
         UI::{
             Input::KeyboardAndMouse::VK_ESCAPE,
             WindowsAndMessaging::{
-                CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
-                LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-                PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-                WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN,
-                WM_RBUTTONUP,
+                CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+                LLKHF_LOWER_IL_INJECTED, LLKHF_UP, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
+                MSLLHOOKSTRUCT, PM_REMOVE, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+                WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+                WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
             },
         },
     };
@@ -318,18 +320,9 @@ fn start_global_hotkeys(
     let _ = thread::Builder::new()
         .name("aries-hotkey".into())
         .spawn(move || unsafe {
-            let bar_ok = RegisterHotKey(
-                std::ptr::null_mut(),
-                HOTKEY_BAR_ID,
-                MOD_ALT,
-                b'A' as u32,
-            );
-            let stop_ok = RegisterHotKey(
-                std::ptr::null_mut(),
-                HOTKEY_STOP_ID,
-                MOD_ALT,
-                b'S' as u32,
-            );
+            let bar_ok = RegisterHotKey(std::ptr::null_mut(), HOTKEY_BAR_ID, MOD_ALT, b'A' as u32);
+            let stop_ok =
+                RegisterHotKey(std::ptr::null_mut(), HOTKEY_STOP_ID, MOD_ALT, b'S' as u32);
             if bar_ok == 0 {
                 if stop_ok != 0 {
                     UnregisterHotKey(std::ptr::null_mut(), HOTKEY_STOP_ID);
@@ -423,23 +416,24 @@ pub(crate) fn format_confirm_card(
         let suffix = if s.chars().count() > 36 { "…" } else { "" };
         format!("{short}{suffix}?")
     };
-    let reason = if lower.contains("ctrl+w") || lower.contains("control+w") || lower.contains("close tab") {
-        "This closes the active tab or window.".into()
-    } else if lower.contains("close") || lower.contains("alt+f4") {
-        "This closes the current window.".into()
-    } else if lower.contains("delete") || lower.contains("remove") || lower.contains("trash") {
-        "This might delete something.".into()
-    } else if lower.contains("send") || lower.contains("post") || lower.contains("submit") {
-        "This might send or post something.".into()
-    } else if lower.contains("pay") || lower.contains("buy") || lower.contains("purchase") {
-        "This might pay for something.".into()
-    } else if lower.contains("install") || category.eq_ignore_ascii_case("installing") {
-        "This installs or changes software.".into()
-    } else if category.eq_ignore_ascii_case("shellcommand") || lower.contains("run ") {
-        "This runs a command on your PC.".into()
-    } else {
-        "This might send, delete or change something.".into()
-    };
+    let reason =
+        if lower.contains("ctrl+w") || lower.contains("control+w") || lower.contains("close tab") {
+            "This closes the active tab or window.".into()
+        } else if lower.contains("close") || lower.contains("alt+f4") {
+            "This closes the current window.".into()
+        } else if lower.contains("delete") || lower.contains("remove") || lower.contains("trash") {
+            "This might delete something.".into()
+        } else if lower.contains("send") || lower.contains("post") || lower.contains("submit") {
+            "This might send or post something.".into()
+        } else if lower.contains("pay") || lower.contains("buy") || lower.contains("purchase") {
+            "This might pay for something.".into()
+        } else if lower.contains("install") || category.eq_ignore_ascii_case("installing") {
+            "This installs or changes software.".into()
+        } else if category.eq_ignore_ascii_case("shellcommand") || lower.contains("run ") {
+            "This runs a command on your PC.".into()
+        } else {
+            "This might send, delete or change something.".into()
+        };
     (title, reason)
 }
 
@@ -715,8 +709,7 @@ pub fn app_config_for_ui_selection_with_voice(
     local_stt_model: &str,
     local_stt_endpoint_override: Option<&str>,
 ) -> Result<crate::config::AppConfig, crate::models::ModelError> {
-    let mut cfg =
-        app_config_for_ui_selection(toml_text, provider_id, model_id, custom_endpoint)?;
+    let mut cfg = app_config_for_ui_selection(toml_text, provider_id, model_id, custom_endpoint)?;
     if provider_id.map(str::trim).is_none_or(str::is_empty) {
         return Ok(cfg);
     }
@@ -1010,7 +1003,10 @@ impl ModelMicRouter {
     }
 
     pub fn active_selection(&self) -> Option<(&str, &str)> {
-        match (self.active_provider.as_deref(), self.active_model.as_deref()) {
+        match (
+            self.active_provider.as_deref(),
+            self.active_model.as_deref(),
+        ) {
             (Some(p), Some(m)) => Some((p, m)),
             _ => None,
         }
@@ -1274,7 +1270,14 @@ fn build_provider_rows(toml_text: &str, active_id: &str) -> Vec<super::ProviderR
         (!m.trim().is_empty() && m != "—").then_some(m)
     };
     let active_p = (!active_id.trim().is_empty()).then_some(active_id);
-    build_provider_rows_unified(toml_text, active_p, default_model.as_deref(), false, "", &[])
+    build_provider_rows_unified(
+        toml_text,
+        active_p,
+        default_model.as_deref(),
+        false,
+        "",
+        &[],
+    )
 }
 
 fn filter_activity_rows(rows: &[super::ActivityRow], filter: &str) -> Vec<super::ActivityRow> {
@@ -1301,12 +1304,10 @@ fn build_setup_provider_rows(
         let id = p.id.to_string();
         let is_local = p.is_local;
         let detected = is_local
-            && local_detected
-                .iter()
-                .any(|(n, _)| {
-                    (id == "ollama" && n.eq_ignore_ascii_case("Ollama"))
-                        || (id == "lm_studio" && n.eq_ignore_ascii_case("LM Studio"))
-                });
+            && local_detected.iter().any(|(n, _)| {
+                (id == "ollama" && n.eq_ignore_ascii_case("Ollama"))
+                    || (id == "lm_studio" && n.eq_ignore_ascii_case("LM Studio"))
+            });
         let key_configured = if is_local {
             false
         } else {
@@ -1329,8 +1330,12 @@ fn build_setup_provider_rows(
         let note = match id.as_str() {
             "gemini" => "Default pick · Free tier · Fast vision & planning".to_string(),
             "gemini_live" => "Realtime voice & video · Shares GEMINI_API_KEY".to_string(),
-            "ollama" if detected => "Detected locally on 127.0.0.1:11434 · Fully private".to_string(),
-            "lm_studio" if detected => "Detected locally on 127.0.0.1:1234 · Fully private".to_string(),
+            "ollama" if detected => {
+                "Detected locally on 127.0.0.1:11434 · Fully private".to_string()
+            }
+            "lm_studio" if detected => {
+                "Detected locally on 127.0.0.1:1234 · Fully private".to_string()
+            }
             "ollama" | "lm_studio" => "Runs offline on this PC · No API key needed".to_string(),
             _ if p.default_model.as_str() != "—" => {
                 format!("Default: {}", p.default_model)
@@ -1396,7 +1401,11 @@ fn build_setup_model_rows(
 fn build_setup_decider_rows(active_id: &str) -> Vec<super::SetupDeciderRow> {
     let defs = [
         ("local", "Built-in Local (Offline)", "Default · Free"),
-        ("gemini_decision", "Google Gemini Decision", "Free · GEMINI_API_KEY"),
+        (
+            "gemini_decision",
+            "Google Gemini Decision",
+            "Free · GEMINI_API_KEY",
+        ),
         ("ollama", "Ollama Decision (Local)", "Local"),
         ("jev", "TypeSafe JEV (Direct)", "Free"),
         ("disabled", "Disabled", "Rules only"),
@@ -1503,9 +1512,8 @@ fn spawn_codex_cli_sign_in(
                     } else {
                         summary.email.clone()
                     };
-                    let msg = format!(
-                        "Signed in as {email_display}. Paid ChatGPT Plus/Pro plan active."
-                    );
+                    let msg =
+                        format!("Signed in as {email_display}. Paid ChatGPT Plus/Pro plan active.");
                     if let Some(ref sw_weak) = sw_w
                         && let Some(w) = sw_weak.upgrade()
                     {
@@ -1597,14 +1605,17 @@ fn spawn_setup_wizard(
         let d = prefs.lock().unwrap().decider_provider.clone();
         if d.is_empty() { "local".to_string() } else { d }
     };
-    let init_decider_name = crate::ui::main_vm::load_decider_providers_from_toml(&toml_text, &init_decider)
-        .into_iter()
-        .find(|d| d.id == init_decider.as_str())
-        .map(|d| d.name.to_string())
-        .unwrap_or_else(|| "Built-in Local (Offline)".into());
+    let init_decider_name =
+        crate::ui::main_vm::load_decider_providers_from_toml(&toml_text, &init_decider)
+            .into_iter()
+            .find(|d| d.id == init_decider.as_str())
+            .map(|d| d.name.to_string())
+            .unwrap_or_else(|| "Built-in Local (Offline)".into());
     sw.set_selected_decider_id(init_decider.as_str().into());
     sw.set_selected_decider_name(init_decider_name.into());
-    sw.set_decider_options(ModelRc::new(VecModel::from(build_setup_decider_rows(&init_decider))));
+    sw.set_decider_options(ModelRc::new(VecModel::from(build_setup_decider_rows(
+        &init_decider,
+    ))));
 
     let init_launch = crate::ui::launch_at_login::is_enabled();
     sw.set_launch_at_login(init_launch);
@@ -1697,7 +1708,10 @@ fn spawn_setup_wizard(
             let text = if detected.is_empty() {
                 "No Ollama (11434) or LM Studio (1234) detected right now. Start one locally, then click Test.".to_string()
             } else {
-                let names: Vec<String> = detected.iter().map(|(n, a)| format!("{n} at {a}")).collect();
+                let names: Vec<String> = detected
+                    .iter()
+                    .map(|(n, a)| format!("{n} at {a}"))
+                    .collect();
                 format!("Detected: {}", names.join(", "))
             };
             {
@@ -1785,7 +1799,9 @@ fn spawn_setup_wizard(
             if let Some(w) = sw_w.upgrade() {
                 w.set_siwc_busy(false);
                 w.set_siwc_is_error(false);
-                w.set_siwc_status_text("Sign-in cancelled. Pick ChatGPT again or use an API key.".into());
+                w.set_siwc_status_text(
+                    "Sign-in cancelled. Pick ChatGPT again or use an API key.".into(),
+                );
             }
             if let Some(u) = ui_c.upgrade() {
                 u.set_siwc_busy(false);
@@ -1830,7 +1846,8 @@ fn spawn_setup_wizard(
             let w = sw_w.clone();
             let u = ui_c.clone();
             thread::spawn(move || {
-                let summary = crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
+                let summary =
+                    crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
                 let txt = if summary.connected {
                     "Signed in with ChatGPT Plus/Pro (SIWC)."
                 } else {
@@ -1906,7 +1923,11 @@ fn spawn_setup_wizard(
             *ap_p.lock().unwrap() = id_s.clone();
             let (pname, pmodel, plocal) = provider_meta(&toml_p, &id_s);
             let default_model = reconcile_provider_and_model(&toml_p, &id_s, None, None);
-            let display_model = if default_model.is_empty() { pmodel } else { default_model.clone() };
+            let display_model = if default_model.is_empty() {
+                pmodel
+            } else {
+                default_model.clone()
+            };
             {
                 let mut p = pr_p.lock().unwrap();
                 if default_model.is_empty() {
@@ -1938,7 +1959,9 @@ fn spawn_setup_wizard(
                 ui.set_active_provider(pname.as_str().into());
                 ui.set_active_model(display_model.as_str().into());
                 ui.set_active_is_local(plocal);
-                ui.set_providers(ModelRc::new(VecModel::from(build_provider_rows(&toml_p, &id_s))));
+                ui.set_providers(ModelRc::new(VecModel::from(build_provider_rows(
+                    &toml_p, &id_s,
+                ))));
             }
             #[cfg(windows)]
             if let Some(ref s) = surf_p {
@@ -1993,9 +2016,7 @@ fn spawn_setup_wizard(
             if let Some(w) = sw_w.upgrade() {
                 w.set_selected_model(model_s.as_str().into());
                 w.set_provider_models(ModelRc::new(VecModel::from(build_setup_model_rows(
-                    &toml_m,
-                    &pid,
-                    &model_s,
+                    &toml_m, &pid, &model_s,
                 ))));
             }
             if let Some(u) = ui_m.upgrade() {
@@ -2033,7 +2054,8 @@ fn spawn_setup_wizard(
                     .and_then(|(_, c)| c)
                     .unwrap_or_else(|| format!("{}_API_KEY", pid.to_ascii_uppercase()));
                 let store = CredManStore::default();
-                let (msg, is_ok, is_err) = match save_provider_key(&store, &pid, &cred_name, &raw_s) {
+                let (msg, is_ok, is_err) = match save_provider_key(&store, &pid, &cred_name, &raw_s)
+                {
                     KeyOpResult::Saved { masked, .. } => {
                         invalidate_key_status_cache(&cred_name);
                         (format!("Saved: {masked}"), true, false)
@@ -2176,7 +2198,13 @@ fn spawn_setup_wizard(
             let list = crate::ui::main_vm::load_decider_providers_from_toml(&toml_d, &id_s);
             let picked = list.iter().find(|d| d.id == id_s.as_str()).cloned();
             let (name, def_model, def_url) = picked
-                .map(|d| (d.name.to_string(), d.default_model.to_string(), d.base_url.to_string()))
+                .map(|d| {
+                    (
+                        d.name.to_string(),
+                        d.default_model.to_string(),
+                        d.base_url.to_string(),
+                    )
+                })
                 .unwrap_or_else(|| (id_s.clone(), String::new(), String::new()));
             {
                 let mut p = pr_d.lock().unwrap();
@@ -2190,7 +2218,9 @@ fn spawn_setup_wizard(
             if let Some(w) = sw_w.upgrade() {
                 w.set_selected_decider_id(id_s.as_str().into());
                 w.set_selected_decider_name(name.as_str().into());
-                w.set_decider_options(ModelRc::new(VecModel::from(build_setup_decider_rows(&id_s))));
+                w.set_decider_options(ModelRc::new(VecModel::from(build_setup_decider_rows(
+                    &id_s,
+                ))));
             }
             if let Some(u) = ui_d.upgrade() {
                 u.set_decider_provider_id(id_s.as_str().into());
@@ -2350,7 +2380,11 @@ pub fn launch_desktop_ui(
     tlog(&format!(
         "providers loaded: {} active={}",
         providers.len(),
-        if init_pid_disp.is_empty() { "none" } else { &init_pid_disp }
+        if init_pid_disp.is_empty() {
+            "none"
+        } else {
+            &init_pid_disp
+        }
     ));
 
     let (raw_activity, skipped) = find_latest_telemetry_action_log(&data_dir)
@@ -2365,9 +2399,9 @@ pub fn launch_desktop_ui(
     let memory_vm = Rc::new(RefCell::new(mem_loaded));
     let session_journal = Arc::new(std::sync::Mutex::new(crate::memory::SessionJournal::new()));
     let schedule_path = crate::ui::schedule::LocalScheduler::default_path();
-    let scheduler = Rc::new(RefCell::new(crate::ui::schedule::LocalScheduler::load_from(
-        &schedule_path,
-    )));
+    let scheduler = Rc::new(RefCell::new(
+        crate::ui::schedule::LocalScheduler::load_from(&schedule_path),
+    ));
     let sessions_path = SessionStore::default_path(&data_dir);
     let session_store = Arc::new(Mutex::new(SessionStore::load_or_default(&sessions_path)));
 
@@ -2448,36 +2482,38 @@ pub fn launch_desktop_ui(
     ui.set_providers(ModelRc::new(VecModel::from(providers)));
     let raw_activity: Vec<_> = raw_activity;
     ui.set_activity_rows(ModelRc::new(VecModel::from(raw_activity)));
-    ui.set_memory_rows(ModelRc::new(VecModel::from(memory_vm.borrow().visible_rows())));
+    ui.set_memory_rows(ModelRc::new(VecModel::from(
+        memory_vm.borrow().visible_rows(),
+    )));
     // Initialize Freefall-inspired main menu settings, Helper/Decision model, STT catalog, and app notes
     let app_notes_path = crate::ui::app_notes::default_app_notes_path();
     let app_notes_store = Rc::new(RefCell::new(crate::ui::app_notes::AppNotesStore::load(
         &app_notes_path,
     )));
-    let build_app_note_rows = |store: &crate::ui::app_notes::AppNotesStore| -> Vec<crate::ui::AppNoteRow> {
-        store
-            .apps
-            .iter()
-            .flat_map(|(app, notes)| {
-                notes.iter().map(move |note| crate::ui::AppNoteRow {
-                    app: app.as_str().into(),
-                    note: note.as_str().into(),
+    let build_app_note_rows =
+        |store: &crate::ui::app_notes::AppNotesStore| -> Vec<crate::ui::AppNoteRow> {
+            store
+                .apps
+                .iter()
+                .flat_map(|(app, notes)| {
+                    notes.iter().map(move |note| crate::ui::AppNoteRow {
+                        app: app.as_str().into(),
+                        note: note.as_str().into(),
+                    })
                 })
-            })
-            .collect()
-    };
+                .collect()
+        };
     ui.set_app_notes(ModelRc::new(VecModel::from(build_app_note_rows(
         &app_notes_store.borrow(),
     ))));
-    let build_stt_rows = |active_id: &str, downloading: Option<(&str, u8)>| -> Vec<crate::ui::LocalSttRow> {
-        build_local_stt_rows(active_id, downloading)
-    };
+    let build_stt_rows =
+        |active_id: &str, downloading: Option<(&str, u8)>| -> Vec<crate::ui::LocalSttRow> {
+            build_local_stt_rows(active_id, downloading)
+        };
     {
         let mut p = prefs.lock().unwrap();
-        let deciders = crate::ui::main_vm::load_decider_providers_from_toml(
-            &toml_text,
-            &p.decider_provider,
-        );
+        let deciders =
+            crate::ui::main_vm::load_decider_providers_from_toml(&toml_text, &p.decider_provider);
         let active_decider_name = deciders
             .iter()
             .find(|d| d.id == p.decider_provider.as_str())
@@ -2628,7 +2664,13 @@ pub fn launch_desktop_ui(
     type McpReplySlot = (
         u64,
         u64,
-        Arc<Mutex<Option<tokio::sync::oneshot::Sender<crate::overlay::confirm_pipe::ConfirmPipeReply>>>>,
+        Arc<
+            Mutex<
+                Option<
+                    tokio::sync::oneshot::Sender<crate::overlay::confirm_pipe::ConfirmPipeReply>,
+                >,
+            >,
+        >,
     );
     struct PendingAction {
         command_text: String,
@@ -2695,10 +2737,8 @@ pub fn launch_desktop_ui(
                 let pw_refused = ctrl.password_refused;
                 let ss_c = ss_mcp.clone();
                 let conf_c = confirm_weak.clone();
-                let timer_enabled = matches!(
-                    ask_action,
-                    crate::control::AskAction::WaitTwoSeconds(_)
-                );
+                let timer_enabled =
+                    matches!(ask_action, crate::control::AskAction::WaitTwoSeconds(_));
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(c) = conf_c.upgrade() {
                         c.set_action_timer_enabled(timer_enabled);
@@ -2762,7 +2802,10 @@ pub fn launch_desktop_ui(
         *surface_slot.lock().unwrap() = Some(s.clone());
     }
     #[cfg(windows)]
-    tlog(&format!("spawn_surface returned some={}", surface.is_some()));
+    tlog(&format!(
+        "spawn_surface returned some={}",
+        surface.is_some()
+    ));
     #[cfg(windows)]
     if surface.is_none() {
         ui.set_key_feedback(
@@ -2878,10 +2921,8 @@ pub fn launch_desktop_ui(
                         );
                         let rem = ctrl.remaining_seconds;
                         let pw_refused = ctrl.password_refused;
-                        let timer_enabled = matches!(
-                            ask_action,
-                            crate::control::AskAction::WaitTwoSeconds(_)
-                        );
+                        let timer_enabled =
+                            matches!(ask_action, crate::control::AskAction::WaitTwoSeconds(_));
                         *ac_ov.lock().unwrap() = Some(PendingAction {
                             command_text: String::new(),
                             target_hwnd: None,
@@ -2931,7 +2972,10 @@ pub fn launch_desktop_ui(
                         if matches {
                             let (timer_enabled, timer_ms) = {
                                 let preferences = pr_ov.lock().unwrap();
-                                (preferences.action_timer_enabled, preferences.action_timer_ms)
+                                (
+                                    preferences.action_timer_enabled,
+                                    preferences.action_timer_ms,
+                                )
                             };
                             let conf_c = conf_ov.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -3145,7 +3189,13 @@ pub fn launch_desktop_ui(
                                 }
                             }
                             #[cfg(not(windows))]
-                            let _ = (mic_active, show_under_pill, is_final, rgen_check, my_reply_gen);
+                            let _ = (
+                                mic_active,
+                                show_under_pill,
+                                is_final,
+                                rgen_check,
+                                my_reply_gen,
+                            );
                         });
                     }
                     UiOverlayEvent::Clear => {
@@ -3238,9 +3288,7 @@ pub fn launch_desktop_ui(
                                 u.set_answer_is_error(false);
                             }
                             #[cfg(windows)]
-                            if show_under_pill
-                                && let Some(ref s) = s_txt
-                            {
+                            if show_under_pill && let Some(ref s) = s_txt {
                                 s.set_reply(Some(accumulated));
                             }
                             #[cfg(not(windows))]
@@ -3263,9 +3311,7 @@ pub fn launch_desktop_ui(
                         let w = ui_ev.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             #[cfg(windows)]
-                            if voice_err
-                                && let Some(ref s) = s_err
-                            {
+                            if voice_err && let Some(ref s) = s_err {
                                 s.set_mic_state(super::state::MicState::Error);
                                 s.set_status(SurfaceState::Failed, "Voice error", err.as_str());
                             }
@@ -3775,7 +3821,11 @@ pub fn launch_desktop_ui(
                                             err.to_string()
                                         };
                                         if let Some(ref s) = s_del {
-                                            s.set_status(SurfaceState::Failed, "Failed", msg.as_str());
+                                            s.set_status(
+                                                SurfaceState::Failed,
+                                                "Failed",
+                                                msg.as_str(),
+                                            );
                                         }
                                         if let Some(u) = ui_del.upgrade() {
                                             u.set_answer_text(msg.into());
@@ -4226,7 +4276,10 @@ pub fn launch_desktop_ui(
         if let Some(c) = conf_w.upgrade() {
             let (timer_enabled, timer_ms) = {
                 let preferences = pr_deny.lock().unwrap();
-                (preferences.action_timer_enabled, preferences.action_timer_ms)
+                (
+                    preferences.action_timer_enabled,
+                    preferences.action_timer_ms,
+                )
             };
             c.set_action_timer_enabled(timer_enabled);
             c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
@@ -4513,7 +4566,9 @@ pub fn launch_desktop_ui(
         ui.on_allow_voice(move || {
             let Some(ui) = ui_w.upgrade() else { return };
             if !(is_hook_active() && is_recent_physical_input(PHYSICAL_INPUT_WINDOW_MS)) {
-                ui.set_key_feedback("Blocked: allowing voice needs a real click or keypress.".into());
+                ui.set_key_feedback(
+                    "Blocked: allowing voice needs a real click or keypress.".into(),
+                );
                 return;
             }
             if router_allow.lock().unwrap().active_selection().is_none() {
@@ -4596,7 +4651,8 @@ pub fn launch_desktop_ui(
                                 }
                             });
                         }
-                        PanelAction::TogglePanel => {
+                        PanelAction::TogglePanel =>
+                        {
                             #[cfg(windows)]
                             if let Some(ref s) = surf_tray {
                                 let (hwnd, title) = capture_external_foreground();
@@ -4725,7 +4781,10 @@ pub fn launch_desktop_ui(
     let ui_w = ui.as_weak();
     ui.on_export_memory(move || {
         let msg = match mem_ex.borrow().export_json(&export_path) {
-            Ok(n) => format!("Exported {n} memory entry(ies) to {}", export_path.display()),
+            Ok(n) => format!(
+                "Exported {n} memory entry(ies) to {}",
+                export_path.display()
+            ),
             Err(e) => format!("Export failed: {e}"),
         };
         if let Some(ui) = ui_w.upgrade() {
@@ -4886,7 +4945,9 @@ pub fn launch_desktop_ui(
                 &codex_status,
                 &live_models,
             );
-            let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+            let ready = rows
+                .iter()
+                .any(|p| p.key_configured || p.is_local || p.auth_ready);
             hpr_r.store(ready, Ordering::Release);
             if let Some(u) = ui_r.upgrade() {
                 u.set_providers(ModelRc::new(VecModel::from(rows)));
@@ -4919,258 +4980,261 @@ pub fn launch_desktop_ui(
         let rpr_sel = refresh_provider_rows.clone();
         #[cfg(windows)]
         let surf_sel = surface.clone();
-        Arc::new(move |next: Option<(String, String)>, feedback_override: Option<String>| {
-            let effects = router_sel.lock().unwrap().set_selection(
-                next.as_ref().map(|(p, _)| p.as_str()),
-                next.as_ref().map(|(_, m)| m.as_str()),
-            );
-            let active_p = effects.active_provider.clone();
-            let active_m = effects.active_model.clone();
-            gen_sel.store(effects.new_generation, Ordering::Release);
-            *ap_sel.lock().unwrap() = active_p.clone().unwrap_or_default();
-
-            let (custom_ep, auto_disconnected_local_stt) = {
-                let mut p = pr_sel.lock().unwrap();
-                match (&active_p, &active_m) {
-                    (Some(pid), Some(mid)) => {
-                        p.select_model(pid, mid);
-                    }
-                    _ => {
-                        p.clear_selection();
-                    }
-                }
-                let ep = p.custom_endpoint.trim().to_string();
-                let ep_opt = (!ep.is_empty()).then_some(ep);
-                let native_voice_selected = active_p.as_deref().is_some_and(|pid| {
-                    !is_local_ui_provider(&toml_sel, pid, ep_opt.as_deref())
-                        && provider_supports_native_voice(&toml_sel, Some(pid))
-                });
-                let disconnected = if native_voice_selected && p.voice_stays_local {
-                    p.voice_stays_local = false;
-                    true
-                } else {
-                    false
-                };
-                let _ = p.save_to(&pp_sel);
-                (ep_opt, disconnected)
-            };
-
-            let (disp_pid, disp_pname, disp_model, disp_local) =
-                crate::ui::main_vm::format_selected_provider_display(
-                    &toml_sel,
-                    active_p.as_deref(),
-                    active_m.as_deref(),
+        Arc::new(
+            move |next: Option<(String, String)>, feedback_override: Option<String>| {
+                let effects = router_sel.lock().unwrap().set_selection(
+                    next.as_ref().map(|(p, _)| p.as_str()),
+                    next.as_ref().map(|(_, m)| m.as_str()),
                 );
-            *route_lbl.lock().unwrap() = (!disp_pname.is_empty()).then(|| disp_pname.clone());
-            let _ = tray_sel.update(build_quick_panel(
-                (!disp_pname.is_empty()).then(|| disp_pname.clone()),
-                None,
-                &ss_sel.lock().unwrap(),
-            ));
+                let active_p = effects.active_provider.clone();
+                let active_m = effects.active_model.clone();
+                gen_sel.store(effects.new_generation, Ordering::Release);
+                *ap_sel.lock().unwrap() = active_p.clone().unwrap_or_default();
 
-            if effects.cancel_in_flight {
-                tsf_sel.store(true, Ordering::Release);
-                at_sel.store(false, Ordering::Release);
-            }
-            if effects.stop_mic {
-                mic_sel.store(false, Ordering::Release);
-                sm_sel.set(super::state::MicState::Off);
-            }
+                let (custom_ep, auto_disconnected_local_stt) = {
+                    let mut p = pr_sel.lock().unwrap();
+                    match (&active_p, &active_m) {
+                        (Some(pid), Some(mid)) => {
+                            p.select_model(pid, mid);
+                        }
+                        _ => {
+                            p.clear_selection();
+                        }
+                    }
+                    let ep = p.custom_endpoint.trim().to_string();
+                    let ep_opt = (!ep.is_empty()).then_some(ep);
+                    let native_voice_selected = active_p.as_deref().is_some_and(|pid| {
+                        !is_local_ui_provider(&toml_sel, pid, ep_opt.as_deref())
+                            && provider_supports_native_voice(&toml_sel, Some(pid))
+                    });
+                    let disconnected = if native_voice_selected && p.voice_stays_local {
+                        p.voice_stays_local = false;
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = p.save_to(&pp_sel);
+                    (ep_opt, disconnected)
+                };
 
-            if let Some(ui) = ui_w.upgrade() {
-                ui.set_active_provider_id(disp_pid.as_str().into());
-                ui.set_active_provider(disp_pname.as_str().into());
-                ui.set_active_model(disp_model.as_str().into());
-                ui.set_active_is_local(disp_local);
-                ui.set_use_chatgpt_plan(disp_pid == "chatgpt");
-                if disp_pid == "chatgpt" {
-                    ui.set_siwc_selected_model(disp_model.as_str().into());
-                } else {
-                    ui.set_siwc_selected_model("".into());
+                let (disp_pid, disp_pname, disp_model, disp_local) =
+                    crate::ui::main_vm::format_selected_provider_display(
+                        &toml_sel,
+                        active_p.as_deref(),
+                        active_m.as_deref(),
+                    );
+                *route_lbl.lock().unwrap() = (!disp_pname.is_empty()).then(|| disp_pname.clone());
+                let _ = tray_sel.update(build_quick_panel(
+                    (!disp_pname.is_empty()).then(|| disp_pname.clone()),
+                    None,
+                    &ss_sel.lock().unwrap(),
+                ));
+
+                if effects.cancel_in_flight {
+                    tsf_sel.store(true, Ordering::Release);
+                    at_sel.store(false, Ordering::Release);
                 }
                 if effects.stop_mic {
-                    ui.set_mic_on(false);
-                    ui.set_mic_state("Off".into());
-                    ui.set_mic_error_message(crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG.into());
-                } else if !disp_pid.is_empty() {
-                    ui.set_mic_error_message("".into());
+                    mic_sel.store(false, Ordering::Release);
+                    sm_sel.set(super::state::MicState::Off);
                 }
-                if auto_disconnected_local_stt {
-                    ui.set_voice_stays_local(false);
-                    ui.set_stt_feedback(
+
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.set_active_provider_id(disp_pid.as_str().into());
+                    ui.set_active_provider(disp_pname.as_str().into());
+                    ui.set_active_model(disp_model.as_str().into());
+                    ui.set_active_is_local(disp_local);
+                    ui.set_use_chatgpt_plan(disp_pid == "chatgpt");
+                    if disp_pid == "chatgpt" {
+                        ui.set_siwc_selected_model(disp_model.as_str().into());
+                    } else {
+                        ui.set_siwc_selected_model("".into());
+                    }
+                    if effects.stop_mic {
+                        ui.set_mic_on(false);
+                        ui.set_mic_state("Off".into());
+                        ui.set_mic_error_message(
+                            crate::ui::main_vm::NO_MODEL_SELECTED_MIC_MSG.into(),
+                        );
+                    } else if !disp_pid.is_empty() {
+                        ui.set_mic_error_message("".into());
+                    }
+                    if auto_disconnected_local_stt {
+                        ui.set_voice_stays_local(false);
+                        ui.set_stt_feedback(
                         "Local STT disconnected automatically (selected model has built-in voice)."
                             .into(),
                     );
-                    ui.set_local_stt_models(ModelRc::new(VecModel::from(build_local_stt_rows(
-                        "",
-                        None,
-                    ))));
-                }
-                let fb = feedback_override.unwrap_or_else(|| {
-                    if disp_pid.is_empty() {
-                        "Model deselected. Choose a model in Models before using the mic."
-                            .to_string()
-                    } else {
-                        format!("Active model set to {disp_pname} · {disp_model}.")
+                        ui.set_local_stt_models(ModelRc::new(VecModel::from(
+                            build_local_stt_rows("", None),
+                        )));
                     }
-                });
-                ui.set_key_feedback(fb.into());
-            }
-            #[cfg(windows)]
-            if let Some(ref s) = surf_sel {
-                s.set_model(disp_model.clone(), disp_local);
-                if effects.stop_mic {
-                    s.set_mic_state(super::state::MicState::Off);
-                    s.set_status(
-                        SurfaceState::Idle,
-                        "No model selected",
-                        "Open Models to choose a model first.",
-                    );
+                    let fb = feedback_override.unwrap_or_else(|| {
+                        if disp_pid.is_empty() {
+                            "Model deselected. Choose a model in Models before using the mic."
+                                .to_string()
+                        } else {
+                            format!("Active model set to {disp_pname} · {disp_model}.")
+                        }
+                    });
+                    ui.set_key_feedback(fb.into());
                 }
-            }
-            rpr_sel();
-            rq_sel();
+                #[cfg(windows)]
+                if let Some(ref s) = surf_sel {
+                    s.set_model(disp_model.clone(), disp_local);
+                    if effects.stop_mic {
+                        s.set_mic_state(super::state::MicState::Off);
+                        s.set_status(
+                            SurfaceState::Idle,
+                            "No model selected",
+                            "Open Models to choose a model first.",
+                        );
+                    }
+                }
+                rpr_sel();
+                rq_sel();
 
-            // Build & install the replacement ModelBundle off the UI thread.
-            let target_gen = effects.new_generation;
-            let restart_mic = effects.restart_mic_on_new_model;
-            let stop_mic_now = effects.stop_mic;
-            let (voice_local, stt_model) = {
-                let p = pr_sel.lock().unwrap();
-                (p.voice_stays_local, p.local_stt_model.clone())
-            };
-            let toml_bg = toml_sel.clone();
-            let dd_bg = dd_sel.clone();
-            let h_bg = h_sel.clone();
-            let rt_bg = rt_sel.clone();
-            let router_bg = router_sel.clone();
-            let mic_bg = mic_sel.clone();
-            let sm_bg = sm_sel.clone();
-            let w_bg = ui_w.clone();
-            #[cfg(windows)]
-            let s_bg = surf_sel.clone();
-            rt_bg.spawn(async move {
-                let store = crate::config::LayeredCredentialsStore::new(
-                    CredManStore::default(),
-                    crate::config::EnvFileStore::new(dd_bg.join("env")),
-                );
-                let build_res = build_models_for_ui_selection_with_voice_checked(
-                    &toml_bg,
-                    active_p.as_deref(),
-                    active_m.as_deref(),
-                    custom_ep.as_deref(),
-                    UiVoiceRouteOptions {
-                        voice_stays_local: voice_local,
-                        local_stt_model: &stt_model,
-                        local_stt_endpoint_override: None,
-                    },
-                    &store,
-                )
-                .await;
-                if !router_bg.lock().unwrap().is_current(target_gen) {
-                    return;
-                }
-                match build_res {
-                    Ok(UiVoiceBuild {
-                        bundle,
-                        speech_notice,
-                    }) => {
-                        let is_none = active_p.is_none();
-                        if stop_mic_now || is_none {
-                            let _ = h_bg.set_muted(true).await;
+                // Build & install the replacement ModelBundle off the UI thread.
+                let target_gen = effects.new_generation;
+                let restart_mic = effects.restart_mic_on_new_model;
+                let stop_mic_now = effects.stop_mic;
+                let (voice_local, stt_model) = {
+                    let p = pr_sel.lock().unwrap();
+                    (p.voice_stays_local, p.local_stt_model.clone())
+                };
+                let toml_bg = toml_sel.clone();
+                let dd_bg = dd_sel.clone();
+                let h_bg = h_sel.clone();
+                let rt_bg = rt_sel.clone();
+                let router_bg = router_sel.clone();
+                let mic_bg = mic_sel.clone();
+                let sm_bg = sm_sel.clone();
+                let w_bg = ui_w.clone();
+                #[cfg(windows)]
+                let s_bg = surf_sel.clone();
+                rt_bg.spawn(async move {
+                    let store = crate::config::LayeredCredentialsStore::new(
+                        CredManStore::default(),
+                        crate::config::EnvFileStore::new(dd_bg.join("env")),
+                    );
+                    let build_res = build_models_for_ui_selection_with_voice_checked(
+                        &toml_bg,
+                        active_p.as_deref(),
+                        active_m.as_deref(),
+                        custom_ep.as_deref(),
+                        UiVoiceRouteOptions {
+                            voice_stays_local: voice_local,
+                            local_stt_model: &stt_model,
+                            local_stt_endpoint_override: None,
+                        },
+                        &store,
+                    )
+                    .await;
+                    if !router_bg.lock().unwrap().is_current(target_gen) {
+                        return;
+                    }
+                    match build_res {
+                        Ok(UiVoiceBuild {
+                            bundle,
+                            speech_notice,
+                        }) => {
+                            let is_none = active_p.is_none();
+                            if stop_mic_now || is_none {
+                                let _ = h_bg.set_muted(true).await;
+                            }
+                            if !router_bg.lock().unwrap().is_current(target_gen) {
+                                return;
+                            }
+                            if let Err(err) = h_bg.replace_models(bundle).await {
+                                let msg = format!("Could not apply selected model: {err}");
+                                tracing::warn!(error = %err, "replace_models failed");
+                                crate::models::speech::log_voice_debug(
+                                    "replace_models_error",
+                                    &msg,
+                                );
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    #[cfg(windows)]
+                                    if let Some(ref s) = s_bg {
+                                        s.set_status(
+                                            SurfaceState::Failed,
+                                            "Model error",
+                                            msg.as_str(),
+                                        );
+                                    }
+                                    if let Some(u) = w_bg.upgrade() {
+                                        u.set_key_feedback(msg.into());
+                                    }
+                                });
+                                return;
+                            }
+                            if let Some(notice) = speech_notice {
+                                let w_notice = w_bg.clone();
+                                let notice_for_mic = notice.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(u) = w_notice.upgrade() {
+                                        u.set_stt_feedback(notice.clone().into());
+                                        u.set_mic_error_message(notice_for_mic.into());
+                                    }
+                                });
+                            }
+                            if restart_mic
+                                && router_bg.lock().unwrap().is_current(target_gen)
+                                && let Err(err) = h_bg.set_muted(false).await
+                                && router_bg.lock().unwrap().mark_mic_failed(target_gen)
+                            {
+                                mic_bg.store(false, Ordering::Release);
+                                sm_bg.set(super::state::MicState::Off);
+                                let msg =
+                                    format!("Switched model, but mic could not restart: {err}");
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    #[cfg(windows)]
+                                    if let Some(ref s) = s_bg {
+                                        s.set_mic_state(super::state::MicState::Off);
+                                    }
+                                    if let Some(u) = w_bg.upgrade() {
+                                        u.set_mic_on(false);
+                                        u.set_mic_state("Off".into());
+                                        u.set_mic_error_message(msg.into());
+                                    }
+                                });
+                            }
                         }
-                        if !router_bg.lock().unwrap().is_current(target_gen) {
-                            return;
-                        }
-                        if let Err(err) = h_bg.replace_models(bundle).await {
-                            let msg = format!("Could not apply selected model: {err}");
-                            tracing::warn!(error = %err, "replace_models failed");
-                            crate::models::speech::log_voice_debug("replace_models_error", &msg);
+                        Err(err) => {
+                            let disabled = crate::models::routing::disabled_models().ok();
+                            let msg = format!("Model selected, but not ready to run: {err}");
+                            let failed_mic = restart_mic
+                                && router_bg.lock().unwrap().mark_mic_failed(target_gen);
+                            if failed_mic {
+                                mic_bg.store(false, Ordering::Release);
+                                sm_bg.set(super::state::MicState::Off);
+                            }
+                            if router_bg.lock().unwrap().is_current(target_gen) {
+                                let _ = h_bg.set_muted(true).await;
+                                if router_bg.lock().unwrap().is_current(target_gen)
+                                    && let Some(b) = disabled
+                                {
+                                    let _ = h_bg.replace_models(b).await;
+                                }
+                            }
                             let _ = slint::invoke_from_event_loop(move || {
                                 #[cfg(windows)]
-                                if let Some(ref s) = s_bg {
-                                    s.set_status(
-                                        SurfaceState::Failed,
-                                        "Model error",
-                                        msg.as_str(),
-                                    );
-                                }
-                                if let Some(u) = w_bg.upgrade() {
-                                    u.set_key_feedback(msg.into());
-                                }
-                            });
-                            return;
-                        }
-                        if let Some(notice) = speech_notice {
-                            let w_notice = w_bg.clone();
-                            let notice_for_mic = notice.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(u) = w_notice.upgrade() {
-                                    u.set_stt_feedback(notice.clone().into());
-                                    u.set_mic_error_message(notice_for_mic.into());
-                                }
-                            });
-                        }
-                        if restart_mic
-                            && router_bg.lock().unwrap().is_current(target_gen)
-                            && let Err(err) = h_bg.set_muted(false).await
-                            && router_bg.lock().unwrap().mark_mic_failed(target_gen)
-                        {
-                            mic_bg.store(false, Ordering::Release);
-                            sm_bg.set(super::state::MicState::Off);
-                            let msg = format!("Switched model, but mic could not restart: {err}");
-                            let _ = slint::invoke_from_event_loop(move || {
-                                #[cfg(windows)]
-                                if let Some(ref s) = s_bg {
+                                if failed_mic && let Some(ref s) = s_bg {
                                     s.set_mic_state(super::state::MicState::Off);
                                 }
                                 if let Some(u) = w_bg.upgrade() {
-                                    u.set_mic_on(false);
-                                    u.set_mic_state("Off".into());
-                                    u.set_mic_error_message(msg.into());
+                                    u.set_key_feedback(msg.clone().into());
+                                    if failed_mic {
+                                        u.set_mic_on(false);
+                                        u.set_mic_state("Off".into());
+                                        u.set_mic_error_message(msg.into());
+                                    }
                                 }
                             });
                         }
                     }
-                    Err(err) => {
-                        let disabled = crate::models::routing::disabled_models().ok();
-                        let msg = format!(
-                            "Model selected, but not ready to run: {err}"
-                        );
-                        let failed_mic = restart_mic
-                            && router_bg.lock().unwrap().mark_mic_failed(target_gen);
-                        if failed_mic {
-                            mic_bg.store(false, Ordering::Release);
-                            sm_bg.set(super::state::MicState::Off);
-                        }
-                        if router_bg.lock().unwrap().is_current(target_gen) {
-                            let _ = h_bg.set_muted(true).await;
-                            if router_bg.lock().unwrap().is_current(target_gen)
-                                && let Some(b) = disabled
-                            {
-                                let _ = h_bg.replace_models(b).await;
-                            }
-                        }
-                        let _ = slint::invoke_from_event_loop(move || {
-                            #[cfg(windows)]
-                            if failed_mic
-                                && let Some(ref s) = s_bg
-                            {
-                                s.set_mic_state(super::state::MicState::Off);
-                            }
-                            if let Some(u) = w_bg.upgrade() {
-                                u.set_key_feedback(msg.clone().into());
-                                if failed_mic {
-                                    u.set_mic_on(false);
-                                    u.set_mic_state("Off".into());
-                                    u.set_mic_error_message(msg.into());
-                                }
-                            }
-                        });
-                    }
-                }
-            });
-        })
+                });
+            },
+        )
     };
 
     // Global atomic model toggle (click selected model to deselect to None; click another to switch).
@@ -5299,9 +5363,7 @@ pub fn launch_desktop_ui(
                 .active_selection()
                 .map(|(p, m)| (p.to_string(), m.to_string()));
             let same_active = active_sel.as_ref().is_some_and(|(p, _)| p == &pid);
-            if same_active
-                && let Some((ap, am)) = active_sel.clone()
-            {
+            if same_active && let Some((ap, am)) = active_sel.clone() {
                 let (custom_ep, voice_local, stt_model) = {
                     let p = pr_s.lock().unwrap();
                     let ep = p.custom_endpoint.trim().to_string();
@@ -5367,7 +5429,9 @@ pub fn launch_desktop_ui(
                     &codex_status,
                     &live_models,
                 );
-                let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+                let ready = rows
+                    .iter()
+                    .any(|p| p.key_configured || p.is_local || p.auth_ready);
                 hpr_s.store(ready, Ordering::Release);
                 if let Some(ui) = w.upgrade() {
                     ui.set_key_feedback(msg.into());
@@ -5423,9 +5487,7 @@ pub fn launch_desktop_ui(
                 .active_selection()
                 .map(|(p, m)| (p.to_string(), m.to_string()));
             let same_active = active_sel.as_ref().is_some_and(|(p, _)| p == &pid);
-            if same_active
-                && let Ok(disabled) = crate::models::routing::disabled_models()
-            {
+            if same_active && let Ok(disabled) = crate::models::routing::disabled_models() {
                 let _ = router_r.lock().unwrap().mark_mic_stopped();
                 mic_r.store(false, Ordering::Release);
                 sm_r.set(super::state::MicState::Off);
@@ -5445,12 +5507,12 @@ pub fn launch_desktop_ui(
                     &codex_status,
                     &live_models,
                 );
-                let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+                let ready = rows
+                    .iter()
+                    .any(|p| p.key_configured || p.is_local || p.auth_ready);
                 hpr_r.store(ready, Ordering::Release);
                 #[cfg(windows)]
-                if same_active
-                    && let Some(ref s) = s_r
-                {
+                if same_active && let Some(ref s) = s_r {
                     s.set_mic_state(super::state::MicState::Off);
                 }
                 if let Some(ui) = w.upgrade() {
@@ -6102,9 +6164,7 @@ pub fn launch_desktop_ui(
                 }
                 p.remembers_conversation
             };
-            if !next
-                && let Err(e) = SessionStore::purge_persisted_file(&sp)
-            {
+            if !next && let Err(e) = SessionStore::purge_persisted_file(&sp) {
                 tracing::warn!(error = %e, path = %sp.display(), "failed to purge sessions.json");
             }
             if let Some(u) = ui_w.upgrade() {
@@ -6354,7 +6414,12 @@ pub fn launch_desktop_ui(
                 let text = u.get_answer_text().to_string();
                 let ok = copy_text_to_clipboard(text);
                 u.set_diagnostic_feedback(
-                    if ok { "Copied answer." } else { "Could not copy." }.into(),
+                    if ok {
+                        "Copied answer."
+                    } else {
+                        "Could not copy."
+                    }
+                    .into(),
                 );
             }
         });
@@ -6438,13 +6503,23 @@ pub fn launch_desktop_ui(
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|r| format!("{}\t{}\t{}\t{} ms", r.time, r.request, r.outcome, r.latency_ms))
+                .map(|r| {
+                    format!(
+                        "{}\t{}\t{}\t{} ms",
+                        r.time, r.request, r.outcome, r.latency_ms
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             let ok = copy_text_to_clipboard(text);
             if let Some(u) = ui_w.upgrade() {
                 u.set_diagnostic_feedback(
-                    if ok { "Copied history log." } else { "Could not copy log." }.into(),
+                    if ok {
+                        "Copied history log."
+                    } else {
+                        "Could not copy log."
+                    }
+                    .into(),
                 );
             }
         });
@@ -6465,7 +6540,9 @@ pub fn launch_desktop_ui(
                 }
             }
             if let Some(u) = ui_w.upgrade() {
-                u.set_activity_rows(ModelRc::new(VecModel::from(Vec::<crate::ui::ActivityRow>::new())));
+                u.set_activity_rows(ModelRc::new(VecModel::from(
+                    Vec::<crate::ui::ActivityRow>::new(),
+                )));
                 u.set_skipped_log_lines(0);
                 u.set_diagnostic_feedback("History cleared.".into());
             }
@@ -6589,7 +6666,13 @@ pub fn launch_desktop_ui(
             let list = crate::ui::main_vm::load_decider_providers_from_toml(&toml_d, &id_s);
             let picked = list.iter().find(|d| d.id == id_s.as_str()).cloned();
             let (name, def_model, def_url) = picked
-                .map(|d| (d.name.to_string(), d.default_model.to_string(), d.base_url.to_string()))
+                .map(|d| {
+                    (
+                        d.name.to_string(),
+                        d.default_model.to_string(),
+                        d.base_url.to_string(),
+                    )
+                })
                 .unwrap_or_else(|| (id_s.clone(), String::new(), String::new()));
             {
                 let mut p = pr.lock().unwrap();
@@ -6645,7 +6728,9 @@ pub fn launch_desktop_ui(
             let m = model.trim().to_string();
             if !ep.is_empty() && !(ep.starts_with("http://") || ep.starts_with("https://")) {
                 if let Some(u) = ui_w.upgrade() {
-                    u.set_custom_endpoint_feedback("Endpoint URL must start with http:// or https://".into());
+                    u.set_custom_endpoint_feedback(
+                        "Endpoint URL must start with http:// or https://".into(),
+                    );
                 }
                 return;
             }
@@ -6721,7 +6806,9 @@ pub fn launch_desktop_ui(
                     &status_i,
                     &live_models,
                 );
-                let ready = rows.iter().any(|p| p.key_configured || p.is_local || p.auth_ready);
+                let ready = rows
+                    .iter()
+                    .any(|p| p.key_configured || p.is_local || p.auth_ready);
                 hpr_i.store(ready, Ordering::Release);
                 if let Some(u) = w_init.upgrade() {
                     u.set_siwc_connected(codex_signed_in);
@@ -6844,7 +6931,9 @@ pub fn launch_desktop_ui(
                 if u.get_siwc_connected() {
                     u.set_siwc_status_text("Signed in with CodexOAuth.".into());
                 } else {
-                    u.set_siwc_status_text("Not signed in. Uses your CodexOAuth login without an API key.".into());
+                    u.set_siwc_status_text(
+                        "Not signed in. Uses your CodexOAuth login without an API key.".into(),
+                    );
                 }
             }
         });
@@ -6885,7 +6974,10 @@ pub fn launch_desktop_ui(
             *cx_stat_so.lock().unwrap() = (false, "Not signed in".to_string());
             cx_models_so.lock().unwrap().clear();
             if was_chatgpt {
-                apply_so(None, Some("Signed out of CodexOAuth; active model cleared.".into()));
+                apply_so(
+                    None,
+                    Some("Signed out of CodexOAuth; active model cleared.".into()),
+                );
             }
             let toml_bg = toml_so.clone();
             let router_bg = router_so.clone();
@@ -6898,7 +6990,9 @@ pub fn launch_desktop_ui(
                     .build()
                     .map_err(|e| crate::models::siwc_auth::SiwcError::Callback(e.to_string()))
                     .and_then(|rt| {
-                        rt.block_on(crate::models::siwc_auth::SiwcAuthManager::production().sign_out())
+                        rt.block_on(
+                            crate::models::siwc_auth::SiwcAuthManager::production().sign_out(),
+                        )
                     });
                 let _ = slint::invoke_from_event_loop(move || {
                     let sel = router_bg
@@ -6927,7 +7021,10 @@ pub fn launch_desktop_ui(
                         u.set_use_chatgpt_plan(false);
                         u.set_codex_usable(false);
                         u.set_siwc_selected_model("".into());
-                        u.set_siwc_models(ModelRc::new(VecModel::from(Vec::<crate::ui::SiwcModelRow>::new())));
+                        u.set_siwc_models(ModelRc::new(VecModel::from(Vec::<
+                            crate::ui::SiwcModelRow,
+                        >::new(
+                        ))));
                         u.set_providers(ModelRc::new(VecModel::from(prov_rows)));
                         u.set_needs_setup(!ready);
                         match res {
@@ -7066,7 +7163,8 @@ pub fn launch_desktop_ui(
         ui.on_check_codex_plan(move || {
             let w = ui_w.clone();
             thread::spawn(move || {
-                let summary = crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
+                let summary =
+                    crate::models::siwc_auth::SiwcAuthManager::production().account_summary();
                 let txt = if summary.connected {
                     "Signed in with ChatGPT Plus/Pro (SIWC)."
                 } else {
@@ -7120,7 +7218,13 @@ pub fn launch_desktop_ui(
                     .upgrade()
                     .map(|u| u.get_siwc_selected_model().to_string())
                     .filter(|s| !s.trim().is_empty())
-                    .or_else(|| cx_models_cx.lock().unwrap().first().map(|(id, _)| id.clone()))
+                    .or_else(|| {
+                        cx_models_cx
+                            .lock()
+                            .unwrap()
+                            .first()
+                            .map(|(id, _)| id.clone())
+                    })
                     .unwrap_or_else(|| DEFAULT_CHATGPT_MODEL.to_string());
                 apply_cx(Some(("chatgpt_siwc".into(), slug)), None);
             } else if on {
@@ -7283,7 +7387,9 @@ pub fn launch_desktop_ui(
                 let _ = p.save_to(&pp);
             }
             if let Some(u) = ui_w.upgrade() {
-                u.set_shortcut_feedback("Hotkeys saved (restart Aries if global registration changes).".into());
+                u.set_shortcut_feedback(
+                    "Hotkeys saved (restart Aries if global registration changes).".into(),
+                );
             }
         });
     }
@@ -7453,30 +7559,28 @@ pub fn launch_desktop_ui(
                     return;
                 }
                 match res {
-                    Ok(build) => {
-                        match h_bg.replace_models(build.bundle).await {
-                            Err(err) => {
-                                let msg = format!("Could not update voice route: {err}");
-                                crate::models::speech::log_voice_debug("voice_rebind_error", &msg);
+                    Ok(build) => match h_bg.replace_models(build.bundle).await {
+                        Err(err) => {
+                            let msg = format!("Could not update voice route: {err}");
+                            crate::models::speech::log_voice_debug("voice_rebind_error", &msg);
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(u) = w_bg.upgrade() {
+                                    u.set_stt_feedback(msg.into());
+                                }
+                            });
+                        }
+                        Ok(()) => {
+                            if let Some(notice) = build.speech_notice {
+                                let notice_for_mic = notice.clone();
                                 let _ = slint::invoke_from_event_loop(move || {
                                     if let Some(u) = w_bg.upgrade() {
-                                        u.set_stt_feedback(msg.into());
+                                        u.set_stt_feedback(notice.into());
+                                        u.set_mic_error_message(notice_for_mic.into());
                                     }
                                 });
                             }
-                            Ok(()) => {
-                                if let Some(notice) = build.speech_notice {
-                                    let notice_for_mic = notice.clone();
-                                    let _ = slint::invoke_from_event_loop(move || {
-                                        if let Some(u) = w_bg.upgrade() {
-                                            u.set_stt_feedback(notice.into());
-                                            u.set_mic_error_message(notice_for_mic.into());
-                                        }
-                                    });
-                                }
-                            }
                         }
-                    }
+                    },
                     Err(err) => {
                         let msg = format!("Voice route error: {err}");
                         crate::models::speech::log_voice_debug("voice_rebind_error", &msg);
@@ -7585,14 +7689,24 @@ pub fn launch_desktop_ui(
         let pr = prefs.clone();
         let pp = prefs_path.clone();
         let ui_w = ui.as_weak();
-        const LANGS: &[&str] = &["Auto", "en", "es", "fr", "de", "pt", "hi", "ar", "zh", "ja", "ko", "ru"];
+        const LANGS: &[&str] = &[
+            "Auto", "en", "es", "fr", "de", "pt", "hi", "ar", "zh", "ja", "ko", "ru",
+        ];
         ui.on_cycle_voice_language(move || {
             let next = {
                 let mut p = pr.lock().unwrap();
-                let cur = if p.voice_language.is_empty() { "Auto" } else { p.voice_language.as_str() };
+                let cur = if p.voice_language.is_empty() {
+                    "Auto"
+                } else {
+                    p.voice_language.as_str()
+                };
                 let idx = LANGS.iter().position(|l| *l == cur).unwrap_or(0);
                 let val = LANGS[(idx + 1) % LANGS.len()];
-                p.voice_language = if val == "Auto" { String::new() } else { val.into() };
+                p.voice_language = if val == "Auto" {
+                    String::new()
+                } else {
+                    val.into()
+                };
                 let _ = p.save_to(&pp);
                 val
             };
@@ -7675,10 +7789,8 @@ pub fn launch_desktop_ui(
             thread::spawn(move || {
                 let id_for_cb = id_s.clone();
                 let w_prog = w.clone();
-                let res = crate::ui::stt_models::download_model_blocking(
-                    &id_s,
-                    cancel_t,
-                    move |pct| {
+                let res =
+                    crate::ui::stt_models::download_model_blocking(&id_s, cancel_t, move |pct| {
                         let id_p = id_for_cb.clone();
                         let w_p = w_prog.clone();
                         let _ = slint::invoke_from_event_loop(move || {
@@ -7688,8 +7800,7 @@ pub fn launch_desktop_ui(
                                 )));
                             }
                         });
-                    },
-                );
+                    });
                 let (active_after, voice_local_after) = match &res {
                     Ok(_) => {
                         let mut p = pr_t.lock().unwrap();
@@ -7719,9 +7830,10 @@ pub fn launch_desktop_ui(
                     if let Some(u) = w.upgrade() {
                         u.set_voice_stays_local(voice_local_after);
                         u.set_stt_feedback(msg.into());
-                        u.set_local_stt_models(ModelRc::new(VecModel::from(
-                            build_local_stt_rows(&active_after, None),
-                        )));
+                        u.set_local_stt_models(ModelRc::new(VecModel::from(build_local_stt_rows(
+                            &active_after,
+                            None,
+                        ))));
                     }
                 });
             });
@@ -7753,9 +7865,9 @@ pub fn launch_desktop_ui(
             if let Some(u) = ui_w.upgrade() {
                 u.set_voice_stays_local(!id_s.is_empty());
                 u.set_stt_feedback(format!("Selected local STT model: {id_s}").into());
-                u.set_local_stt_models(ModelRc::new(VecModel::from(
-                    build_local_stt_rows(&id_s, None),
-                )));
+                u.set_local_stt_models(ModelRc::new(VecModel::from(build_local_stt_rows(
+                    &id_s, None,
+                ))));
             }
         });
     }
@@ -7795,9 +7907,9 @@ pub fn launch_desktop_ui(
             if let Some(u) = ui_w.upgrade() {
                 u.set_voice_stays_local(voice_local);
                 u.set_stt_feedback(msg.into());
-                u.set_local_stt_models(ModelRc::new(VecModel::from(
-                    build_local_stt_rows(&active_id, None),
-                )));
+                u.set_local_stt_models(ModelRc::new(VecModel::from(build_local_stt_rows(
+                    &active_id, None,
+                ))));
             }
         });
     }
@@ -7824,9 +7936,9 @@ pub fn launch_desktop_ui(
                     if let Some(u) = w.upgrade() {
                         u.set_stt_runtime_status(stt_msg.into());
                         u.set_stt_feedback(summary.into());
-                        u.set_local_stt_models(ModelRc::new(VecModel::from(
-                            build_local_stt_rows(&active_id, None),
-                        )));
+                        u.set_local_stt_models(ModelRc::new(VecModel::from(build_local_stt_rows(
+                            &active_id, None,
+                        ))));
                     }
                 });
             });
@@ -7931,7 +8043,9 @@ fn summarize_local_stt_scan() -> String {
 fn validate_browser_url(url: &str) -> Result<(), String> {
     if url.is_empty()
         || url.contains('\0')
-        || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return Err("invalid URL".into());
     }
@@ -8319,7 +8433,12 @@ mod tests {
             "gemini-live-1"
         );
         assert_eq!(
-            reconcile_provider_and_model(toml, "chatgpt_siwc", Some("gpt-6.2-sol"), Some("gpt-6-luna")),
+            reconcile_provider_and_model(
+                toml,
+                "chatgpt_siwc",
+                Some("gpt-6.2-sol"),
+                Some("gpt-6-luna")
+            ),
             "gpt-6-luna"
         );
         assert_eq!(
@@ -8367,10 +8486,7 @@ mod tests {
             map_control_status_to_mic_state("acting"),
             MicState::Thinking
         );
-        assert_eq!(
-            map_control_status_to_mic_state("confirm"),
-            MicState::Asking
-        );
+        assert_eq!(map_control_status_to_mic_state("confirm"), MicState::Asking);
         assert_eq!(map_control_status_to_mic_state("done"), MicState::Done);
         assert_eq!(map_control_status_to_mic_state("error"), MicState::Error);
         assert_eq!(map_control_status_to_mic_state("failed"), MicState::Error);
@@ -8442,12 +8558,22 @@ mod tests {
             "whisper:small",
             Some("https://api.openai.com/v1"),
         );
-        assert!(matches!(rejected, Err(crate::models::ModelError::Config(_))));
+        assert!(matches!(
+            rejected,
+            Err(crate::models::ModelError::Config(_))
+        ));
 
         // No model selected keeps both disabled.
-        let none_cfg =
-            app_config_for_ui_selection_with_voice(toml, None, None, None, true, "whisper:small", None)
-                .unwrap();
+        let none_cfg = app_config_for_ui_selection_with_voice(
+            toml,
+            None,
+            None,
+            None,
+            true,
+            "whisper:small",
+            None,
+        )
+        .unwrap();
         assert_eq!(none_cfg.routing.brain.provider(), "disabled");
         assert_eq!(none_cfg.routing.speech.provider(), "disabled");
 
@@ -8509,7 +8635,10 @@ mod tests {
                 provider: &ProviderConfig,
             ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
                 if provider.credential_name.as_deref() == Some(self.0) {
-                    Ok((Some(SecretValue::new("fake")), SecretSource::CredentialsFile))
+                    Ok((
+                        Some(SecretValue::new("fake")),
+                        SecretSource::CredentialsFile,
+                    ))
                 } else {
                     Ok((None, SecretSource::Keyless))
                 }

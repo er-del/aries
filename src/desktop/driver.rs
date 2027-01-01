@@ -757,7 +757,12 @@ impl<D: Driver> Action<'_, D> {
                     self.set(Held::Button(*button), false)?;
                 }
                 self.driver.click_count(0);
-                let actual = self.driver.pointer().ok().flatten().map(|(x, y, ..)| (x, y));
+                let actual = self
+                    .driver
+                    .pointer()
+                    .ok()
+                    .flatten()
+                    .map(|(x, y, ..)| (x, y));
                 let err_px =
                     actual.map(|p| crate::models::motor::telemetry::pixel_error(target, p));
                 let outcome = match err_px {
@@ -790,7 +795,11 @@ impl<D: Driver> Action<'_, D> {
                 let target = target_pixel(*target)?;
                 if self.control_target().is_some() {
                     self.preflight().await?;
-                    match self.driver.background_scroll(target.0, target.1, *delta).await {
+                    match self
+                        .driver
+                        .background_scroll(target.0, target.1, *delta)
+                        .await
+                    {
                         Ok(false) => {}
                         result => {
                             self.dispatched();

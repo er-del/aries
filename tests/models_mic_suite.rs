@@ -243,7 +243,11 @@ fn ui_selection_routes_all_providers_and_rejects_unknown_without_fallback() {
         ("nvidia_nim", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ] {
         let res = build_models_for_ui_selection(MODELS_TOML, Some(pid), Some(mid), None, &store);
-        assert!(res.is_ok(), "expected provider {pid}/{mid} to bind, got {:?}", res.err());
+        assert!(
+            res.is_ok(),
+            "expected provider {pid}/{mid} to bind, got {:?}",
+            res.err()
+        );
     }
 
     for removed in ["openai", "deepseek", "chatgpt"] {
@@ -330,7 +334,10 @@ fn model_mic_router_refuses_no_model_and_switches_safely_mid_listen_and_inflight
     assert!(selected);
     assert!(eff.route_changed);
     let (req_gen, req_p, req_m) = router.begin_request().expect("request starts");
-    assert_eq!((req_p.as_str(), req_m.as_str()), ("gemini_live", "gemini-live-1"));
+    assert_eq!(
+        (req_p.as_str(), req_m.as_str()),
+        ("gemini_live", "gemini-live-1")
+    );
     assert!(router.is_in_flight());
 
     let mic_decision = router.request_mic_toggle(true);
@@ -435,9 +442,14 @@ async fn control_plane_replace_models_refuses_unmute_when_disabled_and_recovers(
     assert!(host.set_muted(false).await.is_ok());
 
     // Deselect back to disabled while unmuted -> stops cleanly and refuses unmute again.
-    host.replace_models(disabled_models().unwrap()).await.unwrap();
+    host.replace_models(disabled_models().unwrap())
+        .await
+        .unwrap();
     assert!(host.is_brain_disabled());
-    let err2 = host.set_muted(false).await.expect_err("unmute must refuse again");
+    let err2 = host
+        .set_muted(false)
+        .await
+        .expect_err("unmute must refuse again");
     assert!(matches!(
         err2,
         HostError::Control(ControlError::Model(ModelError::Unavailable(_)))
@@ -492,7 +504,10 @@ async fn control_plane_replace_models_cancels_inflight_and_routes_to_new_brain()
         .await
         .expect("replace_models must not hang")
         .expect("replace_models succeeds");
-    assert!(retires_1.load(Ordering::Acquire) >= 1, "old brain must be retired");
+    assert!(
+        retires_1.load(Ordering::Acquire) >= 1,
+        "old brain must be retired"
+    );
     assert_eq!(retires_2.load(Ordering::Acquire), 0);
 
     let _ = tokio::time::timeout(Duration::from_secs(2), cmd_task)
@@ -506,8 +521,16 @@ async fn control_plane_replace_models_cancels_inflight_and_routes_to_new_brain()
         c2.command_with_origin(CommandOrigin::LocalText, "say hello".into()),
     )
     .await;
-    assert_eq!(opens_1.load(Ordering::Acquire), 1, "stale brain must not be reopened");
-    assert_eq!(opens_2.load(Ordering::Acquire), 1, "new brain must handle next command");
+    assert_eq!(
+        opens_1.load(Ordering::Acquire),
+        1,
+        "stale brain must not be reopened"
+    );
+    assert_eq!(
+        opens_2.load(Ordering::Acquire),
+        1,
+        "new brain must handle next command"
+    );
 }
 
 struct RecordingVoiceOverlay {
@@ -572,12 +595,18 @@ fn mock_audio_meter_updates_rms_bands_and_resets_cleanly() {
             (12_000.0 * t.sin()).round() as i16
         })
         .collect();
-    audio.push_capture(pcm).expect("frame pushed into capture queue");
+    audio
+        .push_capture(pcm)
+        .expect("frame pushed into capture queue");
 
     let snap = meter.snapshot();
     assert!(snap.active);
     assert!(snap.seq >= 1);
-    assert!(snap.rms > 0.05, "expected non-trivial RMS, got {}", snap.rms);
+    assert!(
+        snap.rms > 0.05,
+        "expected non-trivial RMS, got {}",
+        snap.rms
+    );
     assert!(snap.peak_rms >= snap.rms);
     assert_eq!(snap.bands.len(), METER_BANDS);
     assert!(
@@ -621,9 +650,16 @@ async fn set_muted_false_fails_loud_and_emits_error_voice_status_without_audio_o
         .set_muted(false)
         .await
         .expect_err("unmute must fail loud when audio backend is missing");
-    assert!(matches!(err, ControlError::Audio(AudioError::Unavailable(_))));
+    assert!(matches!(
+        err,
+        ControlError::Audio(AudioError::Unavailable(_))
+    ));
     assert!(
-        statuses.lock().unwrap().iter().any(|(s, m)| s == "error" && !m.is_empty()),
+        statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, m)| s == "error" && !m.is_empty()),
         "expected error voice status on overlay"
     );
     let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -657,9 +693,16 @@ async fn set_muted_false_fails_loud_and_emits_error_voice_status_without_audio_o
         .set_muted(false)
         .await
         .expect_err("unmute must fail loud when speech_input is false");
-    assert!(matches!(err2, ControlError::Model(ModelError::Unavailable(_))));
+    assert!(matches!(
+        err2,
+        ControlError::Model(ModelError::Unavailable(_))
+    ));
     assert!(
-        statuses2.lock().unwrap().iter().any(|(s, m)| s == "error" && !m.is_empty()),
+        statuses2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, m)| s == "error" && !m.is_empty()),
         "expected error voice status when speech_input is false"
     );
 }

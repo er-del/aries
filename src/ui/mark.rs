@@ -121,13 +121,35 @@ fn ease(t: f64, from: f64, to: f64) -> f32 {
 }
 
 /// Compute the mark animation frame for `(motion, elapsed_seconds, voice_level)`.
-pub fn mark_frame_at(motion: MarkMotion, seconds: f64, level: f32, reduce_motion: bool) -> MarkFrame {
-    let effective = if reduce_motion { MarkMotion::Still } else { motion };
-    let v = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+pub fn mark_frame_at(
+    motion: MarkMotion,
+    seconds: f64,
+    level: f32,
+    reduce_motion: bool,
+) -> MarkFrame {
+    let effective = if reduce_motion {
+        MarkMotion::Still
+    } else {
+        motion
+    };
+    let v = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let rings = |outer: f32, middle: f32, inner: f32| MarkFrame {
-        outer: MarkRing { radius: 17.5 * outer, opacity: 1.0 },
-        middle: MarkRing { radius: 12.0 * middle, opacity: 1.0 },
-        inner: MarkRing { radius: 7.0 * inner, opacity: 1.0 },
+        outer: MarkRing {
+            radius: 17.5 * outer,
+            opacity: 1.0,
+        },
+        middle: MarkRing {
+            radius: 12.0 * middle,
+            opacity: 1.0,
+        },
+        inner: MarkRing {
+            radius: 7.0 * inner,
+            opacity: 1.0,
+        },
         pointer_shift: 0.0,
         pointer_scale: 1.0,
     };
@@ -155,11 +177,13 @@ pub fn mark_frame_at(motion: MarkMotion, seconds: f64, level: f32, reduce_motion
             } else {
                 -1.6 * (1.0 - ease(t, 0.68, 0.80))
             };
-            let scale = 1.0 - 0.07 * if t < 0.68 {
-                ease(t, 0.58, 0.68)
-            } else {
-                1.0 - ease(t, 0.68, 0.80)
-            };
+            let scale = 1.0
+                - 0.07
+                    * if t < 0.68 {
+                        ease(t, 0.58, 0.68)
+                    } else {
+                        1.0 - ease(t, 0.68, 0.80)
+                    };
             let mut f = rings(1.0, 1.0, 1.0);
             f.pointer_shift = shift;
             f.pointer_scale = scale;
@@ -179,7 +203,14 @@ pub fn mark_look_for_state(
     match state {
         SurfaceState::Failed => (MarkPalette::Red, MarkMotion::Still),
         SurfaceState::WaitingConfirmation | SurfaceState::Paused | SurfaceState::WaitingForUser => {
-            (MarkPalette::Amber, if matches!(state, SurfaceState::WaitingConfirmation) { MarkMotion::Pulsing } else { MarkMotion::Still })
+            (
+                MarkPalette::Amber,
+                if matches!(state, SurfaceState::WaitingConfirmation) {
+                    MarkMotion::Pulsing
+                } else {
+                    MarkMotion::Still
+                },
+            )
         }
         SurfaceState::Planning => (MarkPalette::Blue, MarkMotion::Breathing),
         SurfaceState::Acting => (MarkPalette::Blue, MarkMotion::Tapping),
@@ -221,7 +252,10 @@ pub fn render_mark_rgba(
     };
     mask.fill_path(&disc, FillRule::Winding, true, tf);
 
-    let mut paint = Paint { anti_alias: true, ..Default::default() };
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
     paint.set_color(c(0, 1.0));
     pixmap.fill_path(&disc, &paint, FillRule::Winding, tf, Some(&mask));
 
@@ -247,7 +281,10 @@ pub fn render_mark_rgba(
         if let Some(ptr) = pb.finish() {
             let ptr_tf = Transform::from_translate(-MARK_TIP, -MARK_TIP)
                 .post_scale(frame.pointer_scale, frame.pointer_scale)
-                .post_translate(MARK_TIP + frame.pointer_shift, MARK_TIP + frame.pointer_shift)
+                .post_translate(
+                    MARK_TIP + frame.pointer_shift,
+                    MARK_TIP + frame.pointer_shift,
+                )
                 .post_scale(s, s);
             paint.set_color(Color::WHITE);
             pixmap.fill_path(&ptr, &paint, FillRule::Winding, ptr_tf, Some(&mask));

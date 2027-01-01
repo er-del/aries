@@ -1111,8 +1111,7 @@ mod tests {
             let Update::Ready(Action::Click {
                 target: Target::Point(point),
                 ..
-            }) = update("click", args.clone())
-                .unwrap_or_else(|e| panic!("{args} failed: {e}"))
+            }) = update("click", args.clone()).unwrap_or_else(|e| panic!("{args} failed: {e}"))
             else {
                 panic!("{args} did not parse as a point click")
             };
@@ -1185,8 +1184,7 @@ mod tests {
                 {"scroll":{"target":{"point":{"x":100,"y":200}},"delta":-3}}
             ]}),
         )
-        .unwrap()
-        else {
+        .unwrap() else {
             panic!("action_block must parse")
         };
         assert!(matches!(
@@ -1347,7 +1345,8 @@ mod tests {
         assert_eq!(scroll_args["target"]["x"], json!(0.5));
 
         // Coordinates stay strictly typed (stringified coordinates must still be rejected).
-        let mut click_args = json!({"target": {"point": {"x": "0.2", "y": 0.3}}, "button": "LEFT", "count": "2"});
+        let mut click_args =
+            json!({"target": {"point": {"x": "0.2", "y": 0.3}}, "button": "LEFT", "count": "2"});
         repair_tool_args("click", &mut click_args);
         assert_eq!(click_args["button"], json!("left"));
         assert_eq!(click_args["count"], json!(2));

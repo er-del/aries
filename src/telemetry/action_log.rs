@@ -57,7 +57,10 @@ pub fn summarize_update(update: &Update, sensitive: bool) -> (String, String, bo
     let redact_text = |text: &str| {
         if sensitive {
             (
-                format!("[redacted sensitive input] ({} chars)", text.chars().count()),
+                format!(
+                    "[redacted sensitive input] ({} chars)",
+                    text.chars().count()
+                ),
                 true,
             )
         } else {
@@ -120,9 +123,7 @@ pub fn summarize_update(update: &Update, sensitive: bool) -> (String, String, bo
             ),
             _ => ("overlay".into(), "annotation".into(), false),
         },
-        Update::SemanticAction {
-            intent, target, ..
-        } => {
+        Update::SemanticAction { intent, target, .. } => {
             let (summary, redacted) = if sensitive && intent.eq_ignore_ascii_case("clipboard_paste")
             {
                 (

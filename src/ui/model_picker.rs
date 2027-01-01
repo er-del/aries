@@ -99,7 +99,10 @@ impl ModelPickerState {
         }
         let shown = self.filtered_rows().len();
         if self.query.trim().is_empty() {
-            format!("{} models with vision and tool calling", self.all_models.len())
+            format!(
+                "{} models with vision and tool calling",
+                self.all_models.len()
+            )
         } else {
             format!(
                 "{shown} of {} models with vision and tool calling",

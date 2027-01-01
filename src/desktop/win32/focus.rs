@@ -140,7 +140,9 @@ pub(crate) fn last_external_foreground() -> Option<HWND> {
     if unsafe { IsWindow(hwnd) != 0 } && !is_own_hwnd(hwnd) {
         Some(hwnd)
     } else {
-        LAST_EXTERNAL_HWND.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire).ok();
+        LAST_EXTERNAL_HWND
+            .compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Acquire)
+            .ok();
         None
     }
 }
@@ -157,8 +159,7 @@ pub(crate) fn restore_last_external_foreground() -> Result<bool, DesktopError> {
     }
     let Some(target) = last_external_foreground() else {
         return Err(DesktopError::Backend(
-            "Aries window was in front and no previous app window was available to restore."
-                .into(),
+            "Aries window was in front and no previous app window was available to restore.".into(),
         ));
     };
     let id = format!("{target:p}");
@@ -314,10 +315,14 @@ pub(crate) fn minimize_window(id: &str) -> Result<(), DesktopError> {
     }
     unsafe {
         if IsWindow(hwnd) == 0 {
-            return Err(DesktopError::Backend(format!("window {id} is no longer open")));
+            return Err(DesktopError::Backend(format!(
+                "window {id} is no longer open"
+            )));
         }
         if ShowWindowAsync(hwnd, SW_MINIMIZE) == 0 {
-            return Err(DesktopError::Backend(format!("ShowWindowAsync(SW_MINIMIZE) failed for {id}")));
+            return Err(DesktopError::Backend(format!(
+                "ShowWindowAsync(SW_MINIMIZE) failed for {id}"
+            )));
         }
     }
     Ok(())
@@ -335,10 +340,14 @@ pub(crate) fn close_window(id: &str) -> Result<(), DesktopError> {
     }
     unsafe {
         if IsWindow(hwnd) == 0 {
-            return Err(DesktopError::Backend(format!("window {id} is no longer open")));
+            return Err(DesktopError::Backend(format!(
+                "window {id} is no longer open"
+            )));
         }
         if PostMessageW(hwnd, WM_CLOSE, 0, 0) == 0 {
-            return Err(DesktopError::Backend(format!("PostMessageW(WM_CLOSE) failed for {id}")));
+            return Err(DesktopError::Backend(format!(
+                "PostMessageW(WM_CLOSE) failed for {id}"
+            )));
         }
     }
     Ok(())
@@ -795,7 +804,10 @@ mod tests {
         // return a plain-English reason mentioning "Aries window was in front".
         if is_own_foreground() {
             let err = restore_last_external_foreground().unwrap_err().to_string();
-            assert!(err.contains("Aries window was in front"), "unexpected error: {err}");
+            assert!(
+                err.contains("Aries window was in front"),
+                "unexpected error: {err}"
+            );
         } else {
             assert!(!restore_last_external_foreground().unwrap());
         }

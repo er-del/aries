@@ -549,7 +549,9 @@ fn match_aws_secret(bytes: &[u8], i: usize) -> Option<usize> {
         p += 1;
     }
     let start = p;
-    while p < bytes.len() && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'/' | b'+' | b'=')) {
+    while p < bytes.len()
+        && (bytes[p].is_ascii_alphanumeric() || matches!(bytes[p], b'/' | b'+' | b'='))
+    {
         p += 1;
     }
     if p - start < 32 {
@@ -612,10 +614,7 @@ fn match_luhn_card(bytes: &[u8], i: usize) -> Option<usize> {
             count += 1;
             p += 1;
             last_digit_end = p;
-        } else if matches!(b, b' ' | b'-')
-            && p + 1 < bytes.len()
-            && bytes[p + 1].is_ascii_digit()
-        {
+        } else if matches!(b, b' ' | b'-') && p + 1 < bytes.len() && bytes[p + 1].is_ascii_digit() {
             p += 1;
         } else {
             break;
@@ -676,8 +675,9 @@ fn match_secret_span(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
         b'B' | b'b' => match_auth_header(bytes, i),
         b'e' => match_jwt(bytes, i),
         b'a' => match_kv_secret(bytes, i).or_else(|| match_credentialed_url(bytes, i)),
-        b'c' | b'C' | b't' | b'T' | b'P' | b'R' | b'S' => match_kv_secret(bytes, i)
-            .or_else(|| match_credentialed_url(bytes, i)),
+        b'c' | b'C' | b't' | b'T' | b'P' | b'R' | b'S' => {
+            match_kv_secret(bytes, i).or_else(|| match_credentialed_url(bytes, i))
+        }
         b'm' | b'f' | b'H' | b'M' | b'F' | b'W' => match_credentialed_url(bytes, i),
         b'0'..=b'9' => match_ssn(bytes, i).or_else(|| match_luhn_card(bytes, i)),
         _ => None,
@@ -686,10 +686,7 @@ fn match_secret_span(input: &str, bytes: &[u8], i: usize) -> Option<usize> {
 
 fn normalize_token(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    trimmed
-        .strip_suffix(".exe")
-        .unwrap_or(&trimmed)
-        .to_string()
+    trimmed.strip_suffix(".exe").unwrap_or(&trimmed).to_string()
 }
 
 fn matches_app_entry(candidate: &str, entry: &str) -> bool {
@@ -726,10 +723,7 @@ pub fn is_system_security_prompt(process_name: Option<&str>, title: Option<&str>
 
 /// Returns `true` when `host` equals or is a subdomain of a known bank, payment, crypto, or password-vault host.
 pub fn is_sensitive_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if h.is_empty() {
         return false;
     }
@@ -747,7 +741,10 @@ pub fn is_sensitive_app_or_title(app: Option<&str>, title: Option<&str>) -> bool
     }
     if let Some(app_name) = app {
         let norm = normalize_token(app_name);
-        if SENSITIVE_APPS.iter().any(|entry| matches_app_entry(&norm, entry)) {
+        if SENSITIVE_APPS
+            .iter()
+            .any(|entry| matches_app_entry(&norm, entry))
+        {
             return true;
         }
     }
@@ -807,23 +804,40 @@ mod tests {
         ];
         for s in samples {
             let out = redact_secrets(s);
-            assert!(out.contains("[redacted]"), "expected redaction for: {s} -> {out}");
+            assert!(
+                out.contains("[redacted]"),
+                "expected redaction for: {s} -> {out}"
+            );
         }
     }
 
     #[test]
     fn redacts_credentialed_urls_jwts_and_ssns() {
         let url = redact_secrets("connect postgres://admin:s3cr3t@db.internal/app now");
-        assert!(!url.contains("s3cr3t") && url.contains("[redacted]"), "{url}");
+        assert!(
+            !url.contains("s3cr3t") && url.contains("[redacted]"),
+            "{url}"
+        );
 
         let https = redact_secrets("curl https://alice:hunter2@example.com/api");
-        assert!(!https.contains("hunter2") && https.contains("[redacted]"), "{https}");
+        assert!(
+            !https.contains("hunter2") && https.contains("[redacted]"),
+            "{https}"
+        );
 
-        let jwt = redact_secrets("tok=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U");
-        assert!(!jwt.contains("dozjgNryP4J3jVmNHl0w5N") && jwt.contains("[redacted]"), "{jwt}");
+        let jwt = redact_secrets(
+            "tok=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        );
+        assert!(
+            !jwt.contains("dozjgNryP4J3jVmNHl0w5N") && jwt.contains("[redacted]"),
+            "{jwt}"
+        );
 
         let ssn = redact_secrets("SSN: 123-45-6789.");
-        assert!(!ssn.contains("123-45-6789") && ssn.contains("[redacted]"), "{ssn}");
+        assert!(
+            !ssn.contains("123-45-6789") && ssn.contains("[redacted]"),
+            "{ssn}"
+        );
     }
 
     #[test]
@@ -842,10 +856,16 @@ mod tests {
     #[test]
     fn redacts_only_luhn_valid_card_numbers() {
         let valid_card = redact_secrets("Card: 4111 1111 1111 1111 thanks");
-        assert!(!valid_card.contains("4111 1111") && valid_card.contains("[redacted]"), "{valid_card}");
+        assert!(
+            !valid_card.contains("4111 1111") && valid_card.contains("[redacted]"),
+            "{valid_card}"
+        );
 
         let valid_dashes = redact_secrets("Card: 4242-4242-4242-4242");
-        assert!(!valid_dashes.contains("4242-4242") && valid_dashes.contains("[redacted]"), "{valid_dashes}");
+        assert!(
+            !valid_dashes.contains("4242-4242") && valid_dashes.contains("[redacted]"),
+            "{valid_dashes}"
+        );
 
         let invalid = redact_secrets("Ticket 1111 1111 1111 1111 opened");
         assert_eq!(invalid, "Ticket 1111 1111 1111 1111 opened");
@@ -855,12 +875,18 @@ mod tests {
     fn redacts_inline_kv_secrets_and_preserves_benign_prose() {
         for (sample, secret) in [
             ("remember password=hunter2 please", "hunter2"),
-            ("my password: correct-horse-battery", "correct-horse-battery"),
+            (
+                "my password: correct-horse-battery",
+                "correct-horse-battery",
+            ),
             ("api_key=abc12345", "abc12345"),
             ("TOKEN=mysecret99", "mysecret99"),
             (r#"{"client_secret":"topsecretval"}"#, "topsecretval"),
             ("Authorization: Bearer abc12345", "abc12345"),
-            ("Authorization: Basic dXNlcjpwYXNzMTIzNDU2Nzg=", "dXNlcjpwYXNzMTIzNDU2Nzg="),
+            (
+                "Authorization: Basic dXNlcjpwYXNzMTIzNDU2Nzg=",
+                "dXNlcjpwYXNzMTIzNDU2Nzg=",
+            ),
             ("Bearer abc123", "abc123"),
         ] {
             let out = redact_secrets(sample);
@@ -878,7 +904,11 @@ mod tests {
             "Remember to pick up groceries",
             "basic settings panel",
         ] {
-            assert_eq!(redact_secrets(benign), benign, "false positive on `{benign}`");
+            assert_eq!(
+                redact_secrets(benign),
+                benign,
+                "false positive on `{benign}`"
+            );
         }
     }
 
@@ -898,16 +928,34 @@ mod tests {
 
     #[test]
     fn matches_sensitive_apps_prompts_and_hosts() {
-        assert!(is_sensitive_app_or_title(Some("1Password.exe"), Some("Vault")));
-        assert!(is_sensitive_app_or_title(Some("Bitwarden"), Some("My Vault")));
+        assert!(is_sensitive_app_or_title(
+            Some("1Password.exe"),
+            Some("Vault")
+        ));
+        assert!(is_sensitive_app_or_title(
+            Some("Bitwarden"),
+            Some("My Vault")
+        ));
         assert!(is_sensitive_app_or_title(Some("KeePassXC.exe"), None));
-        assert!(is_sensitive_app_or_title(Some("chrome.exe"), Some("Sign in — paypal.com")));
-        assert!(!is_sensitive_app_or_title(Some("notepad.exe"), Some("Untitled - Notepad")));
+        assert!(is_sensitive_app_or_title(
+            Some("chrome.exe"),
+            Some("Sign in — paypal.com")
+        ));
+        assert!(!is_sensitive_app_or_title(
+            Some("notepad.exe"),
+            Some("Untitled - Notepad")
+        ));
 
         assert!(is_system_security_prompt(Some("consent.exe"), None));
-        assert!(is_system_security_prompt(Some("CredentialUIBroker.exe"), None));
+        assert!(is_system_security_prompt(
+            Some("CredentialUIBroker.exe"),
+            None
+        ));
         assert!(is_system_security_prompt(None, Some("Windows Security")));
-        assert!(!is_system_security_prompt(Some("notepad.exe"), Some("Notes")));
+        assert!(!is_system_security_prompt(
+            Some("notepad.exe"),
+            Some("Notes")
+        ));
 
         assert!(is_sensitive_host("paypal.com"));
         assert!(is_sensitive_host("vault.bitwarden.com"));

@@ -482,7 +482,10 @@ impl Work {
                 return Err(a.refuse(RefusalCode::ObservationExpired));
             }
         }
-        if targets_window && a.effect.requires_target_preflight() && self.binding.kind == SurfaceKind::Native {
+        if targets_window
+            && a.effect.requires_target_preflight()
+            && self.binding.kind == SurfaceKind::Native
+        {
             match self
                 .wait(async { Ok::<_, DesktopError>(self.desktop.preflight(&target).await) })
                 .await?
@@ -869,13 +872,9 @@ mod recheck_tests {
     #[test]
     fn fresh_frame_requirement_rejects_physical_input_after_capture() {
         // Frame captured at t=100, physical press at t=150, check at t=200 (age=100ms).
-        assert!(frame_invalidated_by_physical_input(
-            true, 150, 0, 200, 100
-        ));
+        assert!(frame_invalidated_by_physical_input(true, 150, 0, 200, 100));
         // Fresh frame captured at t=170 after physical press at t=150 (age=30ms).
-        assert!(!frame_invalidated_by_physical_input(
-            true, 150, 0, 200, 30
-        ));
+        assert!(!frame_invalidated_by_physical_input(true, 150, 0, 200, 30));
         // Hook inactive does not invalidate frames.
         assert!(!frame_invalidated_by_physical_input(
             false, 150, 0, 200, 100

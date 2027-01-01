@@ -329,7 +329,7 @@ fn cred_delete(target: &str) -> Result<(), ModelError> {
 
 fn cred_enumerate(prefix: &str) -> Result<Vec<String>, ModelError> {
     use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
-    use windows_sys::Win32::Security::Credentials::{CredEnumerateW, CredFree, CREDENTIALW};
+    use windows_sys::Win32::Security::Credentials::{CREDENTIALW, CredEnumerateW, CredFree};
 
     let filter = to_wide(&format!("{prefix}*"));
     let mut count = 0u32;

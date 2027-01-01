@@ -20,20 +20,22 @@ mod win32_impl {
     use tiny_skia::{Pixmap, PixmapPaint, Transform};
 
     use windows_sys::Win32::{
-        Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
+        Foundation::{
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+        },
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-            GetDC, HGDIOBJ, ReleaseDC, SelectObject,
+            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            HGDIOBJ, ReleaseDC, SelectObject,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForSystem,
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
-                SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow,
-                SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
-                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE,
+                SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW,
+                ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     };
@@ -50,8 +52,19 @@ mod win32_impl {
     };
 
     const CLASS_NAME: &[u16] = &[
-        b'A' as u16, b'r' as u16, b'i' as u16, b'e' as u16, b's' as u16, b'.' as u16,
-        b'C' as u16, b'u' as u16, b'r' as u16, b's' as u16, b'o' as u16, b'r' as u16, 0,
+        b'A' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'.' as u16,
+        b'C' as u16,
+        b'u' as u16,
+        b'r' as u16,
+        b's' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        0,
     ];
     const WDA_EXCLUDEFROMCAPTURE_VAL: u32 = 0x11;
     const SPI_GETCLIENTAREAANIMATION_VAL: u32 = 0x1042;
@@ -141,7 +154,12 @@ mod win32_impl {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_VAL);
 
                 let mut visible = false;
-                let mut last_drawn: Option<(AriesCursorSnapshot, Option<ActionHighlight>, usize, u8)> = None;
+                let mut last_drawn: Option<(
+                    AriesCursorSnapshot,
+                    Option<ActionHighlight>,
+                    usize,
+                    u8,
+                )> = None;
                 let mut current_pos: Option<(f32, f32)> = None;
                 let mut target_pos: Option<(i32, i32)> = None;
                 let mut glide_start: Option<(f32, f32, Instant)> = None;
@@ -222,7 +240,8 @@ mod win32_impl {
 
                                 // Include tapered ice-blue trail points in the layered window bounds.
                                 if trails_on && trail.len() >= 2 {
-                                    let tpad = ((TRAIL_MAX_WIDTH * dpi_scale) / 2.0).ceil() as i32 + 2;
+                                    let tpad =
+                                        ((TRAIL_MAX_WIDTH * dpi_scale) / 2.0).ceil() as i32 + 2;
                                     for p in &trail {
                                         min_x = min_x.min(p.x.floor() as i32 - tpad);
                                         min_y = min_y.min(p.y.floor() as i32 - tpad);
@@ -339,15 +358,8 @@ mod win32_impl {
                                         AlphaFormat: AC_SRC_ALPHA as u8,
                                     };
                                     UpdateLayeredWindow(
-                                        hwnd,
-                                        screen_dc,
-                                        &dst_pt,
-                                        &size,
-                                        mem_dc,
-                                        &src_pt,
-                                        0,
-                                        &blend,
-                                        ULW_ALPHA,
+                                        hwnd, screen_dc, &dst_pt, &size, mem_dc, &src_pt, 0,
+                                        &blend, ULW_ALPHA,
                                     );
                                     SelectObject(mem_dc, old);
                                     DeleteObject(dib as HGDIOBJ);

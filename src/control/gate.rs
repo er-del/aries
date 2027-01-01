@@ -456,7 +456,9 @@ pub(super) fn is_chat_app_window(window: Option<&crate::desktop::WindowIdentity>
         "signal",
         "messenger",
     ];
-    CHAT_TOKENS.iter().any(|t| app.contains(t) || id.contains(t))
+    CHAT_TOKENS
+        .iter()
+        .any(|t| app.contains(t) || id.contains(t))
 }
 
 /// Returns true when the target is a verified browser address bar or OS search box.
@@ -475,10 +477,13 @@ pub(super) fn is_search_or_address_bar(
         return is_address_label;
     };
     let app = w.app.as_deref().unwrap_or("").to_ascii_lowercase();
-    let is_browser = ["chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi"]
-        .iter()
-        .any(|b| app.contains(b));
-    let is_os_search = app.contains("searchhost") || app.contains("searchapp") || app.contains("explorer");
+    let is_browser = [
+        "chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi",
+    ]
+    .iter()
+    .any(|b| app.contains(b));
+    let is_os_search =
+        app.contains("searchhost") || app.contains("searchapp") || app.contains("explorer");
     (is_browser && is_address_label) || (is_os_search && (is_address_label || label.is_empty()))
 }
 

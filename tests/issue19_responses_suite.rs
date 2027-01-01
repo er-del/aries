@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     config::{AppConfig, EnvFileStore},
     control::{Action, Envelope, ResultMsg, Update},
@@ -10,6 +9,7 @@ use aries::{
         routing::{RoutingConfig, build_models, build_models_for_app},
     },
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt, TryStreamExt, stream};
 use serde_json::{Value, json};
 use tokio::{

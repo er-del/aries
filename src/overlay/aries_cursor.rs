@@ -84,7 +84,12 @@ pub fn composite_motion_trail(
         let Some(path) = pb.finish() else {
             continue;
         };
-        paint.set_color(Color::from_rgba8(185, 219, 255, (alpha * 255.0).round() as u8));
+        paint.set_color(Color::from_rgba8(
+            185,
+            219,
+            255,
+            (alpha * 255.0).round() as u8,
+        ));
         let stroke = Stroke {
             width: (max_width * frac).max(1.0),
             line_cap: LineCap::Round,
@@ -381,7 +386,10 @@ mod tests {
         composite_motion_trail(&mut canvas, 0, 0, &trail, 1.0);
         assert!(canvas.data().iter().any(|&b| b != 0));
 
-        tick_trail(&mut trail, t0 + std::time::Duration::from_millis(TRAIL_LIFETIME_MS + 10));
+        tick_trail(
+            &mut trail,
+            t0 + std::time::Duration::from_millis(TRAIL_LIFETIME_MS + 10),
+        );
         assert!(trail.is_empty());
     }
 

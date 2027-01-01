@@ -124,7 +124,10 @@ pub fn render_ink_page_rgba(
     };
     let offset = page.slide_offset(elapsed_sec, reduce_motion);
     let tf = Transform::from_translate(offset.x, offset.y);
-    let mut paint = Paint { anti_alias: true, ..Default::default() };
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
 
     // Pass 1: halo edges beneath all ink.
     for part in &page.parts {
@@ -136,7 +139,11 @@ pub fn render_ink_page_rgba(
             && let Some(path) = partial_polyline(points, progress)
         {
             let strength = if part.on_dark { 1.0 } else { 2.2 };
-            let (er, eg, eb) = if part.on_dark { (0, 0, 0) } else { (255, 255, 255) };
+            let (er, eg, eb) = if part.on_dark {
+                (0, 0, 0)
+            } else {
+                (255, 255, 255)
+            };
             for (grow, share) in INK_HALO_EDGES {
                 let alpha = (share * strength).clamp(0.0, 1.0);
                 paint.set_color(Color::from_rgba8(er, eg, eb, (alpha * 255.0).round() as u8));
@@ -160,7 +167,12 @@ pub fn render_ink_page_rgba(
         match &part.shape {
             InkShape::Stroke { points, width: sw } => {
                 if let Some(path) = partial_polyline(points, progress) {
-                    paint.set_color(Color::from_rgba8(part.color.r, part.color.g, part.color.b, 255));
+                    paint.set_color(Color::from_rgba8(
+                        part.color.r,
+                        part.color.g,
+                        part.color.b,
+                        255,
+                    ));
                     let stroke = Stroke {
                         width: *sw,
                         line_cap: LineCap::Round,
@@ -170,7 +182,12 @@ pub fn render_ink_page_rgba(
                     pixmap.stroke_path(&path, &paint, &stroke, tf, None);
                 }
             }
-            InkShape::Wash { x, y, width: rw, height: rh } => {
+            InkShape::Wash {
+                x,
+                y,
+                width: rw,
+                height: rh,
+            } => {
                 let reveal_w = (rw * progress).max(0.0);
                 if reveal_w > 0.5 && *rh > 0.5 {
                     let mut pb = PathBuilder::new();
@@ -217,7 +234,10 @@ fn partial_polyline(points: &[InkPoint], progress: f32) -> Option<tiny_skia::Pat
             acc += seg;
         } else if seg > 0.0 {
             let frac = (target - acc) / seg;
-            pb.line_to(w[0].x + (w[1].x - w[0].x) * frac, w[0].y + (w[1].y - w[0].y) * frac);
+            pb.line_to(
+                w[0].x + (w[1].x - w[0].x) * frac,
+                w[0].y + (w[1].y - w[0].y) * frac,
+            );
             break;
         }
     }
@@ -243,7 +263,12 @@ mod tests {
                     duration_sec: 0.4,
                 },
                 InkPart {
-                    shape: InkShape::Wash { x: 8.0, y: 20.0, width: 40.0, height: 12.0 },
+                    shape: InkShape::Wash {
+                        x: 8.0,
+                        y: 20.0,
+                        width: 40.0,
+                        height: 12.0,
+                    },
                     color: InkColor::rgb(0xFF, 0xD1, 0x66),
                     on_dark: false,
                     start_sec: 0.1,

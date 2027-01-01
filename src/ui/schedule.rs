@@ -85,7 +85,11 @@ pub struct ScheduledItem {
 
 impl ScheduledItem {
     pub fn detail(&self) -> String {
-        let kind = if self.is_reminder { "Reminder" } else { "Action" };
+        let kind = if self.is_reminder {
+            "Reminder"
+        } else {
+            "Action"
+        };
         let when = match self.often {
             ScheduleOften::Once => format!("{} at {}", self.date, self.time),
             ScheduleOften::Daily => format!("Daily at {}", self.time),

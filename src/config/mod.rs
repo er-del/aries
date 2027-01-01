@@ -34,7 +34,9 @@ pub fn default_config_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .filter(|v| !v.is_empty())
         .map(|base| PathBuf::from(base).join("Aries"))
-        .or_else(|| std::env::home_dir().map(|home| home.join("AppData").join("Local").join("Aries")))
+        .or_else(|| {
+            std::env::home_dir().map(|home| home.join("AppData").join("Local").join("Aries"))
+        })
 }
 
 // These names are single directory entries on every supported platform.

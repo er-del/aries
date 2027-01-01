@@ -102,10 +102,7 @@ pub fn load_decider_providers_from_toml(toml_text: &str, active_id: &str) -> Vec
             .get("adapter")
             .and_then(|v| v.as_str())
             .unwrap_or("local");
-        let base_url = entry
-            .get("base_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let base_url = entry.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
         let default_model = entry
             .get("default_model")
             .and_then(|v| v.as_str())
@@ -833,7 +830,11 @@ mod tests {
                 p.auth_kind,
                 p.id
             );
-            assert!(!p.auth_status.is_empty(), "missing auth_status for {}", p.id);
+            assert!(
+                !p.auth_status.is_empty(),
+                "missing auth_status for {}",
+                p.id
+            );
         }
 
         // Select gemini_live / gemini-live-1 even while CodexOAuth is signed in -> ONLY gemini_live active.
@@ -857,7 +858,10 @@ mod tests {
         );
         assert_eq!(chatgpt.active_model.as_str(), "");
         assert!(chatgpt.models.iter().all(|m| !m.selected));
-        assert!(chatgpt.auth_ready, "signed-in status remains visible independently of selection");
+        assert!(
+            chatgpt.auth_ready,
+            "signed-in status remains visible independently of selection"
+        );
 
         // Custom local model on Ollama is appended and marked selected so user can deselect it.
         let ollama_rows = build_unified_provider_rows(
@@ -942,7 +946,9 @@ mod tests {
         assert_eq!(ui.get_active_provider_id().as_str(), "");
         assert_eq!(ui.get_active_model().as_str(), "");
         ui.set_mic_error_message(NO_MODEL_SELECTED_MIC_MSG.into());
-        assert_eq!(ui.get_mic_error_message().as_str(), NO_MODEL_SELECTED_MIC_MSG);
+        assert_eq!(
+            ui.get_mic_error_message().as_str(),
+            NO_MODEL_SELECTED_MIC_MSG
+        );
     }
 }
-

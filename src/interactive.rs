@@ -83,29 +83,25 @@ pub async fn run_with_bridge(
     let mut task_done_emitted = false;
     let mut reply_buf = String::new();
     if bridge.is_some() {
-        aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
-            |waiting| {
-                if waiting {
-                    emit_event(&BridgeEvent::Status {
-                        state: "waiting".into(),
-                        message: "Waiting for you".into(),
-                    });
-                } else {
-                    emit_event(&BridgeEvent::Status {
-                        state: "acting".into(),
-                        message: "Continuing…".into(),
-                    });
-                }
-            },
-        )));
+        aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(|waiting| {
+            if waiting {
+                emit_event(&BridgeEvent::Status {
+                    state: "waiting".into(),
+                    message: "Waiting for you".into(),
+                });
+            } else {
+                emit_event(&BridgeEvent::Status {
+                    state: "acting".into(),
+                    message: "Continuing…".into(),
+                });
+            }
+        })));
     } else {
-        aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
-            |waiting| {
-                if waiting {
-                    eprintln!("Waiting for you");
-                }
-            },
-        )));
+        aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(|waiting| {
+            if waiting {
+                eprintln!("Waiting for you");
+            }
+        })));
     }
     eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
     show(
@@ -116,7 +112,11 @@ pub async fn run_with_bridge(
     );
     if initial.state == SessionState::Terminated {
         if bridge.is_some() {
-            emit_task_done_once(&mut task_done_emitted, false, "Stopped before starting.".into());
+            emit_task_done_once(
+                &mut task_done_emitted,
+                false,
+                "Stopped before starting.".into(),
+            );
         }
         return Ok(());
     }

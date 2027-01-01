@@ -49,7 +49,13 @@ pub fn is_voice_cancel_phrase(raw: &str) -> bool {
     let cleaned: String = raw
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c.is_whitespace() {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
     let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     matches!(
@@ -161,7 +167,9 @@ impl ActionTimer {
             CancelReason::Escape => "Action cancelled (Escape).".into(),
             CancelReason::ButtonClick => "Action cancelled.".into(),
             CancelReason::VoicePhrase => "Action cancelled by voice.".into(),
-            CancelReason::TargetChanged => "Action cancelled because the target window changed.".into(),
+            CancelReason::TargetChanged => {
+                "Action cancelled because the target window changed.".into()
+            }
             CancelReason::WindowHidden => "Action cancelled.".into(),
         };
         true
@@ -341,7 +349,10 @@ mod tests {
         let mut timer = ActionTimer::new(true, 2_250, "Send this?");
         timer.trigger(t0);
         // Second click cancels immediately.
-        assert_eq!(timer.trigger(t0 + Duration::from_millis(100)), TimerTick::Idle);
+        assert_eq!(
+            timer.trigger(t0 + Duration::from_millis(100)),
+            TimerTick::Idle
+        );
         assert_eq!(timer.last_cancel, Some(CancelReason::ButtonClick));
         assert!(!timer.is_pending());
 
@@ -370,7 +381,10 @@ mod tests {
     #[test]
     fn default_action_timer_is_2000_ms() {
         assert_eq!(DEFAULT_ACTION_TIMER_MS, 2_000);
-        assert_eq!(ActionTimer::default().duration, Duration::from_millis(2_000));
+        assert_eq!(
+            ActionTimer::default().duration,
+            Duration::from_millis(2_000)
+        );
     }
 
     #[test]
@@ -389,7 +403,10 @@ mod tests {
 
         // Label change at 1500 ms aborts immediately.
         let mut ring = WaitRing::new(DEFAULT_ACTION_TIMER_MS);
-        assert!(matches!(ring.start(snap.clone(), t0), TimerTick::Pending { .. }));
+        assert!(matches!(
+            ring.start(snap.clone(), t0),
+            TimerTick::Pending { .. }
+        ));
         let mut changed_label = snap.clone();
         changed_label.label = "Delete".into();
         assert_eq!(
@@ -436,6 +453,9 @@ mod tests {
         let mut yn = YesNoBubble::new("Delete report.pdf", Duration::from_millis(100), t0);
         assert_eq!(yn.target_name, "Delete report.pdf");
         assert_eq!(yn.approve(false), YesNoDecision::Pending);
-        assert_eq!(yn.tick(t0 + Duration::from_millis(100)), YesNoDecision::TimedOutNo);
+        assert_eq!(
+            yn.tick(t0 + Duration::from_millis(100)),
+            YesNoDecision::TimedOutNo
+        );
     }
 }

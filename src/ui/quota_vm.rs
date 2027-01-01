@@ -107,9 +107,18 @@ pub fn parse_model_limits(
             .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(model_id))
             .or_else(|| models.first());
         if let Some(m) = picked {
-            lim.rpm = m.get("rpm_free").and_then(|v| v.as_integer()).and_then(|n| u64::try_from(n).ok());
-            lim.rpd = m.get("rpd_free").and_then(|v| v.as_integer()).and_then(|n| u64::try_from(n).ok());
-            lim.tpm = m.get("tpm_free").and_then(|v| v.as_integer()).and_then(|n| u64::try_from(n).ok());
+            lim.rpm = m
+                .get("rpm_free")
+                .and_then(|v| v.as_integer())
+                .and_then(|n| u64::try_from(n).ok());
+            lim.rpd = m
+                .get("rpd_free")
+                .and_then(|v| v.as_integer())
+                .and_then(|n| u64::try_from(n).ok());
+            lim.tpm = m
+                .get("tpm_free")
+                .and_then(|v| v.as_integer())
+                .and_then(|n| u64::try_from(n).ok());
         }
     }
     (label, lim)
@@ -122,10 +131,14 @@ fn provider_matches(record_provider: &str, active_provider: &str) -> bool {
         return true;
     }
     // `gemini-live` logs under `"gemini"` in usage JSONL.
-    if (a == "gemini_live" || a == "gemini") && (r == "gemini" || r == "gemini_live" || r == "gemini-live") {
+    if (a == "gemini_live" || a == "gemini")
+        && (r == "gemini" || r == "gemini_live" || r == "gemini-live")
+    {
         return true;
     }
-    if (a == "chatgpt_siwc" || a == "chatgpt") && (r == "chatgpt_siwc" || r == "chatgpt" || r == "openai_siwc") {
+    if (a == "chatgpt_siwc" || a == "chatgpt")
+        && (r == "chatgpt_siwc" || r == "chatgpt" || r == "openai_siwc")
+    {
         return true;
     }
     false
@@ -177,9 +190,7 @@ pub fn aggregate_provider_quota(
             continue;
         }
         // When both are Gemini, narrow by model when looking specifically at Live vs HTTP.
-        if provider_id == "gemini_live"
-            && !rec.model.to_ascii_lowercase().contains("live")
-        {
+        if provider_id == "gemini_live" && !rec.model.to_ascii_lowercase().contains("live") {
             continue;
         }
         reqs = reqs.saturating_add(1);

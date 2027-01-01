@@ -407,8 +407,7 @@ fn screenshots_only_v1_preserves_the_directory_across_serialization_and_edits() 
 fn shared_provider_overrides_only_the_model() {
     let config = AppConfig::from_file("aries.example.toml").unwrap();
     let mut app = config.clone();
-    app.providers.get_mut("shared").unwrap().api_key_env =
-        Some("ARIES_V04_UNSET_TEST_KEY".into());
+    app.providers.get_mut("shared").unwrap().api_key_env = Some("ARIES_V04_UNSET_TEST_KEY".into());
     let temp = tempfile::tempdir().unwrap();
     let store = EnvFileStore::new(temp.path().join("env"));
     store

@@ -5,11 +5,7 @@
 //! patterns via [`crate::telemetry::action_log::redact_secrets`]. Never exports
 //! API keys, passwords, typed text, or screen captures.
 
-use std::{
-    fs,
-    io,
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +67,14 @@ pub fn build_bundle(telemetry_dir: &Path, max_lines: usize) -> DiagnosticsBundle
 }
 
 /// Write a redacted diagnostics JSON bundle to `out_path`.
-pub fn export_to_file(telemetry_dir: &Path, out_path: &Path, max_lines: usize) -> io::Result<usize> {
+pub fn export_to_file(
+    telemetry_dir: &Path,
+    out_path: &Path,
+    max_lines: usize,
+) -> io::Result<usize> {
     let bundle = build_bundle(telemetry_dir, max_lines);
-    let json = serde_json::to_string_pretty(&bundle)
-        .map_err(|e| io::Error::other(e.to_string()))?;
+    let json =
+        serde_json::to_string_pretty(&bundle).map_err(|e| io::Error::other(e.to_string()))?;
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }

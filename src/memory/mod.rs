@@ -396,7 +396,10 @@ mod tests {
 
         std::fs::write(
             store.memory_path(),
-            format!(r#"{{"format_version":{},"entries":[]}}"#, FORMAT_VERSION + 99),
+            format!(
+                r#"{{"format_version":{},"entries":[]}}"#,
+                FORMAT_VERSION + 99
+            ),
         )
         .unwrap();
         assert!(matches!(
@@ -421,7 +424,13 @@ mod tests {
             calls: AtomicU32::new(0),
             proposal: Mutex::new(None),
         };
-        for cmd in ["minimize this", "scroll down 2", "next tab", "zoom in", "close"] {
+        for cmd in [
+            "minimize this",
+            "scroll down 2",
+            "next tab",
+            "zoom in",
+            "close",
+        ] {
             let res = resolver
                 .resolve_and_execute(cmd, &ctx, &backend, &model)
                 .await

@@ -141,8 +141,9 @@ impl SafetyAdmission {
             AdmissionDecision::Review { ask_action, .. } => Some(*ask_action),
             _ => None,
         };
-        let risk_cat = crate::control::permission::classify_update_risk(update, work.entry.as_ref())
-            .or_else(|| ask_action.and_then(crate::control::AskAction::risk_category));
+        let risk_cat =
+            crate::control::permission::classify_update_risk(update, work.entry.as_ref())
+                .or_else(|| ask_action.and_then(crate::control::AskAction::risk_category));
         let sensitive = matches!(work.entry, Some(TextEntryEvidence::Protected))
             || risk_cat == Some(crate::control::RiskCategory::Credentials);
         match &base {
@@ -221,9 +222,9 @@ impl SafetyAdmission {
                     update,
                     work.entry.as_ref(),
                 )
-                    .map(crate::control::RiskCategory::ask_action)
-                    .map(review_ask_action)
-                    .unwrap_or_else(default_review_ask_action),
+                .map(crate::control::RiskCategory::ask_action)
+                .map(review_ask_action)
+                .unwrap_or_else(default_review_ask_action),
             };
         }
         let decision = match work.evaluate(&frame, &pin).await {
@@ -298,15 +299,15 @@ impl SafetyAdmission {
                     return true;
                 }
             }
-            let touches_active = matches!(
-                update,
-                Update::Ready(Action::Text(_) | Action::Key { .. })
-            ) || matches!(
-                update,
-                Update::SemanticAction { intent, target, .. }
-                    if is_own_window_active_semantic(intent, target)
-            );
-            if touches_active && crate::control::permission::is_own_window_info(frame.active_window.as_ref())
+            let touches_active =
+                matches!(update, Update::Ready(Action::Text(_) | Action::Key { .. }))
+                    || matches!(
+                        update,
+                        Update::SemanticAction { intent, target, .. }
+                            if is_own_window_active_semantic(intent, target)
+                    );
+            if touches_active
+                && crate::control::permission::is_own_window_info(frame.active_window.as_ref())
             {
                 return true;
             }
@@ -628,7 +629,10 @@ mod nav_tests {
             &["ArrowDown"][..],
             &["Control", "c"][..],
         ] {
-            assert!(is_safe_navigation_chord(&key(safe)), "expected safe: {safe:?}");
+            assert!(
+                is_safe_navigation_chord(&key(safe)),
+                "expected safe: {safe:?}"
+            );
         }
         for gated in [
             &["Ctrl", "W"][..],
@@ -637,7 +641,10 @@ mod nav_tests {
             &["Enter"][..],
             &["Ctrl", "V"][..],
         ] {
-            assert!(!is_safe_navigation_chord(&key(gated)), "expected gated: {gated:?}");
+            assert!(
+                !is_safe_navigation_chord(&key(gated)),
+                "expected gated: {gated:?}"
+            );
         }
     }
 

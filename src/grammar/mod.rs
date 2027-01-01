@@ -34,27 +34,70 @@ pub struct ElementInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandKind {
-    Move { x: i32, y: i32 },
-    Click { x: i32, y: i32, button: String, count: u8 },
-    Double { x: i32, y: i32 },
-    Drag { x1: i32, y1: i32, x2: i32, y2: i32 },
-    Scroll { x: i32, y: i32, dx: i32, dy: i32 },
-    Type { text: String },
-    Press { keys: Vec<String> },
-    Wait { ms: u32 },
-    Open { target: String },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        button: String,
+        count: u8,
+    },
+    Double {
+        x: i32,
+        y: i32,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+    },
+    Press {
+        keys: Vec<String>,
+    },
+    Wait {
+        ms: u32,
+    },
+    Open {
+        target: String,
+    },
     Minimize,
     Close,
-    ElementPress { id: u32 },
-    ElementType { id: u32, text: String },
-    ElementFocus { id: u32 },
-    Done { summary: String },
-    Say { text: String },
+    ElementPress {
+        id: u32,
+    },
+    ElementType {
+        id: u32,
+        text: String,
+    },
+    ElementFocus {
+        id: u32,
+    },
+    Done {
+        summary: String,
+    },
+    Say {
+        text: String,
+    },
 }
 
 impl CommandKind {
     pub fn is_mutating(&self) -> bool {
-        !matches!(self, Self::Move { .. } | Self::Wait { .. } | Self::Done { .. } | Self::Say { .. })
+        !matches!(
+            self,
+            Self::Move { .. } | Self::Wait { .. } | Self::Done { .. } | Self::Say { .. }
+        )
     }
 }
 
@@ -180,10 +223,7 @@ fn clean_line(line: &str) -> String {
             .bytes()
             .all(|b| b.is_ascii_alphabetic() || b == b'_')
         && open > 0
-        && let Some(close) = s
-            .strip_suffix(';')
-            .unwrap_or(s)
-            .rfind(')')
+        && let Some(close) = s.strip_suffix(';').unwrap_or(s).rfind(')')
         && close > open
         && close + 1 == s.strip_suffix(';').unwrap_or(s).len()
     {
@@ -246,8 +286,20 @@ pub fn parse_line(
     };
     let known = matches!(
         verb,
-        "move" | "click" | "double" | "drag" | "scroll" | "type" | "press" | "wait" | "open"
-            | "minimize" | "close" | "focus" | "say" | "done"
+        "move"
+            | "click"
+            | "double"
+            | "drag"
+            | "scroll"
+            | "type"
+            | "press"
+            | "wait"
+            | "open"
+            | "minimize"
+            | "close"
+            | "focus"
+            | "say"
+            | "done"
     );
     if !known {
         return None;
@@ -273,7 +325,10 @@ pub fn parse_line(
                 bad(format!("{verb} needs #N"))
             };
         };
-        let digits = after_hash.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let digits = after_hash
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
         if digits == 0 {
             return bad(format!("{verb} needs #N"));
         }
@@ -324,18 +379,22 @@ pub fn parse_line(
     }
 
     match verb {
-        "minimize" => return Some(Parsed::Command(Command {
-            kind: CommandKind::Minimize,
-            raw: s,
-            index,
-            source: None,
-        })),
-        "close" => return Some(Parsed::Command(Command {
-            kind: CommandKind::Close,
-            raw: s,
-            index,
-            source: None,
-        })),
+        "minimize" => {
+            return Some(Parsed::Command(Command {
+                kind: CommandKind::Minimize,
+                raw: s,
+                index,
+                source: None,
+            }));
+        }
+        "close" => {
+            return Some(Parsed::Command(Command {
+                kind: CommandKind::Close,
+                raw: s,
+                index,
+                source: None,
+            }));
+        }
         "type" | "open" | "say" | "done" => {
             let quoted = rest.len() >= 2
                 && ((rest.starts_with('"') && rest.ends_with('"'))
@@ -388,7 +447,10 @@ pub fn parse_line(
     let kind = match verb {
         "move" | "double" => {
             let Some(xy) = parse_nums(&tokens, 2) else {
-                return if tokens.first().is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '-')) {
+                return if tokens
+                    .first()
+                    .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+                {
                     bad(format!("{verb} needs X Y"))
                 } else {
                     None
@@ -405,7 +467,10 @@ pub fn parse_line(
         }
         "click" => {
             let Some(xy) = parse_nums(&tokens, 2) else {
-                return if tokens.first().is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '-')) {
+                return if tokens
+                    .first()
+                    .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
+                {
                     bad("click needs X Y".into())
                 } else {
                     None
@@ -473,7 +538,9 @@ pub fn parse_line(
                 return bad("press needs KEY[+KEY]".into());
             }
             let joined = if rest.contains('+') {
-                rest.chars().filter(|c| !c.is_whitespace()).collect::<String>()
+                rest.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
             } else {
                 tokens[0].to_owned()
             };

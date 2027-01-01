@@ -116,7 +116,9 @@ mod tests {
             retries: 0,
             uia_timeout_fallback: true,
             outcome: "ok".into(),
-            error: Some(RequestTraceRecord::sanitize_error("token sk-secret12345 failed")),
+            error: Some(RequestTraceRecord::sanitize_error(
+                "token sk-secret12345 failed",
+            )),
         };
         append_trace_to(&tmp, &rec);
         let path = trace_path(&tmp, rec.timestamp_ms);

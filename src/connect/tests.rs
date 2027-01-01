@@ -89,8 +89,7 @@ fn same_named_wrapper_is_never_overwritten_or_removed() {
     let exe = env::current_exe().unwrap();
     let wrapper = dir.path().join(exe.file_name().unwrap());
     let standard = json!({"mcpServers":{"aries":{"command":wrapper,"args":["mcp"]}}});
-    let opencode =
-        json!({"mcp":{"servers":{"aries":{"type":"local","command":[wrapper,"mcp"]}}}});
+    let opencode = json!({"mcp":{"servers":{"aries":{"type":"local","command":[wrapper,"mcp"]}}}});
     let codex = format!(
         "[mcp_servers.aries]\ncommand = {}\nargs = ['mcp']\n",
         json!(wrapper)
@@ -246,9 +245,12 @@ fn empty_json_config_is_initialized_with_aries_entry() {
         fs::write(&path, raw).unwrap();
         let outcome = connect(HostKind::Antigravity, &exe, Some(&path)).unwrap();
         assert_eq!(outcome, Added);
-        let parsed: Value =
-            serde_json::from_str(fs::read_to_string(&path).unwrap().trim_start_matches('\u{feff}'))
-                .unwrap();
+        let parsed: Value = serde_json::from_str(
+            fs::read_to_string(&path)
+                .unwrap()
+                .trim_start_matches('\u{feff}'),
+        )
+        .unwrap();
         assert_eq!(
             parsed["mcpServers"]["aries"],
             json!({"command": exe, "args": ["mcp"]})

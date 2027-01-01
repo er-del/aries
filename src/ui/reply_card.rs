@@ -18,7 +18,12 @@ pub struct TypewriterReplyState {
 }
 
 impl TypewriterReplyState {
-    pub fn set_text(&mut self, text: impl Into<String>, action_label: impl Into<String>, reduce_motion: bool) {
+    pub fn set_text(
+        &mut self,
+        text: impl Into<String>,
+        action_label: impl Into<String>,
+        reduce_motion: bool,
+    ) {
         self.full_text = text.into();
         self.action_label = action_label.into();
         let total = self.full_text.chars().count();

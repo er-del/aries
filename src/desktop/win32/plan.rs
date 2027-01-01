@@ -1029,7 +1029,10 @@ mod tests {
     fn smarter_open_app_reuse_and_new_surface_shortcuts() {
         assert_eq!(new_surface_kind("chrome.exe"), Some(NewSurfaceKind::NewTab));
         assert_eq!(new_surface_kind("msedge.exe"), Some(NewSurfaceKind::NewTab));
-        assert_eq!(new_surface_kind("firefox.exe"), Some(NewSurfaceKind::NewTab));
+        assert_eq!(
+            new_surface_kind("firefox.exe"),
+            Some(NewSurfaceKind::NewTab)
+        );
         assert_eq!(
             new_surface_kind("WindowsTerminal.exe"),
             Some(NewSurfaceKind::NewTerminalTab)
@@ -1038,7 +1041,10 @@ mod tests {
             new_surface_kind("notepad.exe"),
             Some(NewSurfaceKind::NewDocument)
         );
-        assert_eq!(new_surface_kind("WINWORD.EXE"), Some(NewSurfaceKind::NewDocument));
+        assert_eq!(
+            new_surface_kind("WINWORD.EXE"),
+            Some(NewSurfaceKind::NewDocument)
+        );
         assert_eq!(new_surface_kind("calc.exe"), None);
 
         let windows = vec![

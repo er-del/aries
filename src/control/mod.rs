@@ -50,11 +50,11 @@ pub use owner::{
     review::{ReviewApproval, ReviewOrigin},
     session::ProvisionalOrigin,
 };
-pub use policy::{PolicyDecision, PolicyReason};
 pub use permission::{
     ActionSource, AskAction, FULL_MODE_CONFIRM_PHRASE, FullModeToken, GateDecision,
     HardBlockReason, PermissionMode, RiskCategory,
 };
+pub use policy::{PolicyDecision, PolicyReason};
 pub use validation::ControlValidation;
 
 use crate::audio::{AudioBackend, AudioError};
@@ -1427,11 +1427,11 @@ impl ControlHandle {
     /// Requires an unforgeable [`FullModeToken`] created only by local interactive
     /// confirmation. Model outputs, MCP clients, IPC payloads, and config edits
     /// cannot construct this token.
-    pub async fn set_permission_mode_full(
-        &self,
-        token: FullModeToken,
-    ) -> Result<(), ControlError> {
-        ask(&self.controls, |tx| Control::SetPermissionModeFull(token, tx)).await
+    pub async fn set_permission_mode_full(&self, token: FullModeToken) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| {
+            Control::SetPermissionModeFull(token, tx)
+        })
+        .await
     }
 
     pub async fn set_pacing(&self, pacing: ActionPacing) -> Result<(), ControlError> {
@@ -1468,7 +1468,8 @@ impl ControlHandle {
     }
 
     pub fn is_brain_disabled(&self) -> bool {
-        self.brain_disabled.load(std::sync::atomic::Ordering::Acquire)
+        self.brain_disabled
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub async fn reload_memory(&self) -> Result<(), ControlError> {

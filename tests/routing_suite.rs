@@ -1105,8 +1105,7 @@ async fn websocket_gateway_handles_duplex_brain_input_and_fences_stale_updates()
     ))
     .unwrap();
     let bundle =
-        aries::models::routing::build_models_for_app(&app, &EnvFileStore::new("unused"))
-            .unwrap();
+        aries::models::routing::build_models_for_app(&app, &EnvFileStore::new("unused")).unwrap();
     let server = tokio::spawn(async move {
         let socket = listener.accept().await.unwrap().0;
         let mut ws = accept_hdr_async(socket, |request: &Request, response: Response| {
@@ -3194,9 +3193,7 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         output_tokens: 500,
         ..Default::default()
     };
-    assert!(
-        aries::telemetry::quote_micro_usd("qwen-omni-realtime", qwen_model, &usage).is_some()
-    );
+    assert!(aries::telemetry::quote_micro_usd("qwen-omni-realtime", qwen_model, &usage).is_some());
     assert!(aries::telemetry::quote_micro_usd("deepseek", "deepseek-chat", &usage).is_some());
     let profile = aries::models::ProfileConfig {
         adapter: "qwen-omni-realtime".into(),
@@ -3493,11 +3490,7 @@ async fn shared_gateway_settles_the_role_of_each_operation() {
 struct ScriptedBrain {
     calls: Arc<std::sync::atomic::AtomicUsize>,
     handler: Arc<
-        dyn Fn(
-                usize,
-                Ctx,
-                aries::models::Input<BrainInput>,
-            ) -> aries::models::Output<BrainEvent>
+        dyn Fn(usize, Ctx, aries::models::Input<BrainInput>) -> aries::models::Output<BrainEvent>
             + Send
             + Sync,
     >,
@@ -3683,7 +3676,10 @@ async fn failover_brain_never_replays_after_action_update_or_tool_result() {
     .unwrap();
 
     let result = brain
-        .open(ctx(), stream::iter([BrainInput::Text("act".into())]).boxed())
+        .open(
+            ctx(),
+            stream::iter([BrainInput::Text("act".into())]).boxed(),
+        )
         .try_collect::<Vec<_>>()
         .await;
     // Unbound streams normalize ModelError::Http into ModelError::Transport inside transport::output.

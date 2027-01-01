@@ -111,8 +111,8 @@ static MALFORMED_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Write one framed [`BridgeEvent`] line to `writer` and flush immediately.
 pub fn write_event_to(writer: &mut impl Write, event: &BridgeEvent) -> io::Result<()> {
-    let json = serde_json::to_string(event)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let json =
+        serde_json::to_string(event).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writeln!(writer, "{IPC_PREFIX}{json}")?;
     writer.flush()
 }
@@ -339,7 +339,10 @@ impl Overlay for BridgeOverlay {
                 });
             }
         }
-        if matches!(scene.pill, PillState::Paused | PillState::Terminated | PillState::Ready) {
+        if matches!(
+            scene.pill,
+            PillState::Paused | PillState::Terminated | PillState::Ready
+        ) {
             emit_event(&BridgeEvent::Cursor {
                 visible: false,
                 x: 0,
@@ -456,7 +459,10 @@ impl Overlay for CursorOnlyOverlay {
     }
 
     fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
-        if matches!(scene.pill, PillState::Paused | PillState::Terminated | PillState::Ready) {
+        if matches!(
+            scene.pill,
+            PillState::Paused | PillState::Terminated | PillState::Ready
+        ) {
             super::hud_snapshot::set_aries_cursor(None);
             super::hud_snapshot::set_action_highlight(None);
         }
@@ -570,10 +576,22 @@ mod tests {
         };
         let cmd_json = serde_json::to_string(&cmd).unwrap();
         assert_eq!(parse_command_line(&cmd_json), Some(cmd));
-        assert_eq!(parse_command_line(r#"{"type":"stop"}"#), Some(BridgeCommand::Stop));
-        assert_eq!(parse_command_line(r#"{"type":"pause"}"#), Some(BridgeCommand::Pause));
-        assert_eq!(parse_command_line(r#"{"type":"resume"}"#), Some(BridgeCommand::Resume));
-        assert_eq!(parse_command_line(r#"{"type":"quit"}"#), Some(BridgeCommand::Quit));
+        assert_eq!(
+            parse_command_line(r#"{"type":"stop"}"#),
+            Some(BridgeCommand::Stop)
+        );
+        assert_eq!(
+            parse_command_line(r#"{"type":"pause"}"#),
+            Some(BridgeCommand::Pause)
+        );
+        assert_eq!(
+            parse_command_line(r#"{"type":"resume"}"#),
+            Some(BridgeCommand::Resume)
+        );
+        assert_eq!(
+            parse_command_line(r#"{"type":"quit"}"#),
+            Some(BridgeCommand::Quit)
+        );
     }
 
     #[test]
@@ -584,11 +602,13 @@ mod tests {
         assert!(overlay.is_visible_surface());
         let mut stream = overlay.events();
         overlay.push_event(OverlayEvent::StopClicked);
-        overlay.push_event(OverlayEvent::ConfirmClicked(super::super::ReviewActivation {
-            review_id: 3,
-            presentation_id: 9,
-            verified_origin: true,
-        }));
+        overlay.push_event(OverlayEvent::ConfirmClicked(
+            super::super::ReviewActivation {
+                review_id: 3,
+                presentation_id: 9,
+                verified_origin: true,
+            },
+        ));
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -635,7 +655,10 @@ mod tests {
             })
             .unwrap()
         );
-        assert!(matches!(parse_event_line_tracked(&valid), Ok(Some(BridgeEvent::TaskDone { ok: true, .. }))));
+        assert!(matches!(
+            parse_event_line_tracked(&valid),
+            Ok(Some(BridgeEvent::TaskDone { ok: true, .. }))
+        ));
         assert!(parse_event_line_tracked(&format!("{IPC_PREFIX}{{bad-json")).is_err());
         assert_eq!(malformed_event_count(), before + 1);
     }

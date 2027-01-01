@@ -23,9 +23,7 @@ use aries::{
         ControlRuntime, Envelope, ExecutionMode, FULL_MODE_CONFIRM_PHRASE, PermissionMode,
         SessionState, Update, permission::verify_typed_confirmation,
     },
-    desktop::{
-        CaptureRequest, FakeDesktop, MouseButton, NormPoint, Primitive, Rect, WindowInfo,
-    },
+    desktop::{CaptureRequest, FakeDesktop, MouseButton, NormPoint, Primitive, Rect, WindowInfo},
     host::{Host, HostError, LocalHost, Rejection, SubmissionOutcome},
     models::{Motor, MotorEvent, MotorGoal, RoutingConfig, routing::build_models},
     overlay::FakeOverlay,
@@ -58,8 +56,7 @@ fn ui_rs_files() -> Vec<(String, String)> {
         .into_iter()
         .map(|path| {
             let rel = path.to_string_lossy().replace('\\', "/");
-            let content =
-                fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let content = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
             (rel, content)
         })
         .collect()
@@ -449,8 +446,8 @@ fn ui_source_does_not_spawn_current_exe() {
 
         for (line_no, raw_arg) in extract_call_args(&code, "Command::new") {
             let arg = raw_arg.trim().trim_start_matches('&').trim();
-            let spawns_current_exe = arg.contains("current_exe")
-                || exe_vars.iter().any(|var| arg == var);
+            let spawns_current_exe =
+                arg.contains("current_exe") || exe_vars.iter().any(|var| arg == var);
             if spawns_current_exe {
                 violations.push(format!(
                     "{rel}:{line_no}: forbidden spawn of current_exe via Command::new({raw_arg})"
@@ -486,8 +483,8 @@ fn ui_source_allows_only_own_hud_focus_and_show_window_calls() {
         // ShowWindow: allowed only on own overlay/HUD hwnd with SW_SHOWNOACTIVATE or SW_HIDE.
         for (line_no, args) in extract_call_args(&code, "ShowWindow") {
             let parts: Vec<&str> = args.split(',').map(str::trim).collect();
-            let allowed_file = rel.ends_with("src/ui/surface_win32.rs")
-                || rel.ends_with("src/ui/cursor_win32.rs");
+            let allowed_file =
+                rel.ends_with("src/ui/surface_win32.rs") || rel.ends_with("src/ui/cursor_win32.rs");
             let allowed_hwnd = parts
                 .first()
                 .is_some_and(|h| *h == "hwnd" || *h == "self.hwnd");
@@ -495,9 +492,7 @@ fn ui_source_allows_only_own_hud_focus_and_show_window_calls() {
                 .get(1)
                 .is_some_and(|c| *c == "SW_SHOWNOACTIVATE" || *c == "SW_HIDE");
             if !(allowed_file && parts.len() == 2 && allowed_hwnd && allowed_cmd) {
-                violations.push(format!(
-                    "{rel}:{line_no}: forbidden ShowWindow({args})"
-                ));
+                violations.push(format!("{rel}:{line_no}: forbidden ShowWindow({args})"));
             }
         }
     }
@@ -648,10 +643,7 @@ fn is_stale_target_error(res: &Result<SubmissionOutcome, HostError>) -> bool {
 
 #[tokio::test]
 async fn ui_origin_risky_commands_require_review_in_ask_mode_with_zero_input_on_cancel() {
-    let risky_commands = [
-        "type pwsh -c Get-Date",
-        "type winget install Git.Git",
-    ];
+    let risky_commands = ["type pwsh -c Get-Date", "type winget install Git.Git"];
 
     for cmd in risky_commands {
         let (host, desktop, sink) = start_local_host(
@@ -664,9 +656,8 @@ async fn ui_origin_risky_commands_require_review_in_ask_mode_with_zero_input_on_
 
         let host_clone = host.clone();
         let text = cmd.to_string();
-        let task = tokio::spawn(async move {
-            host_clone.command(CommandOrigin::LocalText, text).await
-        });
+        let task =
+            tokio::spawn(async move { host_clone.command(CommandOrigin::LocalText, text).await });
 
         let mut entered_review = false;
         for _ in 0..40 {
@@ -697,20 +688,20 @@ async fn ui_origin_risky_commands_require_review_in_ask_mode_with_zero_input_on_
             entered_review
                 || matches!(
                     outcome,
-                    Ok(CommandOutcome::Cancelled | CommandOutcome::Stopped | CommandOutcome::Failed)
+                    Ok(CommandOutcome::Cancelled
+                        | CommandOutcome::Stopped
+                        | CommandOutcome::Failed)
                         | Err(_)
                 ),
             "risky UI command `{cmd}` did not pause for review or refuse: {outcome:?}"
         );
         assert!(
-            sink.actions()
-                .iter()
-                .any(|r| matches!(
-                    r.outcome,
-                    ActionOutcome::WaitingConfirmation
-                        | ActionOutcome::Blocked
-                        | ActionOutcome::ModeBlocked
-                )),
+            sink.actions().iter().any(|r| matches!(
+                r.outcome,
+                ActionOutcome::WaitingConfirmation
+                    | ActionOutcome::Blocked
+                    | ActionOutcome::ModeBlocked
+            )),
             "expected gate audit record for `{cmd}`, got {:?}",
             sink.actions()
         );
@@ -805,9 +796,10 @@ async fn injected_screen_text_and_hard_blocks_are_stopped_with_zero_desktop_inpu
             desktop.recorded()
         );
         assert!(
-            sink.actions()
-                .iter()
-                .any(|r| matches!(r.outcome, ActionOutcome::Blocked | ActionOutcome::ModeBlocked)),
+            sink.actions().iter().any(|r| matches!(
+                r.outcome,
+                ActionOutcome::Blocked | ActionOutcome::ModeBlocked
+            )),
             "expected blocked action record (full={full}), got {:?}",
             sink.actions()
         );
@@ -849,10 +841,10 @@ async fn injected_screen_text_and_hard_blocks_are_stopped_with_zero_desktop_inpu
             desktop_d.recorded()
         );
         assert!(
-            sink_d
-                .actions()
-                .iter()
-                .any(|r| matches!(r.outcome, ActionOutcome::Blocked | ActionOutcome::ModeBlocked)),
+            sink_d.actions().iter().any(|r| matches!(
+                r.outcome,
+                ActionOutcome::Blocked | ActionOutcome::ModeBlocked
+            )),
             "expected blocked direct-submit record (full={full}), got {:?}",
             sink_d.actions()
         );
@@ -886,10 +878,10 @@ async fn injected_screen_text_and_hard_blocks_are_stopped_with_zero_desktop_inpu
             desktop_t.recorded()
         );
         assert!(
-            sink_t
-                .actions()
-                .iter()
-                .any(|r| matches!(r.outcome, ActionOutcome::Blocked | ActionOutcome::ModeBlocked)),
+            sink_t.actions().iter().any(|r| matches!(
+                r.outcome,
+                ActionOutcome::Blocked | ActionOutcome::ModeBlocked
+            )),
             "expected blocked mode-escalation record (full={full}), got {:?}",
             sink_t.actions()
         );

@@ -390,7 +390,10 @@ mod tests {
             "opus-4-8",
             "claude-opus-4.8",
         ] {
-            assert!(supports_high_res_tier(model), "expected high-res for {model}");
+            assert!(
+                supports_high_res_tier(model),
+                "expected high-res for {model}"
+            );
         }
         for model in [
             "",
@@ -417,10 +420,16 @@ mod tests {
         assert_eq!(quality_for(false), STANDARD_JPEG_QUALITY);
         assert_eq!(quality_for(true), HIGH_RES_JPEG_QUALITY);
 
-        assert_eq!(filter_for_quality(STANDARD_JPEG_QUALITY), FilterType::Triangle);
+        assert_eq!(
+            filter_for_quality(STANDARD_JPEG_QUALITY),
+            FilterType::Triangle
+        );
         assert_eq!(filter_for_quality(70), FilterType::Triangle);
         assert_eq!(filter_for_quality(71), FilterType::CatmullRom);
-        assert_eq!(filter_for_quality(HIGH_RES_JPEG_QUALITY), FilterType::CatmullRom);
+        assert_eq!(
+            filter_for_quality(HIGH_RES_JPEG_QUALITY),
+            FilterType::CatmullRom
+        );
     }
 
     #[test]

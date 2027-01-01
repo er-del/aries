@@ -395,17 +395,12 @@ impl WarmUiaClient {
 
     /// Press the control at `(x, y)` via `IUIAutomationInvokePattern`. Single attempt only.
     pub async fn invoke_at(&self, x: i32, y: i32, process_id: u32) -> InvokeOutcome {
-        self.single_attempt(Query::Invoke { x, y, process_id }).await
+        self.single_attempt(Query::Invoke { x, y, process_id })
+            .await
     }
 
     /// Scroll the container at `(x, y)` via `IUIAutomationScrollPattern`. Single attempt only.
-    pub async fn scroll_at(
-        &self,
-        x: i32,
-        y: i32,
-        process_id: u32,
-        delta_y: i32,
-    ) -> InvokeOutcome {
+    pub async fn scroll_at(&self, x: i32, y: i32, process_id: u32, delta_y: i32) -> InvokeOutcome {
         self.single_attempt(Query::Scroll {
             x,
             y,
@@ -417,13 +412,7 @@ impl WarmUiaClient {
 
     /// Set text on a non-password control at `(x, y)` via `IUIAutomationValuePattern`.
     /// Refuses password fields (`UIA_IsPasswordPropertyId == true`) without touching them.
-    pub async fn set_value_at(
-        &self,
-        x: i32,
-        y: i32,
-        process_id: u32,
-        text: &str,
-    ) -> InvokeOutcome {
+    pub async fn set_value_at(&self, x: i32, y: i32, process_id: u32, text: &str) -> InvokeOutcome {
         self.single_attempt(Query::SetValue {
             x,
             y,
@@ -808,7 +797,6 @@ fn push_node(
 mod native {
     use super::*;
     use crate::desktop::win32;
-    use windows::core::Interface;
     use windows::Win32::{
         Foundation::{E_ACCESSDENIED, HWND, POINT},
         System::{
@@ -829,6 +817,7 @@ mod native {
             UIA_ScrollPatternId, UIA_TextControlTypeId, UIA_ValuePatternId,
         },
     };
+    use windows::core::Interface;
 
     fn reason(error: windows::core::Error) -> EntryReason {
         match error.code() {
@@ -1042,8 +1031,8 @@ mod native {
         };
         // A button's label or icon is often what sits under the point.
         for _ in 0..3 {
-            let same_app = unsafe { element.CurrentProcessId() }
-                .is_ok_and(|id| id as u32 == process_id);
+            let same_app =
+                unsafe { element.CurrentProcessId() }.is_ok_and(|id| id as u32 == process_id);
             let password = boolean(uia, &element, UIA_IsPasswordPropertyId, || true);
             let enabled = unsafe { element.CurrentIsEnabled() }.is_ok_and(|v| v.as_bool());
             if !same_app || is_password_blocked(password) || !enabled {
@@ -1193,7 +1182,9 @@ mod native {
             if visited > MAX_VISITED {
                 break;
             }
-            let password = boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline);
+            let password = boolean(uia, &el, UIA_IsPasswordPropertyId, || {
+                Instant::now() < deadline
+            });
             if password == Ok(true) {
                 // Never inspect name/bounds or descend into a password field.
                 continue;
@@ -1216,8 +1207,9 @@ mod native {
                 };
                 if name_ok && (want_id.is_some() || want_name.is_some()) {
                     // Re-verify IsPassword before returning bounds.
-                    if boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline)
-                        == Ok(true)
+                    if boolean(uia, &el, UIA_IsPasswordPropertyId, || {
+                        Instant::now() < deadline
+                    }) == Ok(true)
                     {
                         return Ok(Reply::Selector(Some(SelectorMatch {
                             rect: None,
@@ -1262,7 +1254,8 @@ mod native {
     }
 
     fn read_value_text(el: &IUIAutomationElement) -> Option<String> {
-        if let Ok(pat) = unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+        if let Ok(pat) =
+            unsafe { el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
             && let Ok(val) = unsafe { pat.CurrentValue() }
         {
             let s = val.to_string();
@@ -1327,8 +1320,9 @@ mod native {
                 break;
             }
             // Never inspect name, value, bounds, or descendants of a password field.
-            if boolean(uia, &el, UIA_IsPasswordPropertyId, || Instant::now() < deadline)
-                == Ok(true)
+            if boolean(uia, &el, UIA_IsPasswordPropertyId, || {
+                Instant::now() < deadline
+            }) == Ok(true)
             {
                 continue;
             }
@@ -1360,7 +1354,12 @@ mod native {
                 } else {
                     String::new()
                 };
-                resolve_element_label(&raw_name, &help_text, &legacy_name, el_id.as_deref().unwrap_or(""))
+                resolve_element_label(
+                    &raw_name,
+                    &help_text,
+                    &legacy_name,
+                    el_id.as_deref().unwrap_or(""),
+                )
             };
             let role_ok = want_role
                 .as_deref()
@@ -1368,7 +1367,10 @@ mod native {
             let name_ok = want_name
                 .as_deref()
                 .is_none_or(|n| el_name.to_ascii_lowercase().contains(n));
-            if role_ok && name_ok && (want_role.is_some() || want_name.is_some() || !el_name.is_empty()) {
+            if role_ok
+                && name_ok
+                && (want_role.is_some() || want_name.is_some() || !el_name.is_empty())
+            {
                 let bounds = unsafe { el.CurrentBoundingRectangle() }
                     .ok()
                     .filter(|r| r.left < r.right && r.top < r.bottom)
@@ -1978,14 +1980,8 @@ mod tests {
 
     #[test]
     fn unnamed_button_label_improves_from_uia_metadata() {
-        assert_eq!(
-            resolve_element_label("", "Close tab", "", ""),
-            "Close tab"
-        );
-        assert_eq!(
-            resolve_element_label("", "", "Search", ""),
-            "Search"
-        );
+        assert_eq!(resolve_element_label("", "Close tab", "", ""), "Close tab");
+        assert_eq!(resolve_element_label("", "", "Search", ""), "Search");
         assert_eq!(
             resolve_element_label("Send", "Close tab", "Search", "btn_send"),
             "Send"
@@ -2062,7 +2058,10 @@ mod tests {
             EntryReason::Timeout,
             EntryReason::Excluded,
         ] {
-            assert!(is_password_blocked(Err(reason)), "expected blocked for {reason:?}");
+            assert!(
+                is_password_blocked(Err(reason)),
+                "expected blocked for {reason:?}"
+            );
         }
     }
 
@@ -2070,6 +2069,8 @@ mod tests {
     fn query_variants_default_missing_excluded_apps_to_empty() {
         let json = r#"{"FindElements":{"name_contains":"OK","role":null,"hwnd":null,"max_results":5,"timeout_ms":100}}"#;
         let parsed: Query = serde_json::from_str(json).unwrap();
-        assert!(matches!(parsed, Query::FindElements { excluded_apps, .. } if excluded_apps.is_empty()));
+        assert!(
+            matches!(parsed, Query::FindElements { excluded_apps, .. } if excluded_apps.is_empty())
+        );
     }
 }

@@ -63,7 +63,12 @@ impl MemoryViewModel {
 
     /// Edit an entry. Editing ALWAYS clears `verified = false` so it must pass
     /// verification again before Aries will reuse it automatically.
-    pub fn edit_entry(&mut self, id: &str, new_phrase: &str, new_summary: &str) -> Result<(), &'static str> {
+    pub fn edit_entry(
+        &mut self,
+        id: &str,
+        new_phrase: &str,
+        new_summary: &str,
+    ) -> Result<(), &'static str> {
         let p = new_phrase.trim();
         let s = new_summary.trim();
         if p.is_empty() || s.is_empty() {

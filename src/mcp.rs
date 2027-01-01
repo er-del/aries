@@ -350,10 +350,7 @@ impl<'a> Dispatcher<'a> {
     }
 
     fn client_name(&self) -> String {
-        self.client_name
-            .lock()
-            .unwrap()
-            .clone()
+        self.client_name.lock().unwrap().clone()
     }
 
     async fn read(
@@ -1320,16 +1317,17 @@ impl Dispatcher<'_> {
                 true,
             ));
         }
-        let cached_frame = session
-            .views
-            .lock()
-            .unwrap()
-            .last
-            .as_ref()
-            .map(|v| crate::delegation::FrameRef {
-                observation_id: v.id,
-                surface_id: v.source.map(|s| s.surface_id.to_string()),
-            });
+        let cached_frame =
+            session
+                .views
+                .lock()
+                .unwrap()
+                .last
+                .as_ref()
+                .map(|v| crate::delegation::FrameRef {
+                    observation_id: v.id,
+                    surface_id: v.source.map(|s| s.surface_id.to_string()),
+                });
         if let Some(requested_ref) = args.frame_ref.as_ref() {
             let stale = cached_frame
                 .as_ref()
@@ -1384,11 +1382,8 @@ impl Dispatcher<'_> {
                     roi: None,
                     since_observation_id: None,
                 };
-                match tokio::time::timeout(
-                    Duration::from_millis(deadline_ms),
-                    self.observe(obs),
-                )
-                .await
+                match tokio::time::timeout(Duration::from_millis(deadline_ms), self.observe(obs))
+                    .await
                 {
                     Ok(Ok(mut observed)) => {
                         if let Some(arr) = observed["content"].as_array_mut() {
@@ -1660,7 +1655,8 @@ impl Dispatcher<'_> {
                             }
                             Err(err) => {
                                 let rpc_code = err["code"].as_i64().unwrap_or(0);
-                                let msg = err["message"].as_str().unwrap_or("delegated step failed");
+                                let msg =
+                                    err["message"].as_str().unwrap_or("delegated step failed");
                                 let msg_lower = msg.to_ascii_lowercase();
                                 let code = if rpc_code == -32602 {
                                     DelegationErrorCode::InvalidRequest
@@ -1711,7 +1707,9 @@ impl Dispatcher<'_> {
                         Ok(tool_result(
                             delegation_error_payload(
                                 DelegationErrorCode::Timeout,
-                                format!("deadline_ms ({deadline_ms}) exceeded during action_plan; cancelled active job"),
+                                format!(
+                                    "deadline_ms ({deadline_ms}) exceeded during action_plan; cancelled active job"
+                                ),
                             ),
                             true,
                         ))
@@ -3105,7 +3103,8 @@ mod tests {
             .unwrap();
         assert_eq!(missing["result"]["isError"], true);
         let missing_body: Value =
-            serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            serde_json::from_str(missing["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
         assert_eq!(missing_body["code"], "window_not_found");
 
         dispatcher.retire().await;
@@ -3139,7 +3138,10 @@ mod tests {
             let bad_body: Value =
                 serde_json::from_str(bad["result"]["content"][0]["text"].as_str().unwrap())
                     .unwrap();
-            assert_eq!(bad_body["code"], "invalid_window_id", "{tool_name}: {bad_body}");
+            assert_eq!(
+                bad_body["code"], "invalid_window_id",
+                "{tool_name}: {bad_body}"
+            );
 
             let missing = dispatcher
                 .dispatch(tool(id + 1, tool_name, missing_args))
@@ -3204,7 +3206,10 @@ mod tests {
     fn untrusted_provenance_keeps_legacy_tag_and_records_source() {
         assert_eq!(UNTRUSTED_SCREEN_TAG, "untrusted_screen_text");
         let without_obs = untrusted_provenance(UntrustedSource::WindowTitle, None);
-        assert_eq!(without_obs, json!({"source": "window_title", "fenced": true}));
+        assert_eq!(
+            without_obs,
+            json!({"source": "window_title", "fenced": true})
+        );
         let with_obs = untrusted_provenance(UntrustedSource::Screen, Some(12));
         assert_eq!(
             with_obs,

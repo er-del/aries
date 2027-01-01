@@ -93,15 +93,16 @@ pub async fn http(responses: Vec<Value>) -> (String, JoinHandle<Vec<Request>>) {
         let mut requests = Vec::new();
         let expected = responses.len();
         for (idx, response) in responses.into_iter().enumerate() {
-            let (mut socket, _) = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                listener.accept(),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                panic!("fixture HTTP server timed out waiting for request {}/{expected}", idx + 1)
-            })
-            .unwrap();
+            let (mut socket, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "fixture HTTP server timed out waiting for request {}/{expected}",
+                            idx + 1
+                        )
+                    })
+                    .unwrap();
             requests.push(request(&mut socket).await);
             let body = response.to_string();
             let reply = format!(

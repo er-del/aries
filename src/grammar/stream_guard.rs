@@ -154,7 +154,8 @@ impl StreamGuard {
         }
         let n = self.text.len();
         if self.got.len() <= n {
-            if !self.text.is_char_boundary(self.got.len()) || self.text[..self.got.len()] != self.got
+            if !self.text.is_char_boundary(self.got.len())
+                || self.text[..self.got.len()] != self.got
             {
                 return self.stop("the model started its reply over with different lines");
             }

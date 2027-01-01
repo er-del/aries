@@ -1,7 +1,7 @@
 //! One in-flight operation. Only the owner polls this future, so cancellation
 //! never leaves a detached task able to inject input into a later generation.
-use std::future::Future;
 use futures::future::BoxFuture;
+use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
@@ -696,9 +696,8 @@ impl Work {
             let mut notified = false;
             let mut _reset: Option<WaitReset<'_>> = None;
             loop {
-                let user_typing = physical_gate::is_user_typing_within(
-                    physical_gate::USER_TYPING_QUIET_MS,
-                );
+                let user_typing =
+                    physical_gate::is_user_typing_within(physical_gate::USER_TYPING_QUIET_MS);
                 let live_wrong_window = expected_id.as_deref().is_some_and(|exp| {
                     #[cfg(windows)]
                     {
@@ -1571,14 +1570,9 @@ impl Work {
                 retries: REPAINT_SETTLE_RETRIES,
                 delay: REPAINT_SETTLE_DELAY,
             };
-            after = settle_repaint(
-                &before,
-                after,
-                roi,
-                settle,
-                self,
-                |work| Box::pin(work.after(receipt)),
-            )
+            after = settle_repaint(&before, after, roi, settle, self, |work| {
+                Box::pin(work.after(receipt))
+            })
             .await;
         }
         let observation_id = after.observation_id;
@@ -1633,15 +1627,11 @@ impl Work {
                 Verdict::Uncertain { .. } => telemetry::TargetHitOutcome::Unverified,
                 _ => telemetry::TargetHitOutcome::Missed,
             };
-            let pixel_error_px = self
-                .last_click
-                .lock()
-                .ok()
-                .and_then(|slot| {
-                    let meta = slot.as_ref()?;
-                    let roi = target_roi?;
-                    Some(telemetry::bounds_pixel_error(roi, meta.screen_point))
-                });
+            let pixel_error_px = self.last_click.lock().ok().and_then(|slot| {
+                let meta = slot.as_ref()?;
+                let roi = target_roi?;
+                Some(telemetry::bounds_pixel_error(roi, meta.screen_point))
+            });
             telemetry::record_pointer_accuracy(telemetry::PointerAccuracyRecord::new(
                 grounding_method,
                 &target_summary,
@@ -2075,13 +2065,28 @@ mod tests {
 
         let mut cache = ElementCache::new();
         // Node cache hit and protected refusal.
-        let (pt, bounds) =
-            resolve_node_in_cache(&mut cache, key.clone(), surface, 1, &sample, 7, frame.bounds)
-                .unwrap();
+        let (pt, bounds) = resolve_node_in_cache(
+            &mut cache,
+            key.clone(),
+            surface,
+            1,
+            &sample,
+            7,
+            frame.bounds,
+        )
+        .unwrap();
         assert_eq!(bounds.x, 100);
         assert!(pt.x > 0.0 && pt.y > 0.0);
         assert_eq!(
-            resolve_node_in_cache(&mut cache, key.clone(), surface, 1, &sample, 8, frame.bounds),
+            resolve_node_in_cache(
+                &mut cache,
+                key.clone(),
+                surface,
+                1,
+                &sample,
+                8,
+                frame.bounds
+            ),
             Err(RefusalCode::ProtectedEntry)
         );
 
@@ -2154,11 +2159,17 @@ mod tests {
             canonical_semantic_intent("Launch Google Chrome", "Google Chrome"),
             "launch_app"
         );
-        assert_eq!(canonical_semantic_intent("launch_app", "chrome"), "launch_app");
+        assert_eq!(
+            canonical_semantic_intent("launch_app", "chrome"),
+            "launch_app"
+        );
         assert_eq!(
             canonical_semantic_intent("launch url", "https://example.com"),
             "launch url"
         );
-        assert_eq!(canonical_semantic_intent("open_url", "https://example.com"), "open_url");
+        assert_eq!(
+            canonical_semantic_intent("open_url", "https://example.com"),
+            "open_url"
+        );
     }
 }

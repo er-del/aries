@@ -14,7 +14,10 @@ pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
     let mut items = vec![
         (status, None),
         ("Command Bar (Alt+A)".into(), Some(PanelAction::TogglePanel)),
-        ("Toggle Mic (Alt+Space)".into(), Some(PanelAction::ToggleMute)),
+        (
+            "Toggle Mic (Alt+Space)".into(),
+            Some(PanelAction::ToggleMute),
+        ),
         ("Stop (Alt+S)".into(), Some(PanelAction::Stop)),
     ];
     if panel.session_state == Some(crate::control::SessionState::Paused) {
@@ -23,7 +26,11 @@ pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
         items.push(("Pause".into(), Some(PanelAction::Pause)));
     }
     items.push(("---".into(), None));
-    if let Some(title) = panel.active_session_title.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(title) = panel
+        .active_session_title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
         items.push((format!("Session: {title}"), None));
     }
     items.push(("New Session".into(), Some(PanelAction::NewSession)));

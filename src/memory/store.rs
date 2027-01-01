@@ -132,10 +132,9 @@ impl PatchSignature {
                 for py in py0..py1 {
                     for px in px0..px1 {
                         let p = frame.get_pixel(px, py).0;
-                        let luma = (u32::from(p[0]) * 299
-                            + u32::from(p[1]) * 587
-                            + u32::from(p[2]) * 114)
-                            / 1000;
+                        let luma =
+                            (u32::from(p[0]) * 299 + u32::from(p[1]) * 587 + u32::from(p[2]) * 114)
+                                / 1000;
                         sum += u64::from(luma);
                         count += 1;
                     }
@@ -429,7 +428,10 @@ impl UiMemoryStore {
 
     pub fn open_default() -> io::Result<Self> {
         let dir = Self::default_dir().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "LOCALAPPDATA directory unavailable")
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "LOCALAPPDATA directory unavailable",
+            )
         })?;
         Ok(Self::new(dir))
     }
@@ -478,8 +480,8 @@ impl UiMemoryStore {
             format_version: data.format_version,
             entries: data.entries.iter().map(sanitize_entry).collect(),
         };
-        let payload =
-            serde_json::to_vec_pretty(&sanitized).map_err(|e| MemoryError::Corrupt(e.to_string()))?;
+        let payload = serde_json::to_vec_pretty(&sanitized)
+            .map_err(|e| MemoryError::Corrupt(e.to_string()))?;
         let mut file = fs::File::create(&tmp)?;
         file.write_all(&payload)?;
         file.sync_all()?;
@@ -657,7 +659,9 @@ fn migrate(value: serde_json::Value) -> Result<UiMemoryFile, MemoryError> {
                 entries,
             })
         }
-        FORMAT_VERSION => serde_json::from_value(value).map_err(|e| MemoryError::Corrupt(e.to_string())),
+        FORMAT_VERSION => {
+            serde_json::from_value(value).map_err(|e| MemoryError::Corrupt(e.to_string()))
+        }
         other => Err(MemoryError::UnsupportedVersion { found: other }),
     }
 }

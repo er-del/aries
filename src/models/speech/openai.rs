@@ -774,7 +774,10 @@ impl Transcriber {
                                 Err(error) => {
                                     super::log_voice_debug(
                                         "stt_error",
-                                        &format!("local={} model={} err={error}", client.local, client.model),
+                                        &format!(
+                                            "local={} model={} err={error}",
+                                            client.local, client.model
+                                        ),
                                     );
                                     return Err(error);
                                 }

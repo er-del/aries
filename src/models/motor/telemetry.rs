@@ -454,7 +454,10 @@ mod tests {
         assert!(!sensitive.target_summary.contains("my-secret-password"));
         assert!(sensitive.target_summary.contains(REDACTED_TARGET_PREFIX));
         // Idempotent re-sanitization keeps the original redacted summary.
-        assert_eq!(sensitive.sanitized().target_summary, sensitive.target_summary);
+        assert_eq!(
+            sensitive.sanitized().target_summary,
+            sensitive.target_summary
+        );
 
         let token = PointerAccuracyRecord::new(
             GroundingMethod::Ocr,
@@ -488,7 +491,10 @@ mod tests {
             (TargetHitOutcome::Invoked, ActionOutcome::Verified),
             (TargetHitOutcome::Missed, ActionOutcome::Failed),
             (TargetHitOutcome::Refused, ActionOutcome::Blocked),
-            (TargetHitOutcome::Unverified, ActionOutcome::AppliedUnverified),
+            (
+                TargetHitOutcome::Unverified,
+                ActionOutcome::AppliedUnverified,
+            ),
             (TargetHitOutcome::Unknown, ActionOutcome::AppliedUnverified),
         ];
         for (outcome, expected) in cases {
@@ -502,11 +508,8 @@ mod tests {
                 Some(f32::NAN),
             );
             assert_eq!(rec.pixel_error_px, None);
-            let log = rec.to_action_log_record(
-                "sess-1".into(),
-                ActionSource::Model,
-                PermissionMode::Ask,
-            );
+            let log =
+                rec.to_action_log_record("sess-1".into(), ActionSource::Model, PermissionMode::Ask);
             assert_eq!(log.outcome, expected);
             assert_eq!(log.action_kind, "pointer_query");
             assert!(log.reason.as_deref().unwrap_or("").contains("obs=12"));
@@ -562,7 +565,11 @@ mod tests {
         .await;
         assert_eq!(trace.pointer_accuracy.len(), 2);
         assert!(trace.pointer_accuracy[0].sensitive_redacted);
-        assert!(!trace.pointer_accuracy[0].target_summary.contains("sk-abcdef1234567890"));
+        assert!(
+            !trace.pointer_accuracy[0]
+                .target_summary
+                .contains("sk-abcdef1234567890")
+        );
         assert!(trace.pointer_accuracy[1].sequence > trace.pointer_accuracy[0].sequence);
         assert_eq!(trace.pointer_accuracy[1].outcome, TargetHitOutcome::Invoked);
     }

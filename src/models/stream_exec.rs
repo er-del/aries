@@ -116,10 +116,9 @@ where
             req = req.timeout(timeout);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|e| ModelError::Transport(format!("Request to {} failed: {e}", target.name)))?;
+        let response = req.send().await.map_err(|e| {
+            ModelError::Transport(format!("Request to {} failed: {e}", target.name))
+        })?;
 
         if matches!(
             response.status(),
@@ -161,8 +160,8 @@ where
 
         let mut bytes = response.bytes_stream();
         while let Some(chunk) = bytes.next().await {
-            let chunk = chunk
-                .map_err(|e| ModelError::Transport(format!("Stream read error: {e}")))?;
+            let chunk =
+                chunk.map_err(|e| ModelError::Transport(format!("Stream read error: {e}")))?;
             let text = String::from_utf8_lossy(&chunk);
             sse_buf.push_str(&text);
 

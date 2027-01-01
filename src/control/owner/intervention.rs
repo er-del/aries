@@ -462,8 +462,7 @@ impl Owner {
                     return;
                 }
                 "enter" | "return" | "ctrl+enter"
-                    if *pressed
-                        && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
+                    if *pressed && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
                 {
                     self.review_ctrl = false;
                     self.activate_review(

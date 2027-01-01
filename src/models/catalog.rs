@@ -499,10 +499,9 @@ impl Catalog {
                     WireProtocol::GeminiLive
                 }
             }
-            "gemini-http"
-            | "gemini-stt"
-            | "gemini-transcribe"
-            | "gemini-transcription" => WireProtocol::GeminiHttp,
+            "gemini-http" | "gemini-stt" | "gemini-transcribe" | "gemini-transcription" => {
+                WireProtocol::GeminiHttp
+            }
             "gemini-decision" | "gemini-decisions" => WireProtocol::GeminiDecisions,
             "gemini-live" => WireProtocol::GeminiLive,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
@@ -687,8 +686,8 @@ impl Catalog {
                         | "openai-compat"
                         | "openai-compatible"
                         | "openai-responses"
-                    | "chatgpt-siwc"
-                    | "chatgpt_siwc"
+                        | "chatgpt-siwc"
+                        | "chatgpt_siwc"
                         | "anthropic"
                         | "deepseek"
                         | "deepseek-chat"
@@ -737,8 +736,8 @@ impl Catalog {
                         | "openai-compat"
                         | "openai-compatible"
                         | "openai-responses"
-                    | "chatgpt-siwc"
-                    | "chatgpt_siwc"
+                        | "chatgpt-siwc"
+                        | "chatgpt_siwc"
                         | "ollama"
                         | "anthropic"
                         | "deepseek"
@@ -1014,9 +1013,7 @@ fn default_env_var(
             Some("ANTHROPIC_API_KEY")
         }
         (EnginePresetId::Cerebras, _) => Some("CEREBRAS_API_KEY"),
-        (EnginePresetId::Aggregate, _) | (_, WireProtocol::Aggregate) => {
-            Some("ARIES_ROUTER_KEY")
-        }
+        (EnginePresetId::Aggregate, _) | (_, WireProtocol::Aggregate) => Some("ARIES_ROUTER_KEY"),
         (EnginePresetId::OpenCodeSystemOne, _) => Some("OPENCODE_API_KEY"),
         (
             _,
@@ -1154,13 +1151,15 @@ fn resolve_tariff(
             cached_in_nano: 6,
             out_nano: 1200,
         }),
-        (EnginePresetId::Gemini, "gemini-live-1" | "gemini-4-live" | "gemini-live") => Some(Tariff::Modality {
-            text_in_nano: 750,
-            image_in_nano: 1000,
-            audio_in_nano: 3000,
-            text_out_nano: 4500,
-            audio_out_nano: 12000,
-        }),
+        (EnginePresetId::Gemini, "gemini-live-1" | "gemini-4-live" | "gemini-live") => {
+            Some(Tariff::Modality {
+                text_in_nano: 750,
+                image_in_nano: 1000,
+                audio_in_nano: 3000,
+                text_out_nano: 4500,
+                audio_out_nano: 12000,
+            })
+        }
         (EnginePresetId::Qwen, "qwen3.8-omni-flash-realtime") => Some(Tariff::Modality {
             text_in_nano: 230,
             image_in_nano: 230,

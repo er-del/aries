@@ -244,8 +244,8 @@ mod tests {
                 mic_state: crate::ui::state::MicState::Listening,
                 voice_level: 0.72,
                 wave_bands: [
-                    0.18, 0.25, 0.38, 0.52, 0.68, 0.80, 0.92, 1.0,
-                    0.96, 0.86, 0.72, 0.56, 0.42, 0.30, 0.22, 0.16,
+                    0.18, 0.25, 0.38, 0.52, 0.68, 0.80, 0.92, 1.0, 0.96, 0.86, 0.72, 0.56, 0.42,
+                    0.30, 0.22, 0.16,
                 ],
                 heard_sure: "open the".into(),
                 heard_unsure: "browser".into(),

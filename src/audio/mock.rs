@@ -91,12 +91,8 @@ impl AudioBackend for MockAudio {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         self.meter.reset_levels();
-        self.meter.record_device_open(
-            "MockAudio".to_owned(),
-            TAP_MIC_RATE_HZ,
-            1,
-            "i16".to_owned(),
-        );
+        self.meter
+            .record_device_open("MockAudio".to_owned(), TAP_MIC_RATE_HZ, 1, "i16".to_owned());
         capture_stream(rx)
     }
 

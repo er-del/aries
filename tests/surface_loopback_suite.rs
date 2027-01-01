@@ -1078,9 +1078,7 @@ async fn gate_11_persistent_guide_annotations(path: Path) {
     rig.close().await;
 }
 
-async fn pointing_rig(
-    path: Path,
-) -> (Rig, Arc<FakeDesktop>, ClientId, aries::host::PointerHint) {
+async fn pointing_rig(path: Path) -> (Rig, Arc<FakeDesktop>, ClientId, aries::host::PointerHint) {
     use aries::models::{
         BrainEvent, ConnectionId,
         brain::{PromptEpoch, history::EpochId},
@@ -3331,10 +3329,7 @@ async fn gate_09_ipc_nonce_cannot_rebind_after_restart_at_same_endpoint() {
     rig.shutdown().await;
     let restarted = Rig::native(Path::Local, app(ExecutionMode::Standard)).await;
     let listener = aries::daemon::spawn_ipc_server(&endpoint, restarted.server.clone()).unwrap();
-    let new_host = aries::host::IpcHost::attach(client)
-        .await
-        .unwrap()
-        .unwrap();
+    let new_host = aries::host::IpcHost::attach(client).await.unwrap().unwrap();
     let ExternalReply::Registered(next) = fixtures::call(&new_host, R::RegisterClient).await else {
         panic!("replacement registration")
     };

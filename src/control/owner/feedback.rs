@@ -583,6 +583,9 @@ mod tests {
             .iter()
             .filter(|k| matches!(k, HudCueKind::Pointer { .. }))
             .count();
-        assert_eq!(pointers, 3, "expected Pointer cues for Text, Key, and Scroll: {log:?}");
+        assert_eq!(
+            pointers, 3,
+            "expected Pointer cues for Text, Key, and Scroll: {log:?}"
+        );
     }
 }

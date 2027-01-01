@@ -16,8 +16,8 @@ use thiserror::Error;
 use crate::{
     control::{
         ActionPacing, BlockOutcome, CommandOrigin, CommandOutcome, ControlError, ControlStatus,
-        Envelope, ExecutionMode, FullModeToken, GrantOwner, ResultMsg, ReviewOutcome,
-        SessionEvent, SessionResetOutcome, SessionState, Update, blocked,
+        Envelope, ExecutionMode, FullModeToken, GrantOwner, ResultMsg, ReviewOutcome, SessionEvent,
+        SessionResetOutcome, SessionState, Update, blocked,
     },
     desktop::{CaptureRequest, MonitorInfo, PointerState, Rect, WindowInfo},
     models::Verdict,
@@ -455,11 +455,7 @@ pub trait Host: Send + Sync {
         &self,
         _models: crate::models::ModelBundle,
     ) -> BoxFuture<'_, Result<(), HostError>> {
-        Box::pin(async {
-            Err(HostError::Unavailable(
-                "replace_models unsupported".into(),
-            ))
-        })
+        Box::pin(async { Err(HostError::Unavailable("replace_models unsupported".into())) })
     }
 
     fn is_brain_disabled(&self) -> bool {

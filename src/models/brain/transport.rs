@@ -56,7 +56,11 @@ fn prewarm_key(url: &Url) -> Option<PrewarmKey> {
     if host.is_empty() {
         return None;
     }
-    Some((scheme.to_ascii_lowercase(), host, url.port_or_known_default()))
+    Some((
+        scheme.to_ascii_lowercase(),
+        host,
+        url.port_or_known_default(),
+    ))
 }
 
 #[allow(dead_code)]
@@ -997,7 +1001,10 @@ mod tests {
         assert_eq!(private, "WebSocket closed with code 1008");
         assert!(!private.contains("private-error-detail"));
         let long = "x".repeat(250);
-        assert_eq!(format_close_error(1011, &long), "WebSocket closed with code 1011");
+        assert_eq!(
+            format_close_error(1011, &long),
+            "WebSocket closed with code 1011"
+        );
         let quota = format_close_error(1011, "You exceeded your current quota for secret-acct");
         assert!(quota.contains("quota/limit reached"), "got: {quota}");
         assert!(!quota.contains("secret-acct"), "got: {quota}");
@@ -1019,7 +1026,11 @@ mod tests {
             "ftp://example.test/file",
             "file:///tmp/test",
         ] {
-            assert_eq!(prewarm_key(&Url::parse(non_http).unwrap()), None, "{non_http}");
+            assert_eq!(
+                prewarm_key(&Url::parse(non_http).unwrap()),
+                None,
+                "{non_http}"
+            );
         }
 
         let table: PrewarmTable = Arc::new(Mutex::new(HashMap::new()));
@@ -1109,8 +1120,10 @@ mod tests {
         );
 
         // A different origin (different port/host) is allowed and strips query/fragment.
-        let other_url =
-            Url::parse(&format!("http://{other_addr}/probe?token=query-secret#frag")).unwrap();
+        let other_url = Url::parse(&format!(
+            "http://{other_addr}/probe?token=query-secret#frag"
+        ))
+        .unwrap();
         transport.prewarm_uri(&other_url);
         let (mut other_socket, _) = timeout(Duration::from_secs(2), other.accept())
             .await
@@ -1122,7 +1135,10 @@ mod tests {
             "{other_head}"
         );
         assert!(!other_head.contains("query-secret"), "{other_head}");
-        assert!(!other_head.contains("not-a-real-secret-key"), "{other_head}");
+        assert!(
+            !other_head.contains("not-a-real-secret-key"),
+            "{other_head}"
+        );
         other_socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await

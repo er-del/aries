@@ -13,11 +13,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxAudio;
 
+pub mod meter;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 mod rate;
-pub mod meter;
 pub mod session;
 pub mod tap;
 pub mod turn_policy;

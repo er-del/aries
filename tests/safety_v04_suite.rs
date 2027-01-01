@@ -1557,7 +1557,8 @@ async fn candidate_selection_is_bound_to_the_observation_and_preserves_ambiguity
         let mut outcomes = control.review_outcomes();
         let mut result = control
             .submit(envelope(&control.status().await.unwrap()), update)
-            .await.map_err(std::sync::Arc::new);
+            .await
+            .map_err(std::sync::Arc::new);
         // A query click is held for confirmation; grounding runs once it is approved.
         if let Some(review_id) = control.status().await.unwrap().review_id {
             desktop.io.confirm(review_id);

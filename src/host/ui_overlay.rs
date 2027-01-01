@@ -167,7 +167,9 @@ impl UiOverlayBridge {
 
     /// Cancel a pending review prompt.
     pub fn cancel_review(&self, review_id: u64) {
-        let _ = self.to_owner_tx.send(Ok(OverlayEvent::CancelClicked(review_id)));
+        let _ = self
+            .to_owner_tx
+            .send(Ok(OverlayEvent::CancelClicked(review_id)));
     }
 
     /// Request an immediate stop through `Owner`.
@@ -265,9 +267,7 @@ impl Overlay for UiOverlay {
         card: TrustedPresentation,
     ) -> BoxFuture<'_, Result<(), OverlayError>> {
         let TrustedPresentation::DesktopReview {
-            prompt,
-            ask_action,
-            ..
+            prompt, ask_action, ..
         } = &card;
         let summary = prompt.details.fallback_summary();
         let target_app = prompt

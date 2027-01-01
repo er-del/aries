@@ -42,7 +42,10 @@ pub const POINT: NormPoint = NormPoint { x: 0.5, y: 0.5 };
 /// gate starting at once; production timeouts stay unchanged.
 pub async fn gate_permit() -> tokio::sync::SemaphorePermit<'static> {
     static GATES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    GATES.acquire().await.expect("gate semaphore is never closed")
+    GATES
+        .acquire()
+        .await
+        .expect("gate semaphore is never closed")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,10 +169,8 @@ impl Rig {
         #[cfg(unix)]
         let endpoint = dir.path().join("run/accept.sock");
         #[cfg(windows)]
-        let endpoint = std::path::PathBuf::from(format!(
-            r"\\.\pipe\aries-accept-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let endpoint =
+            std::path::PathBuf::from(format!(r"\\.\pipe\aries-accept-{}", uuid::Uuid::new_v4()));
         let client = Arc::new(LocalIpcClient::new(endpoint));
         let listener = matches!(path, Path::Ipc)
             .then(|| spawn_ipc_server(client.endpoint(), server.clone()).unwrap());

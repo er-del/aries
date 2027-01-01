@@ -184,9 +184,8 @@ fn valid_language_tag(tag: &str) -> bool {
 pub type TurnCheck = fn(&[i16]) -> bool;
 
 pub fn is_loopback_endpoint(raw: &str) -> bool {
-    url::Url::parse(raw.trim()).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https") && loopback(&url)
-    })
+    url::Url::parse(raw.trim())
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && loopback(&url))
 }
 
 fn loopback(url: &url::Url) -> bool {

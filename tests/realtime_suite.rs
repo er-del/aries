@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     config::{AppConfig, EnvFileStore},
     control::{
@@ -26,6 +25,7 @@ use aries::{
     },
     surface::frame::FrameSequence,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{
     SinkExt, StreamExt, TryStreamExt,
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},

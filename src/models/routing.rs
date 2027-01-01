@@ -209,10 +209,9 @@ impl ProfileConfig {
                 }
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
-                "gemini-http"
-                | "gemini-stt"
-                | "gemini-transcribe"
-                | "gemini-transcription" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-http" | "gemini-stt" | "gemini-transcribe" | "gemini-transcription" => {
+                    Some("https://generativelanguage.googleapis.com")
+                }
                 "gemini-decision" | "gemini-decisions" => {
                     Some("https://generativelanguage.googleapis.com/v1beta")
                 }
@@ -908,7 +907,9 @@ fn assemble_bundle(
                 .endpoint_url()
                 .unwrap_or(brain::siwc_responses::DEFAULT_API_BASE_URL)
                 .to_string();
-            Arc::new(brain::siwc_responses::SiwcBrain::production(base_url, model))
+            Arc::new(brain::siwc_responses::SiwcBrain::production(
+                base_url, model,
+            ))
         }
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ if billing
@@ -1035,15 +1036,11 @@ impl Brain for FailoverBrain {
     }
 
     fn supports_pointing(&self) -> bool {
-        self.candidates
-            .iter()
-            .any(|c| c.brain.supports_pointing())
+        self.candidates.iter().any(|c| c.brain.supports_pointing())
     }
 
     fn turn_timeout(&self) -> Option<Duration> {
-        self.candidates
-            .first()
-            .and_then(|c| c.brain.turn_timeout())
+        self.candidates.first().and_then(|c| c.brain.turn_timeout())
     }
 
     fn retire_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
@@ -1261,9 +1258,7 @@ impl Brain for FailoverBrain {
             }
 
             Err(last_err.unwrap_or_else(|| {
-                ModelError::Unavailable(
-                    "All configured providers are currently unavailable".into(),
-                )
+                ModelError::Unavailable("All configured providers are currently unavailable".into())
             }))
         })
     }

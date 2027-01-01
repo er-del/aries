@@ -2,8 +2,8 @@
 //! API keys are stored masked via `CredManStore` and NEVER logged or returned in plaintext.
 
 use crate::config::{
-    credman::CredManStore,
     credentials::{CredentialsStore, SecretValue},
+    credman::CredManStore,
 };
 
 /// Live API key status shown next to each provider.
@@ -420,11 +420,9 @@ mod tests {
         assert_eq!(key_slot_name("GEMINI_API_KEY", 1), "GEMINI_API_KEY_2");
         assert_eq!(key_slot_name("GEMINI_API_KEY", 9), "GEMINI_API_KEY_10");
 
-        let parsed = parse_api_keys("key_alpha_11, key_beta_22; key_alpha_11\nkey_gamma_33").unwrap();
-        assert_eq!(
-            parsed,
-            vec!["key_alpha_11", "key_beta_22", "key_gamma_33"]
-        );
+        let parsed =
+            parse_api_keys("key_alpha_11, key_beta_22; key_alpha_11\nkey_gamma_33").unwrap();
+        assert_eq!(parsed, vec!["key_alpha_11", "key_beta_22", "key_gamma_33"]);
         assert!(parse_api_keys("key_alpha_11, bad").is_err());
         assert!(parse_api_keys(" , ; \n ").is_err());
         let too_many = (0..11)

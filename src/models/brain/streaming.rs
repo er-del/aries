@@ -282,7 +282,8 @@ impl StreamingActionScanner {
                 }
             }
             '"' => {
-                if self.brace_depth == 1 && self.bracket_depth == 0 && self.expecting_top_level_key {
+                if self.brace_depth == 1 && self.bracket_depth == 0 && self.expecting_top_level_key
+                {
                     self.current_key.clear();
                     self.key_overflowed = false;
                     self.escaped = false;
@@ -535,7 +536,8 @@ impl StreamingSayScanner {
     fn emit_utf16_unit(&mut self, output: &mut String, unit: u16) {
         if let Some(hi) = self.pending_high_surrogate.take() {
             if (0xDC00..=0xDFFF).contains(&unit) {
-                let code = 0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
+                let code =
+                    0x10000 + (((u32::from(hi) - 0xD800) << 10) | (u32::from(unit) - 0xDC00));
                 let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
                 self.push_scalar(output, ch);
                 return;
@@ -614,7 +616,8 @@ impl StreamingSayScanner {
                 }
             }
             '"' => {
-                if self.brace_depth == 1 && self.bracket_depth == 0 && self.expecting_top_level_key {
+                if self.brace_depth == 1 && self.bracket_depth == 0 && self.expecting_top_level_key
+                {
                     self.key_buf.clear();
                     self.key_overflowed = false;
                     self.escaped = false;

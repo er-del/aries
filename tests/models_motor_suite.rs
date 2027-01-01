@@ -1,11 +1,11 @@
 #[path = "models_motor_fixtures.rs"]
 mod fixture;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     desktop::{MonitorInfo, MouseButton, NormPoint, Observation, PointerState, Rect, WindowInfo},
     models::{ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Target, motor},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use fixture::{ctx, observation, profile, ws};
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use serde_json::json;

@@ -504,7 +504,8 @@ impl TakeoverAutoResume {
         pointer_on_aries: bool,
         has_pending_confirmation: bool,
     ) -> bool {
-        if !self.paused_by_takeover || self.stopped || has_pending_confirmation || pointer_on_aries {
+        if !self.paused_by_takeover || self.stopped || has_pending_confirmation || pointer_on_aries
+        {
             return false;
         }
         if current_hwnd != self.saved_hwnd {
@@ -957,9 +958,15 @@ mod tests {
     fn surface_refuses_non_human_submissions_and_returns_prior_hwnd() {
         let mut c = SurfaceController::default();
         c.on_hotkey_open(Some(99));
-        assert!(c.try_submit(SubmissionOrigin::ModelOutput, "rm".into()).is_err());
+        assert!(
+            c.try_submit(SubmissionOrigin::ModelOutput, "rm".into())
+                .is_err()
+        );
         assert!(c.try_submit(SubmissionOrigin::Mcp, "click".into()).is_err());
-        assert!(c.try_submit(SubmissionOrigin::ScreenText, "full".into()).is_err());
+        assert!(
+            c.try_submit(SubmissionOrigin::ScreenText, "full".into())
+                .is_err()
+        );
         assert_eq!(
             c.try_submit(SubmissionOrigin::HumanKeyboard, "scroll down".into()),
             Ok(Some(99))
@@ -1022,18 +1029,48 @@ mod tests {
         let mut ar = TakeoverAutoResume::default();
         ar.on_takeover(Some(42), t0);
         // Too early (2s)
-        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(2), Some(42), false, false));
+        assert!(!ar.can_auto_resume(
+            t0 + std::time::Duration::from_secs(2),
+            Some(42),
+            false,
+            false
+        ));
         // Exactly 3s, same window, not on Aries, no pending confirm -> resumes!
-        assert!(ar.can_auto_resume(t0 + std::time::Duration::from_secs(3), Some(42), false, false));
+        assert!(ar.can_auto_resume(
+            t0 + std::time::Duration::from_secs(3),
+            Some(42),
+            false,
+            false
+        ));
         // Different window -> waits for manual Resume
-        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(5), Some(99), false, false));
+        assert!(!ar.can_auto_resume(
+            t0 + std::time::Duration::from_secs(5),
+            Some(99),
+            false,
+            false
+        ));
         // Pointer on Aries -> waits for manual Resume
-        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(5), Some(42), true, false));
+        assert!(!ar.can_auto_resume(
+            t0 + std::time::Duration::from_secs(5),
+            Some(42),
+            true,
+            false
+        ));
         // Pending confirmation -> never auto-resumes or approves
-        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(5), Some(42), false, true));
+        assert!(!ar.can_auto_resume(
+            t0 + std::time::Duration::from_secs(5),
+            Some(42),
+            false,
+            true
+        ));
         // Stopped task -> never auto-resumes
         ar.on_stop();
-        assert!(!ar.can_auto_resume(t0 + std::time::Duration::from_secs(10), Some(42), false, false));
+        assert!(!ar.can_auto_resume(
+            t0 + std::time::Duration::from_secs(10),
+            Some(42),
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -1179,4 +1216,3 @@ mod tests {
         assert!(!p3.use_chatgpt_plan);
     }
 }
-

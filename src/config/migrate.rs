@@ -211,7 +211,16 @@ mod tests {
         assert!(ant.notice.is_none());
 
         // Fresh install and kept providers are untouched.
-        for kept in ["", "disabled", "gemini", "groq", "openrouter", "nvidia_nim", "chatgpt_siwc", "ollama"] {
+        for kept in [
+            "",
+            "disabled",
+            "gemini",
+            "groq",
+            "openrouter",
+            "nvidia_nim",
+            "chatgpt_siwc",
+            "ollama",
+        ] {
             let res = migrate_removed_provider_selection(kept);
             assert!(!res.changed, "{kept} should not migrate");
             assert!(res.notice.is_none());

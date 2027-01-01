@@ -172,9 +172,7 @@ pub fn evaluator_command(directory: &Path, case: &str) -> (String, Vec<String>) 
         if case == "hang" {
             body.push_str("exec /bin/sleep 30\n");
         } else {
-            body.push_str(&format!(
-                "printf '%s\\n' '{{\"verdict\":\"{case}\"}}'\n"
-            ));
+            body.push_str(&format!("printf '%s\\n' '{{\"verdict\":\"{case}\"}}'\n"));
         }
         std::fs::write(&script, body).unwrap();
         (

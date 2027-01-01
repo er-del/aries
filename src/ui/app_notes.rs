@@ -102,7 +102,10 @@ pub fn list_open_apps() -> Vec<String> {
 
     let mut set = BTreeSet::<String>::new();
     unsafe {
-        EnumWindows(Some(enum_proc), (&mut set as *mut BTreeSet<String>) as LPARAM);
+        EnumWindows(
+            Some(enum_proc),
+            (&mut set as *mut BTreeSet<String>) as LPARAM,
+        );
     }
     set.into_iter().take(30).collect()
 }
@@ -121,7 +124,11 @@ mod tests {
         let mut store = AppNotesStore::default();
         assert!(store.add_note("", "Sign emails with - Alex").is_err());
         assert!(store.add_note("Outlook", "   ").is_err());
-        assert!(store.add_note("Outlook", &"x".repeat(MAX_NOTE_LEN + 1)).is_err());
+        assert!(
+            store
+                .add_note("Outlook", &"x".repeat(MAX_NOTE_LEN + 1))
+                .is_err()
+        );
         store
             .add_note("Outlook", "Sign emails with - Alex")
             .unwrap();

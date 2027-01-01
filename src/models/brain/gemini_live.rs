@@ -668,8 +668,8 @@ mod tests {
             handle: None,
         };
         assert_eq!(
-            default_wire.request(&prefix, None, None)["realtimeInputConfig"]
-                ["automaticActivityDetection"]["silenceDurationMs"],
+            default_wire.request(&prefix, None, None)["realtimeInputConfig"]["automaticActivityDetection"]
+                ["silenceDurationMs"],
             600
         );
 
@@ -678,8 +678,8 @@ mod tests {
             ..default_wire
         };
         assert_eq!(
-            tuned_wire.request(&prefix, None, None)["realtimeInputConfig"]
-                ["automaticActivityDetection"]["silenceDurationMs"],
+            tuned_wire.request(&prefix, None, None)["realtimeInputConfig"]["automaticActivityDetection"]
+                ["silenceDurationMs"],
             900
         );
     }

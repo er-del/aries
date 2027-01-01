@@ -1062,4 +1062,3 @@ async fn turn_policy_barge_in_flushes_mock_audio_and_rejects_speculative_speech(
             .is_empty()
     );
 }
-

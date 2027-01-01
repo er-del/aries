@@ -416,10 +416,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("aries config migrate --preview")
-        );
+        assert!(err.to_string().contains("aries config migrate --preview"));
 
         let path = dir.path().join("aries.toml");
         fs::write(

@@ -86,8 +86,9 @@ fn open_new_surface_in_window(
     let Some(kind) = new_surface_kind(exe) else {
         return Ok(());
     };
-    let focused = focus::foreground_identity()
-        .is_some_and(|(_, live)| live.id.eq_ignore_ascii_case(hwnd_id) && !focus::is_own_window_id(&live.id));
+    let focused = focus::foreground_identity().is_some_and(|(_, live)| {
+        live.id.eq_ignore_ascii_case(hwnd_id) && !focus::is_own_window_id(&live.id)
+    });
     let user_typing = crate::control::physical_gate::is_user_typing_within(
         crate::control::physical_gate::USER_TYPING_QUIET_MS,
     );
@@ -154,8 +155,9 @@ fn reuse_open_browser_for_url(url: &str, cancel: &CancellationToken) -> Result<b
     std::thread::sleep(std::time::Duration::from_millis(80));
     // Verify the browser window is still focused before opening a new tab.
     let is_target_focused = || {
-        focus::foreground_identity()
-            .is_some_and(|(_, live)| live.id.eq_ignore_ascii_case(&id) && !focus::is_own_window_id(&live.id))
+        focus::foreground_identity().is_some_and(|(_, live)| {
+            live.id.eq_ignore_ascii_case(&id) && !focus::is_own_window_id(&live.id)
+        })
     };
     if !is_target_focused() {
         return Ok(false);
@@ -216,9 +218,10 @@ pub(super) async fn dispatch_url(
     let url = web_url(url)?;
     let url_reuse = url.clone();
     let cancel_reuse = cancel.clone();
-    let reused = tokio::task::spawn_blocking(move || reuse_open_browser_for_url(&url_reuse, &cancel_reuse))
-        .await
-        .map_err(|e| DesktopError::Backend(e.to_string()))?;
+    let reused =
+        tokio::task::spawn_blocking(move || reuse_open_browser_for_url(&url_reuse, &cancel_reuse))
+            .await
+            .map_err(|e| DesktopError::Backend(e.to_string()))?;
     match reused {
         Ok(true) => return Ok(DispatchDisposition::Dispatched),
         Err(DesktopError::Cancelled) => return Err(DesktopError::Cancelled),
@@ -250,7 +253,8 @@ impl Launcher {
     }
 
     pub(super) async fn launch(&self, target: &str) -> Result<(), DesktopError> {
-        self.launch_with_cancel(target, CancellationToken::new()).await
+        self.launch_with_cancel(target, CancellationToken::new())
+            .await
     }
 
     pub(super) async fn launch_with_cancel(
@@ -317,11 +321,7 @@ impl Launcher {
                     }
                 }
             };
-        match shell_worker(cancel, move |ready| {
-            shell_execute(destination, ready)
-        })
-        .await?
-        {
+        match shell_worker(cancel, move |ready| shell_execute(destination, ready)).await? {
             DispatchDisposition::Dispatched => Ok(()),
             _ => Err(DesktopError::Backend(
                 "Windows application launch uncertain".into(),
@@ -403,7 +403,10 @@ fn is_valid_chromium_profile_dir(dir_name: &str) -> bool {
 }
 
 /// Match a browser profile display name (e.g. `"Smart"`) inside a Chromium `Local State` JSON file.
-fn match_profile_in_local_state(local_state_json: &str, wanted_name: &str) -> Option<(String, String)> {
+fn match_profile_in_local_state(
+    local_state_json: &str,
+    wanted_name: &str,
+) -> Option<(String, String)> {
     let wanted = wanted_name.trim().to_ascii_lowercase();
     if wanted.is_empty() {
         return None;
@@ -434,7 +437,11 @@ fn match_profile_in_local_state(local_state_json: &str, wanted_name: &str) -> Op
             || shortcut.eq_ignore_ascii_case(&wanted)
             || dir_name.eq_ignore_ascii_case(&wanted)
         {
-            let shown = if display.is_empty() { dir_name } else { display };
+            let shown = if display.is_empty() {
+                dir_name
+            } else {
+                display
+            };
             return Some((dir_name.clone(), shown.to_string()));
         }
     }
@@ -451,11 +458,27 @@ pub(super) fn launch_browser_profile(raw_target: &str) -> Result<String, Desktop
         .map(PathBuf::from)
         .ok_or_else(|| DesktopError::Unavailable("LOCALAPPDATA unavailable".into()))?;
     let candidates: &[(&str, &str, &str)] = match preferred_browser {
-        Some("edge") => &[("Microsoft Edge", "msedge.exe", r"Microsoft\Edge\User Data\Local State")],
-        Some("chrome") => &[("Google Chrome", "chrome.exe", r"Google\Chrome\User Data\Local State")],
+        Some("edge") => &[(
+            "Microsoft Edge",
+            "msedge.exe",
+            r"Microsoft\Edge\User Data\Local State",
+        )],
+        Some("chrome") => &[(
+            "Google Chrome",
+            "chrome.exe",
+            r"Google\Chrome\User Data\Local State",
+        )],
         _ => &[
-            ("Google Chrome", "chrome.exe", r"Google\Chrome\User Data\Local State"),
-            ("Microsoft Edge", "msedge.exe", r"Microsoft\Edge\User Data\Local State"),
+            (
+                "Google Chrome",
+                "chrome.exe",
+                r"Google\Chrome\User Data\Local State",
+            ),
+            (
+                "Microsoft Edge",
+                "msedge.exe",
+                r"Microsoft\Edge\User Data\Local State",
+            ),
         ],
     };
     let roots: Vec<PathBuf> = [
@@ -475,7 +498,8 @@ pub(super) fn launch_browser_profile(raw_target: &str) -> Result<String, Desktop
         let Ok(raw_state) = std::fs::read_to_string(&state_path) else {
             continue;
         };
-        let Some((dir_name, display_name)) = match_profile_in_local_state(&raw_state, &wanted) else {
+        let Some((dir_name, display_name)) = match_profile_in_local_state(&raw_state, &wanted)
+        else {
             continue;
         };
         if !is_valid_chromium_profile_dir(&dir_name) {
@@ -483,7 +507,11 @@ pub(super) fn launch_browser_profile(raw_target: &str) -> Result<String, Desktop
                 "Rejected invalid {label} profile directory name"
             )));
         }
-        let browser_key = if *exe_name == "chrome.exe" { "chrome" } else { "edge" };
+        let browser_key = if *exe_name == "chrome.exe" {
+            "chrome"
+        } else {
+            "edge"
+        };
         let exe_path = executable(exe_name, &search, app_path)
             .or_else(|| installed_browser(browser_key, roots.clone()))
             .ok_or_else(|| DesktopError::Unavailable(format!("{label} executable not found")))?;
@@ -757,7 +785,10 @@ mod tests {
             "a\nb",
             "Profile:1",
         ] {
-            assert!(!is_valid_chromium_profile_dir(bad), "expected invalid: {bad:?}");
+            assert!(
+                !is_valid_chromium_profile_dir(bad),
+                "expected invalid: {bad:?}"
+            );
         }
         let poisoned = r#"{"profile":{"info_cache":{"--evil":{"name":"Smart"},"Profile 2":{"name":"Smart"}}}}"#;
         assert_eq!(

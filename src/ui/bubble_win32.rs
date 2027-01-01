@@ -2,9 +2,7 @@
 //! ring renderer. Replaces the large 520 px confirm modal for lightweight bubbles
 //! and send/upload/attach/share countdown rings.
 
-use tiny_skia::{
-    Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform,
-};
+use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::desktop::Rect;
 use crate::ui::action_timer::{RING_START_ANGLE_RAD, sweep_angle_rad};
@@ -86,7 +84,13 @@ pub fn render_bubble_rgba(bubble: &Bubble, width: u32, height: u32) -> Option<Pi
         pixmap.height() as f32 - pad * 2.0,
         14.0,
     )?;
-    pixmap.fill_path(&rect_path, &paint, FillRule::Winding, Transform::identity(), None);
+    pixmap.fill_path(
+        &rect_path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
 
     let mut border = Paint {
         anti_alias: true,

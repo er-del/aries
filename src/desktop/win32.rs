@@ -556,12 +556,7 @@ impl Driver for Win32Desktop {
         semantic::uia::invoke_outcome_to_result(client.invoke_at(x, y, process_id).await)
     }
 
-    async fn background_scroll(
-        &self,
-        x: i32,
-        y: i32,
-        delta_y: i32,
-    ) -> Result<bool, DesktopError> {
+    async fn background_scroll(&self, x: i32, y: i32, delta_y: i32) -> Result<bool, DesktopError> {
         let Some(process_id) = self.background_target_process_id(x, y) else {
             return Ok(false);
         };
@@ -571,12 +566,7 @@ impl Driver for Win32Desktop {
         semantic::uia::invoke_outcome_to_result(client.scroll_at(x, y, process_id, delta_y).await)
     }
 
-    async fn background_set_value(
-        &self,
-        x: i32,
-        y: i32,
-        text: &str,
-    ) -> Result<bool, DesktopError> {
+    async fn background_set_value(&self, x: i32, y: i32, text: &str) -> Result<bool, DesktopError> {
         let Some(process_id) = self.background_target_process_id(x, y) else {
             return Ok(false);
         };

@@ -456,12 +456,9 @@ pub(crate) async fn models(
         let origin = url.origin().ascii_serialization();
         match result {
             Ok(()) => report.check(origin, true, DoctorDetailConnected, ""),
-            Err(error) => report.check(
-                origin,
-                false,
-                probe_detail(&error),
-                probe_fix(&url, &error),
-            ),
+            Err(error) => {
+                report.check(origin, false, probe_detail(&error), probe_fix(&url, &error))
+            }
         }
     }
     Ok(())
@@ -538,8 +535,7 @@ pub async fn run(
     let path = aries::config::default_config_dir()
         .ok_or("Home directory unavailable")?
         .join("env");
-    let all_routes =
-        all_routes || std::env::var("ARIES_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
+    let all_routes = all_routes || std::env::var("ARIES_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
     let store = aries::config::LayeredCredentialsStore::new(
         aries::config::CredManStore::default(),
         EnvFileStore::new(path),
@@ -648,20 +644,32 @@ mod tests {
     #[test]
     fn probe_fix_distinguishes_local_remote_and_auth_failures() {
         let local_url = Url::parse("http://127.0.0.1:11434/api/tags").unwrap();
-        let remote_url = Url::parse("https://generativelanguage.googleapis.com/v1beta/models").unwrap();
+        let remote_url =
+            Url::parse("https://generativelanguage.googleapis.com/v1beta/models").unwrap();
         let local_fix = super::probe_fix(&local_url, &super::ProbeFailure::Tcp);
-        assert!(local_fix.contains("Ollama") && local_fix.contains("LM Studio"), "{local_fix}");
+        assert!(
+            local_fix.contains("Ollama") && local_fix.contains("LM Studio"),
+            "{local_fix}"
+        );
         let auth_fix = super::probe_fix(&remote_url, &super::ProbeFailure::Status(401));
         assert!(auth_fix.contains("Credential Manager"), "{auth_fix}");
         let dns_fix = super::probe_fix(&remote_url, &super::ProbeFailure::Dns);
-        assert!(dns_fix.contains("resolve") && dns_fix.contains("internet"), "{dns_fix}");
+        assert!(
+            dns_fix.contains("resolve") && dns_fix.contains("internet"),
+            "{dns_fix}"
+        );
     }
 
     #[test]
     fn desktop_error_fix_explains_elevated_or_uac_blocking() {
         let fix = super::desktop_error_fix("SendInput (0/1): Access is denied. (os error 5)");
-        assert!(fix.contains("administrator") && fix.contains("UAC"), "{fix}");
-        assert_eq!(super::desktop_error_fix("unrelated error"), super::DISPLAY_FIX);
+        assert!(
+            fix.contains("administrator") && fix.contains("UAC"),
+            "{fix}"
+        );
+        assert_eq!(
+            super::desktop_error_fix("unrelated error"),
+            super::DISPLAY_FIX
+        );
     }
-
 }

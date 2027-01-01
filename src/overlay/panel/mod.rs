@@ -348,14 +348,7 @@ mod tests {
         let view = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
         assert!(model.replay_action().is_none());
         assert!(view.targets().all(|(_, t)| t != &Action(replay.clone())));
-        for cmd in [
-            Resume,
-            ToggleMute,
-            Stop,
-            ResetSession,
-            OpenConsole,
-            Quit,
-        ] {
+        for cmd in [Resume, ToggleMute, Stop, ResetSession, OpenConsole, Quit] {
             assert_eq!(
                 activate(&mut Popover::default(), &view, Action(cmd.clone())),
                 Some(cmd)

@@ -569,4 +569,3 @@ fn memory_reload_and_both_non_reset_flush_forms_keep_late_commits_once() {
         assert_eq!(next.live.objective.as_deref(), Some("committed text"));
     }
 }
-

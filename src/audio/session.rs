@@ -189,11 +189,7 @@ impl VoiceSessionMachine {
         self.handle_at(event, Instant::now())
     }
 
-    pub fn handle_at(
-        &mut self,
-        event: VoiceSessionEvent,
-        now: Instant,
-    ) -> Vec<VoiceSessionEffect> {
+    pub fn handle_at(&mut self, event: VoiceSessionEvent, now: Instant) -> Vec<VoiceSessionEffect> {
         let mut effects = Vec::new();
         match event {
             VoiceSessionEvent::StartListening => {
@@ -269,7 +265,11 @@ impl VoiceSessionMachine {
                         VoiceSessionState::Speaking => VoiceStage::Playback,
                         VoiceSessionState::Idle => return effects,
                     };
-                    let message = format!("{} stage timed out after {}s", stage.as_str(), limit.as_secs());
+                    let message = format!(
+                        "{} stage timed out after {}s",
+                        stage.as_str(),
+                        limit.as_secs()
+                    );
                     self.abort_to_idle(&mut effects, now);
                     self.last_error = Some((stage, message.clone()));
                     log_voice_stage(stage, self.state, &message);
@@ -310,7 +310,10 @@ mod tests {
         assert_eq!(fx, vec![VoiceSessionEffect::StopCapture]);
         assert_eq!(m.state(), VoiceSessionState::Transcribing);
 
-        let fx = m.handle_at(VoiceSessionEvent::TranscriptReady, t0 + Duration::from_secs(2));
+        let fx = m.handle_at(
+            VoiceSessionEvent::TranscriptReady,
+            t0 + Duration::from_secs(2),
+        );
         assert!(fx.is_empty());
         assert_eq!(m.state(), VoiceSessionState::Thinking);
 
@@ -321,7 +324,10 @@ mod tests {
         assert!(fx.is_empty());
         assert_eq!(m.state(), VoiceSessionState::Speaking);
 
-        let fx = m.handle_at(VoiceSessionEvent::PlaybackFinished, t0 + Duration::from_secs(4));
+        let fx = m.handle_at(
+            VoiceSessionEvent::PlaybackFinished,
+            t0 + Duration::from_secs(4),
+        );
         assert!(fx.is_empty());
         assert_eq!(m.state(), VoiceSessionState::Idle);
     }
@@ -370,7 +376,10 @@ mod tests {
             }
         ));
 
-        m.handle_at(VoiceSessionEvent::StartListening, t0 + Duration::from_secs(4));
+        m.handle_at(
+            VoiceSessionEvent::StartListening,
+            t0 + Duration::from_secs(4),
+        );
         let fx = m.handle_at(
             VoiceSessionEvent::Error {
                 stage: VoiceStage::Mic,

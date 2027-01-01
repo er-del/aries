@@ -14,10 +14,10 @@ use std::{
     time::Duration,
 };
 
+use crate::control::AskAction;
 use futures::{future::BoxFuture, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use crate::control::AskAction;
 
 use super::{
     HudContext, HudCue, Overlay, OverlayError, OverlayEvent, PresentationSlot, ReviewActivation,
@@ -117,9 +117,7 @@ fn is_sensitive_action_summary(summary: &str) -> bool {
 
 #[cfg(windows)]
 mod win_pipe {
-    use std::{
-        ffi::c_void, io, os::windows::io::AsRawHandle, path::Path, ptr::null_mut,
-    };
+    use std::{ffi::c_void, io, os::windows::io::AsRawHandle, path::Path, ptr::null_mut};
 
     use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{HANDLE, LocalFree};
@@ -589,9 +587,7 @@ impl Overlay for McpConfirmOverlay {
         card: TrustedPresentation,
     ) -> BoxFuture<'_, Result<(), OverlayError>> {
         let TrustedPresentation::DesktopReview {
-            prompt,
-            ask_action,
-            ..
+            prompt, ask_action, ..
         } = &card;
         let review_id = prompt.review_id;
         let presentation_id = prompt.presentation_id;
@@ -830,7 +826,11 @@ mod tests {
 
         let exact = [b'b'; 32];
         assert_eq!(
-            read_bounded_line(&exact[..], 32).await.unwrap().unwrap().len(),
+            read_bounded_line(&exact[..], 32)
+                .await
+                .unwrap()
+                .unwrap()
+                .len(),
             32
         );
     }

@@ -43,7 +43,8 @@ impl UiHeartbeat {
         });
         let worker_state = Arc::clone(&state);
         let threshold_ms = stall_threshold.as_millis().max(10) as u64;
-        let poll_interval = (stall_threshold / 2).clamp(Duration::from_millis(5), Duration::from_millis(250));
+        let poll_interval =
+            (stall_threshold / 2).clamp(Duration::from_millis(5), Duration::from_millis(250));
 
         let worker = thread::Builder::new()
             .name("aries-ui-heartbeat".into())
@@ -59,7 +60,10 @@ impl UiHeartbeat {
                     let gap = now.saturating_sub(last);
                     if gap >= threshold_ms && logged_for_beat != Some(last) {
                         logged_for_beat = Some(last);
-                        let label = *worker_state.last_label.lock().unwrap_or_else(|e| e.into_inner());
+                        let label = *worker_state
+                            .last_label
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let waiting = worker_state
                             .waiting
                             .lock()
@@ -76,7 +80,11 @@ impl UiHeartbeat {
 
     pub fn beat(&self, label: &'static str) {
         let now = self.state.now_ms();
-        *self.state.last_label.lock().unwrap_or_else(|e| e.into_inner()) = label;
+        *self
+            .state
+            .last_label
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = label;
         self.state.last_beat_ms.store(now, Ordering::Relaxed);
     }
 

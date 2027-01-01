@@ -3,16 +3,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{CommandFactory, Parser};
 use aries::cli::{StartupCode, StartupFailure, StartupStage};
 use aries::{
     audio, bench,
     cli::{
         Cli, Command, DaemonCommand, DaemonProcess, ExitStatusCode, KeysCommand, bare_command,
-        dispatch_config,
-        dispatch_management, dispatch_provider,
-        dispatch_session, ipc_output, machine_error,
-        print_result_localized,
+        dispatch_config, dispatch_management, dispatch_provider, dispatch_session, ipc_output,
+        machine_error, print_result_localized,
     },
     config::{AppConfig, CredentialsStore, EnvFileStore, MemoryStore, default_config_dir},
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, ExecutionMode},
@@ -32,6 +29,7 @@ use aries::{
     overlay::{self, Overlay},
     telemetry::JsonlLedger,
 };
+use clap::{CommandFactory, Parser};
 
 mod doctor;
 #[cfg(target_os = "linux")]
@@ -228,11 +226,7 @@ fn bind_runtime(
         BrainPlan::Disabled => ("disabled", "unknown", None),
     };
     let runtime = ControlRuntime {
-        voice_output: aries::models::voice_output::build(
-            &app.voice_output,
-            None,
-            meter.clone(),
-        )?,
+        voice_output: aries::models::voice_output::build(&app.voice_output, None, meter.clone())?,
         pricing: Some(Arc::new(move |usage| {
             tariff.map(|rate| rate.quote_micro_usd(&usage))
         })),
@@ -288,12 +282,8 @@ async fn launch(
             .create(true)
             .truncate(false)
             .open(dir.join("surface.lock"))?;
-        aries::surface::external::AdapterDesktop::launch(
-            &settings,
-            app.control.max_hold_ms,
-            target,
-        )
-        .await?
+        aries::surface::external::AdapterDesktop::launch(&settings, app.control.max_hold_ms, target)
+            .await?
     } else {
         #[cfg(target_os = "linux")]
         let native = if resident {
@@ -336,14 +326,16 @@ async fn launch(
     };
     let bridge_overlay = aries::overlay::bridge::is_ui_bridge_enabled()
         .then(|| Arc::new(aries::overlay::bridge::BridgeOverlay::new()));
-    let use_cli_cursor = cfg!(windows)
-        && bridge_overlay.is_none()
-        && matches!(command, Command::Run { .. });
+    let use_cli_cursor =
+        cfg!(windows) && bridge_overlay.is_none() && matches!(command, Command::Run { .. });
     let use_mcp_confirm = cfg!(windows)
         && bridge_overlay.is_none()
         && matches!(
             command,
-            Command::Mcp { headless: false, .. } | Command::Daemon(DaemonCommand::Run)
+            Command::Mcp {
+                headless: false,
+                ..
+            } | Command::Daemon(DaemonCommand::Run)
         );
     let overlay: Arc<dyn Overlay> = if let Some(b) = bridge_overlay.clone() {
         b as Arc<dyn Overlay>
@@ -840,8 +832,7 @@ enum Plan {
 }
 
 #[cfg(target_os = "linux")]
-const HOW_TO_CHOOSE: &str =
-    "Choose with --session wayland or --session x11, or set ARIES_SESSION.";
+const HOW_TO_CHOOSE: &str = "Choose with --session wayland or --session x11, or set ARIES_SESSION.";
 
 /// `optional_display`: the command is useful without a desktop (`mcp`,
 /// `run --headless`). `explicit`: the user named the session with `--session`
@@ -1060,7 +1051,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                 ModeCommand::Status => {
                     let mode = permission::load_authorized_mode();
                     if cli.json {
-                        println!("{}", serde_json::json!({ "permission_mode": mode.as_str() }));
+                        println!(
+                            "{}",
+                            serde_json::json!({ "permission_mode": mode.as_str() })
+                        );
                     } else {
                         println!("{}", mode.as_str());
                     }
@@ -1077,7 +1071,10 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
                 ModeCommand::Full => {
                     let msg = "Full mode can only be enabled from the Aries main window (Settings -> Permission mode).";
                     if cli.json {
-                        println!("{}", serde_json::json!({ "permission_mode": permission::load_authorized_mode().as_str(), "error": msg }));
+                        println!(
+                            "{}",
+                            serde_json::json!({ "permission_mode": permission::load_authorized_mode().as_str(), "error": msg })
+                        );
                     } else {
                         eprintln!("{msg}");
                     }
@@ -1157,8 +1154,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
             return Ok(());
         }
         Some(
-            Command::Daemon(DaemonCommand::Status | DaemonCommand::Stop)
-            | Command::Session(_),
+            Command::Daemon(DaemonCommand::Status | DaemonCommand::Stop) | Command::Session(_),
         ) => {
             let ipc = LocalIpcClient::connect_default();
             let result = match cli.command.take() {
@@ -1207,8 +1203,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         let process = LocalDaemonProcess::from_cli(&cli, app.clone(), config_path);
         let hud_locale = process.hud.locale;
         if matches!(cli.command, Some(Command::Daemon(DaemonCommand::Run))) {
-            let _daemon_cursor =
-                cfg!(windows).then(aries::ui::cursor_win32::spawn_cursor_overlay);
+            let _daemon_cursor = cfg!(windows).then(aries::ui::cursor_win32::spawn_cursor_overlay);
             match process.run_until_signal(bootstrap).await {
                 Ok(Some(code)) => {
                     return Err(Box::new(ExitCodeError {
@@ -1508,17 +1503,13 @@ async fn launch_ui_runtime(
             }
             ui_app.control = app.control.clone();
             ui_app.privacy = app.privacy.clone();
-            if let Err(err) =
-                aries::models::routing::preflight_speech_endpoint(&ui_app).await
-            {
+            if let Err(err) = aries::models::routing::preflight_speech_endpoint(&ui_app).await {
                 tracing::warn!(target: "aries::cli", error = %err, "ui_speech_preflight_failed");
                 startup_voice_notice = Some(err.to_string());
                 ui_app.routing.speech = "disabled".into();
             } else {
-                startup_voice_notice = aries::ui::app::speech_route_notice(
-                    &ui_app,
-                    saved_prefs.voice_stays_local,
-                );
+                startup_voice_notice =
+                    aries::ui::app::speech_route_notice(&ui_app, saved_prefs.voice_stays_local);
             }
             match bind_runtime(&ui_app, &store, ledger.clone()) {
                 Ok(bound) => {
@@ -1680,10 +1671,7 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
                 s.into_owned()
             }
         };
-        let mut command = vec![
-            PathBuf::from(exe_display),
-            PathBuf::from("mcp"),
-        ];
+        let mut command = vec![PathBuf::from(exe_display), PathBuf::from("mcp")];
         if headless {
             command.push(PathBuf::from("--headless"));
         }

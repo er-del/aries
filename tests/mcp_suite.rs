@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     config::AppConfig,
     control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
@@ -20,6 +19,7 @@ use aries::{
     telemetry::JsonlLedger,
     ui_copy::{ERR_MCP_BLOCKED, ERR_REVIEW_UNAVAILABLE},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use support::*;
 
@@ -1442,7 +1442,10 @@ async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_
         pressed: true,
     });
     assert_blocked(&attached(&control, resume).await, "terminated");
-    assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
     assert!(io.applied.lock().unwrap().is_empty());
     assert_eq!(control.status().await.unwrap().grant_owner, None);
 }
@@ -1758,7 +1761,10 @@ async fn remote_resume_cannot_clear_physical_pause_or_stop() {
     assert_eq!(replies.len(), 8);
     assert_blocked(&replies[0], "terminated");
     assert_blocked(&replies[1], "terminated");
-    assert_eq!(replies[2]["result"]["structuredContent"]["state"], "terminated");
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["state"],
+        "terminated"
+    );
     assert_eq!(
         replies[3]["result"]["structuredContent"]["state"],
         "terminated"

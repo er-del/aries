@@ -132,14 +132,17 @@ pub(in crate::models) fn request_with_policy(
         || (reasoning_policy::thinks_by_itself(&model_id) && !acts_at_once)
         || reasoning_policy::effort_allows_thinking(effort);
     let max_tokens = reasoning_policy::anthropic_max_tokens(effort, thinking_possible);
-    let max_tokens =
-        effective_budget.map_or(max_tokens, |budget| max_tokens.max(budget.saturating_add(4096)));
+    let max_tokens = effective_budget.map_or(max_tokens, |budget| {
+        max_tokens.max(budget.saturating_add(4096))
+    });
     body["max_tokens"] = json!(max_tokens);
     if let Some(budget) = effective_budget {
         body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
     }
     attach_tools(&mut body, declarations, breakpoint);
-    if body["tools"].as_array().is_some_and(|tools| !tools.is_empty())
+    if body["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
         && body.get("tool_choice").is_none()
         && reasoning_policy::should_use_auto_tool_choice(
             &model_id,
@@ -435,16 +438,16 @@ fn request_with_policy_suppresses_thinking_on_plain_early_turn() {
     let req = request_with_policy(&transport, body, tools, Some(1024), true, &policy)
         .build()
         .unwrap();
-    assert_eq!(req.headers().get("anthropic-version").unwrap(), "2023-06-01");
+    assert_eq!(
+        req.headers().get("anthropic-version").unwrap(),
+        "2023-06-01"
+    );
     assert!(req.headers().get("anthropic-beta").is_none());
     let payload: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
     assert_eq!(payload["max_tokens"], 4096);
     assert!(payload.get("thinking").is_none());
     assert!(payload.get("tool_choice").is_none());
-    assert_eq!(
-        payload["tools"][0]["cache_control"]["type"],
-        "ephemeral"
-    );
+    assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
 }
 
 #[test]

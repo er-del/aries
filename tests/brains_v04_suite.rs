@@ -3,7 +3,6 @@ pub mod fixture;
 #[path = "control_support.rs"]
 pub mod support;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     config::{AppConfig, EnvFileStore},
     control::{Action, Envelope, ResultMsg, SessionState, Update},
@@ -11,6 +10,7 @@ use aries::{
         BrainEvent, BrainInput, ModelCapabilities, TurnAuthority, routing::build_models_for_app,
     },
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt, TryStreamExt, stream};
 use image::{GenericImageView, RgbaImage};
 use serde_json::{Value, json};

@@ -28,7 +28,9 @@ mod win32_impl {
         time::Instant,
     };
 
-    use cosmic_text::{Align, Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight};
+    use cosmic_text::{
+        Align, Attrs, Buffer, Color, FontSystem, Metrics, Shaping, SwashCache, Weight,
+    };
     use tiny_skia::{
         FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
         Pixmap, Point, RadialGradient, SpreadMode, Stroke, Transform,
@@ -40,8 +42,8 @@ mod win32_impl {
         },
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-            GetDC, HDC, HGDIOBJ, ReleaseDC, SelectObject,
+            CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
+            HDC, HGDIOBJ, ReleaseDC, SelectObject,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
@@ -61,10 +63,27 @@ mod win32_impl {
     };
 
     const CLASS_NAME: &[u16] = &[
-        b'A' as u16, b'r' as u16, b'i' as u16, b'e' as u16, b's' as u16, b'.' as u16,
-        b'C' as u16, b'o' as u16, b'm' as u16, b'm' as u16, b'a' as u16, b'n' as u16,
-        b'd' as u16, b'S' as u16, b'u' as u16, b'r' as u16, b'f' as u16, b'a' as u16,
-        b'c' as u16, b'e' as u16, 0,
+        b'A' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'.' as u16,
+        b'C' as u16,
+        b'o' as u16,
+        b'm' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        b'S' as u16,
+        b'u' as u16,
+        b'r' as u16,
+        b'f' as u16,
+        b'a' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        0,
     ];
     const WM_APP_CMD: u32 = WM_APP + 41;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -331,7 +350,8 @@ mod win32_impl {
                     ..Default::default()
                 };
                 let mut bits: *mut c_void = null_mut();
-                let dib = CreateDIBSection(screen_dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                let dib =
+                    CreateDIBSection(screen_dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
                 if dib.is_null() || bits.is_null() {
                     DeleteDC(mem_dc);
                     ReleaseDC(null_mut(), screen_dc);
@@ -759,7 +779,9 @@ mod win32_impl {
         dst[idx] = (sr + dst[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
         dst[idx + 1] = (sg + dst[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
         dst[idx + 2] = (sb + dst[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
-        dst[idx + 3] = (a as f32 + dst[idx + 3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        dst[idx + 3] = (a as f32 + dst[idx + 3] as f32 * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -940,7 +962,14 @@ mod win32_impl {
         }
     }
 
-    fn draw_icon_theme(pix: &mut Pixmap, cx: f32, cy: f32, s: f32, dark: bool, col: tiny_skia::Color) {
+    fn draw_icon_theme(
+        pix: &mut Pixmap,
+        cx: f32,
+        cy: f32,
+        s: f32,
+        dark: bool,
+        col: tiny_skia::Color,
+    ) {
         let mut paint = Paint::default();
         paint.set_color(col);
         paint.anti_alias = true;
@@ -957,7 +986,13 @@ mod win32_impl {
                 let mut cp_paint = Paint::default();
                 cp_paint.set_color(rgba(0x16, 0x22, 0x35, 0xff));
                 cp_paint.anti_alias = true;
-                pix.fill_path(&cp, &cp_paint, FillRule::Winding, Transform::identity(), None);
+                pix.fill_path(
+                    &cp,
+                    &cp_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
             }
         } else {
             // Minimal sun disk + 4 rays
@@ -1039,7 +1074,15 @@ mod win32_impl {
         }
         // Stem + base
         stroke_line(pix, cx, cy + 2.8 * s, cx, cy + 5.6 * s, 1.3 * s, col);
-        stroke_line(pix, cx - 2.6 * s, cy + 5.6 * s, cx + 2.6 * s, cy + 5.6 * s, 1.3 * s, col);
+        stroke_line(
+            pix,
+            cx - 2.6 * s,
+            cy + 5.6 * s,
+            cx + 2.6 * s,
+            cy + 5.6 * s,
+            1.3 * s,
+            col,
+        );
     }
 
     fn draw_dot(pix: &mut Pixmap, cx: f32, cy: f32, r: f32, col: tiny_skia::Color) {
@@ -1157,8 +1200,7 @@ mod win32_impl {
             let raw = match mic_state {
                 MicState::Listening => {
                     let floor = if animate {
-                        0.08 + 0.07
-                            * (0.5 + 0.5 * (elapsed_s * 2.8 + i as f32 * 0.42).sin())
+                        0.08 + 0.07 * (0.5 + 0.5 * (elapsed_s * 2.8 + i as f32 * 0.42).sin())
                     } else {
                         0.10
                     };
@@ -1539,11 +1581,22 @@ mod win32_impl {
         };
 
         // 1. Spatial corona halo (strictly within PAD margin so zero clipping)
-        let aura_r = r + (if hovered { 11.5 } else if listening { 11.0 + 1.8 * pulse } else { 8.5 + 1.0 * pulse }) * s;
+        let aura_r = r
+            + (if hovered {
+                11.5
+            } else if listening {
+                11.0 + 1.8 * pulse
+            } else {
+                8.5 + 1.0 * pulse
+            }) * s;
         let aura_a = if hovered {
             if dark { 96u8 } else { 68u8 }
         } else if listening {
-            if dark { (92.0 + 28.0 * pulse) as u8 } else { 72u8 }
+            if dark {
+                (92.0 + 28.0 * pulse) as u8
+            } else {
+                72u8
+            }
         } else if thinking || show_ring || full_mode {
             if dark { 86u8 } else { 58u8 }
         } else if dark {
@@ -1615,7 +1668,14 @@ mod win32_impl {
             Point::from_xy(cx, cy),
             r * 1.04,
             vec![
-                GradientStop::new(0.0, if hovered { rgba(0x16, 0x2c, 0x5c, 0xf2) } else { rgba(0x0e, 0x1e, 0x42, 0xf0) }),
+                GradientStop::new(
+                    0.0,
+                    if hovered {
+                        rgba(0x16, 0x2c, 0x5c, 0xf2)
+                    } else {
+                        rgba(0x0e, 0x1e, 0x42, 0xf0)
+                    },
+                ),
                 GradientStop::new(0.55, rgba(0x05, 0x0c, 0x1f, 0xf5)),
                 GradientStop::new(1.0, rgba(0x02, 0x04, 0x0c, 0xfa)),
             ],
@@ -1627,11 +1687,23 @@ mod win32_impl {
                 anti_alias: true,
                 ..Default::default()
             };
-            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+            pix.fill_path(
+                &sphere,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
         // 4. Drifting translucent nebula wisps inside the glass body (cyan & violet)
-        let neb_speed = if thinking { 1.1 } else if listening { 0.85 } else { 0.30 };
+        let neb_speed = if thinking {
+            1.1
+        } else if listening {
+            0.85
+        } else {
+            0.30
+        };
         let nx1 = cx + r * 0.28 * (orb_time * neb_speed).cos();
         let ny1 = cy - r * 0.22 * (orb_time * neb_speed * 0.8).sin();
         if let Some(shader) = RadialGradient::new(
@@ -1646,8 +1718,18 @@ mod win32_impl {
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let paint = Paint { shader, anti_alias: true, ..Default::default() };
-            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(
+                &sphere,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
         let nx2 = cx - r * 0.28 * (orb_time * neb_speed * 0.9 + 1.9).cos();
         let ny2 = cy + r * 0.26 * (orb_time * neb_speed * 0.7 + 1.2).sin();
@@ -1663,8 +1745,18 @@ mod win32_impl {
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let paint = Paint { shader, anti_alias: true, ..Default::default() };
-            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(
+                &sphere,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
         // 5. Soft central backlight so the official Aries emblem floats inside the glass
@@ -1680,8 +1772,18 @@ mod win32_impl {
             SpreadMode::Pad,
             Transform::identity(),
         ) {
-            let paint = Paint { shader, anti_alias: true, ..Default::default() };
-            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            pix.fill_path(
+                &sphere,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
         // 6. 3D-projected Aries constellation stars & motion trails (exact geometry from reference HTML)
@@ -1694,15 +1796,15 @@ mod win32_impl {
         ];
         // Sculptural Aries twin horns + zenith beacon + nadir cradle (x, y, z, size, color_idx)
         const ARIES_NODES: [(f32, f32, f32, f32, usize); 16] = [
-            (0.00, -0.58, 0.06, 1.20, 1),   // Nadir Star
-            (0.00, -0.34, 0.12, 1.25, 2),   // Lower Core Anchor
-            (0.00, 0.54, -0.06, 1.48, 0),   // Zenith Apex
-            (0.22, 0.46, 0.16, 1.42, 0),    // Sheratan
-            (0.44, 0.42, 0.12, 1.32, 2),    // Mesarthim
-            (0.60, 0.24, -0.04, 1.25, 1),   // 41 Ari
-            (0.62, -0.02, -0.18, 1.18, 3),  // Botein (violet)
-            (0.46, -0.24, -0.22, 1.05, 2),  // Right Curl Tip
-            (-0.22, 0.46, 0.04, 1.40, 0),   // Left Crown
+            (0.00, -0.58, 0.06, 1.20, 1),  // Nadir Star
+            (0.00, -0.34, 0.12, 1.25, 2),  // Lower Core Anchor
+            (0.00, 0.54, -0.06, 1.48, 0),  // Zenith Apex
+            (0.22, 0.46, 0.16, 1.42, 0),   // Sheratan
+            (0.44, 0.42, 0.12, 1.32, 2),   // Mesarthim
+            (0.60, 0.24, -0.04, 1.25, 1),  // 41 Ari
+            (0.62, -0.02, -0.18, 1.18, 3), // Botein (violet)
+            (0.46, -0.24, -0.22, 1.05, 2), // Right Curl Tip
+            (-0.22, 0.46, 0.04, 1.40, 0),  // Left Crown
             (-0.44, 0.42, -0.08, 1.30, 2),
             (-0.60, 0.24, -0.16, 1.20, 1),
             (-0.62, -0.02, -0.04, 1.16, 3),
@@ -1729,7 +1831,13 @@ mod win32_impl {
             (-0.10, -0.74, -0.24, 0.56, 3),
         ];
 
-        let rot_speed = if thinking { 1.45 } else if listening { 1.15 } else { 0.38 };
+        let rot_speed = if thinking {
+            1.45
+        } else if listening {
+            1.15
+        } else {
+            0.38
+        };
         let breathe = if listening {
             1.0 + 0.07 * (orb_time * 5.2).sin()
         } else {
@@ -1750,7 +1858,12 @@ mod win32_impl {
             let fz = y * sp + rz * cp;
             let persp = 2.6 / (2.6 - fz);
             let scale_r = r * 0.90 * breathe;
-            (cx + rx * persp * scale_r, cy - ry * persp * scale_r, fz, persp)
+            (
+                cx + rx * persp * scale_r,
+                cy - ry * persp * scale_r,
+                fz,
+                persp,
+            )
         };
 
         // Draw deep dust field first (subtle background depth)
@@ -1763,7 +1876,13 @@ mod win32_impl {
             let depth = ((fz + 0.9) * 0.55).clamp(0.25, 1.0);
             let col = STAR_PAL[cidx];
             let alpha = (depth * twinkle * 150.0) as u8;
-            draw_dot(pix, sx, sy, (sz * persp * 0.85 * s).max(0.45), rgba(col.0, col.1, col.2, alpha));
+            draw_dot(
+                pix,
+                sx,
+                sy,
+                (sz * persp * 0.85 * s).max(0.45),
+                rgba(col.0, col.1, col.2, alpha),
+            );
         }
 
         struct ProjectedStar {
@@ -1811,7 +1930,13 @@ mod win32_impl {
                 let (tx, ty, _, _) = project(bx0, by0, bz0, orb_time - dt);
                 if (tx - cx).hypot(ty - cy) <= r * 0.88 {
                     let ta = ((1.0 - k * 0.36) * 58.0) as u8;
-                    draw_dot(pix, tx, ty, (0.55 * s).max(0.35), rgba(col.0, col.1, col.2, ta));
+                    draw_dot(
+                        pix,
+                        tx,
+                        ty,
+                        (0.55 * s).max(0.35),
+                        rgba(col.0, col.1, col.2, ta),
+                    );
                 }
             }
             let twinkle = 0.72 + 0.28 * (orb_time * (1.3 + i as f32 * 0.19) + i as f32 * 1.7).sin();
@@ -1842,8 +1967,24 @@ mod win32_impl {
             if depth > 0.72 && sz >= 1.25 {
                 let arm = core_r * 2.4;
                 let ga = (depth * twinkle * 115.0) as u8;
-                stroke_line(pix, sx - arm, sy, sx + arm, sy, 0.45 * s, rgba(245, 252, 255, ga));
-                stroke_line(pix, sx, sy - arm, sx, sy + arm, 0.45 * s, rgba(245, 252, 255, ga));
+                stroke_line(
+                    pix,
+                    sx - arm,
+                    sy,
+                    sx + arm,
+                    sy,
+                    0.45 * s,
+                    rgba(245, 252, 255, ga),
+                );
+                stroke_line(
+                    pix,
+                    sx,
+                    sy - arm,
+                    sx,
+                    sy + arm,
+                    0.45 * s,
+                    rgba(245, 252, 255, ga),
+                );
             }
         }
 
@@ -1890,16 +2031,19 @@ mod win32_impl {
                 anti_alias: true,
                 ..Default::default()
             };
-            pix.fill_path(&sphere, &paint, FillRule::Winding, Transform::identity(), None);
+            pix.fill_path(
+                &sphere,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
         // 9. Upper-left liquid-glass crescent specular highlight (true oval strictly inside rim)
-        if let Some(oval_rect) = tiny_skia::Rect::from_xywh(
-            cx - r * 0.56,
-            cy - r * 0.78,
-            r * 1.12,
-            r * 0.46,
-        ) && let Some(sheen_p) = PathBuilder::from_oval(oval_rect)
+        if let Some(oval_rect) =
+            tiny_skia::Rect::from_xywh(cx - r * 0.56, cy - r * 0.78, r * 1.12, r * 0.46)
+            && let Some(sheen_p) = PathBuilder::from_oval(oval_rect)
             && let Some(shader) = LinearGradient::new(
                 Point::from_xy(cx, cy - r * 0.80),
                 Point::from_xy(cx, cy - r * 0.28),
@@ -1917,7 +2061,13 @@ mod win32_impl {
                 anti_alias: true,
                 ..Default::default()
             };
-            pix.fill_path(&sheen_p, &paint, FillRule::Winding, Transform::identity(), None);
+            pix.fill_path(
+                &sheen_p,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
         // 10. Crisp sapphire Fresnel outer rim + hairline inner micro-ring
@@ -1939,7 +2089,11 @@ mod win32_impl {
                 &rp,
                 &p,
                 &Stroke {
-                    width: if show_ring || full_mode || listening { 1.45 * s } else { 1.0 * s },
+                    width: if show_ring || full_mode || listening {
+                        1.45 * s
+                    } else {
+                        1.0 * s
+                    },
                     ..Default::default()
                 },
                 Transform::identity(),
@@ -1998,16 +2152,33 @@ mod win32_impl {
             (3.5 * s, 2.5 * s, if dark { 58.0 } else { 16.0 }),
             (1.0 * s, 1.8 * s, if dark { 95.0 } else { 24.0 }),
         ] {
-            if let Some(sp) = rounded_path(x - pad, y - pad + dy, w + pad * 2.0, h + pad * 2.0, radius + pad) {
+            if let Some(sp) = rounded_path(
+                x - pad,
+                y - pad + dy,
+                w + pad * 2.0,
+                h + pad * 2.0,
+                radius + pad,
+            ) {
                 let mut p = Paint::default();
-                p.set_color(rgba(0x00, 0x00, 0x00, (alpha_val * shadow_boost).min(170.0) as u8));
+                p.set_color(rgba(
+                    0x00,
+                    0x00,
+                    0x00,
+                    (alpha_val * shadow_boost).min(170.0) as u8,
+                ));
                 p.anti_alias = true;
                 pix.fill_path(&sp, &p, FillRule::Winding, Transform::identity(), None);
             }
         }
         // Only show a faint semantic rim glow in Full mode / alert states
         if full_mode
-            && let Some(gp) = rounded_path(x - 3.0 * s, y - 3.0 * s, w + 6.0 * s, h + 6.0 * s, radius + 3.0 * s)
+            && let Some(gp) = rounded_path(
+                x - 3.0 * s,
+                y - 3.0 * s,
+                w + 6.0 * s,
+                h + 6.0 * s,
+                radius + 3.0 * s,
+            )
         {
             let mut p = Paint::default();
             p.set_color(rgba(glow.0, glow.1, glow.2, 58));
@@ -2106,7 +2277,8 @@ mod win32_impl {
         };
         let btn_h = 34.0 * s;
         let foot_h = 18.0 * s;
-        let card_h = pad_y + title_h + 4.0 * s + reason_h + 10.0 * s + btn_h + 8.0 * s + foot_h + 8.0 * s;
+        let card_h =
+            pad_y + title_h + 4.0 * s + reason_h + 10.0 * s + btn_h + 8.0 * s + foot_h + 8.0 * s;
 
         let cx = (anchor_x + (anchor_w - card_w) * 0.5)
             .clamp(8.0 * s, (canvas_w - card_w - 8.0 * s).max(8.0 * s));
@@ -2530,7 +2702,12 @@ mod win32_impl {
         let active_or_alert = inp.full_mode || inp.state != SurfaceState::Idle;
 
         if is_orb_like {
-            hits.hit_orb = Some(BoxF { x: bx, y: by, w: bw, h: bh });
+            hits.hit_orb = Some(BoxF {
+                x: bx,
+                y: by,
+                w: bw,
+                h: bh,
+            });
             draw_orb_sphere(
                 pix,
                 bx,
@@ -2549,13 +2726,7 @@ mod win32_impl {
             );
             // Official Aries emblem suspended cleanly inside the glass & constellation ring
             let ls = 19.5 * s;
-            draw_aries_logo_transparent(
-                pix,
-                bx + (bw - ls) * 0.5,
-                by + (bh - ls) * 0.5,
-                ls,
-                false,
-            );
+            draw_aries_logo_transparent(pix, bx + (bw - ls) * 0.5, by + (bh - ls) * 0.5, ls, false);
             // Clickable mic state badge on Orb (grey Off, blue Listening, violet Thinking, amber Asking, green Done).
             let msz = 18.0 * s;
             let mx = bx + bw - msz * 0.72;
@@ -2572,7 +2743,13 @@ mod win32_impl {
                     rgba(0xf7, 0xfa, 0xff, 0xff)
                 },
             );
-            draw_dot(pix, mx + msz * 0.5, my + msz * 0.5, msz * 0.5, rgba(mr, mg, mb, 0xff));
+            draw_dot(
+                pix,
+                mx + msz * 0.5,
+                my + msz * 0.5,
+                msz * 0.5,
+                rgba(mr, mg, mb, 0xff),
+            );
             draw_icon_mic(
                 pix,
                 mx + msz * 0.5,
@@ -2580,7 +2757,12 @@ mod win32_impl {
                 s * 0.72,
                 rgba(0xff, 0xff, 0xff, 0xff),
             );
-            hits.hit_orb_mic = Some(BoxF { x: mx, y: my, w: msz, h: msz });
+            hits.hit_orb_mic = Some(BoxF {
+                x: mx,
+                y: my,
+                w: msz,
+                h: msz,
+            });
             if let Some(conf) = inp.confirm {
                 draw_confirm_card(
                     pix,
@@ -2633,7 +2815,8 @@ mod win32_impl {
             rgba(accent.0, accent.1, accent.2, 0xc8)
         } else if inp.state == SurfaceState::Done {
             rgba(0x10, 0xb9, 0x81, 0xb8)
-        } else if inp.focused || matches!(inp.state, SurfaceState::Planning | SurfaceState::Acting) {
+        } else if inp.focused || matches!(inp.state, SurfaceState::Planning | SurfaceState::Acting)
+        {
             rgba(accent.0, accent.1, accent.2, 0xc4)
         } else if inp.dark {
             rgba(0xb9, 0xdb, 0xff, if inp.hovered { 0x62 } else { 0x3a })
@@ -2656,7 +2839,12 @@ mod win32_impl {
             inp.full_mode,
         );
 
-        hits.hit_shell = Some(BoxF { x: bx, y: by, w: bw, h: bh });
+        hits.hit_shell = Some(BoxF {
+            x: bx,
+            y: by,
+            w: bw,
+            h: bh,
+        });
         let top_h = PILL_H * s;
 
         // Clean circular official Aries logo badge inside the slim obsidian Pill (30×30)
@@ -2668,7 +2856,13 @@ mod win32_impl {
         } else {
             rgba(0x0f, 0x6c, 0xbd, 0xff)
         };
-        draw_dot(pix, badge_x + badge_sz * 0.5, badge_y + badge_sz * 0.5, badge_sz * 0.5, badge_fill);
+        draw_dot(
+            pix,
+            badge_x + badge_sz * 0.5,
+            badge_y + badge_sz * 0.5,
+            badge_sz * 0.5,
+            badge_fill,
+        );
         let logo_sz = 20.0 * s;
         draw_aries_logo_transparent(
             pix,
@@ -2747,7 +2941,11 @@ mod win32_impl {
                     (chip_x - label_x - 8.0 * s).max(40.0 * s),
                     label_sz,
                     Weight::MEDIUM,
-                    if inp.hovered { pal.fg_primary } else { pal.fg_secondary },
+                    if inp.hovered {
+                        pal.fg_primary
+                    } else {
+                        pal.fg_secondary
+                    },
                 );
                 hits.hit_input = Some(BoxF {
                     x: label_x,
@@ -2841,11 +3039,12 @@ mod win32_impl {
                     w: stop_d,
                     h: stop_d,
                 });
-                let status_word = if inp.state == SurfaceState::Idle && inp.mic_state != MicState::Off {
-                    inp.mic_state.label()
-                } else {
-                    inp.status_title
-                };
+                let status_word =
+                    if inp.state == SurfaceState::Idle && inp.mic_state != MicState::Off {
+                        inp.mic_state.label()
+                    } else {
+                        inp.status_title
+                    };
                 let label_x = badge_x + badge_sz + 10.0 * s;
                 if inp.mic_state.is_wave_active() {
                     let label_sz = 10.8 * s;
@@ -2993,7 +3192,12 @@ mod win32_impl {
             Some((pal.btn_border, 0.85 * s)),
         );
         draw_icon_collapse(pix, col_x + btn_sz * 0.5, btn_y + btn_sz * 0.5, s, pal.icon);
-        hits.hit_collapse = Some(BoxF { x: col_x, y: btn_y, w: btn_sz, h: btn_sz });
+        hits.hit_collapse = Some(BoxF {
+            x: col_x,
+            y: btn_y,
+            w: btn_sz,
+            h: btn_sz,
+        });
 
         // Mic button on Pill using unified MicState color token (expand button removed; collapse kept)
         let mic_x = col_x - 5.0 * s - btn_sz;
@@ -3025,7 +3229,12 @@ mod win32_impl {
             s * 0.92,
             rgba(mr, mg, mb, 0xff),
         );
-        hits.hit_pill_mic = Some(BoxF { x: mic_x, y: btn_y, w: btn_sz, h: btn_sz });
+        hits.hit_pill_mic = Some(BoxF {
+            x: mic_x,
+            y: btn_y,
+            w: btn_sz,
+            h: btn_sz,
+        });
 
         let mut right_edge = mic_x - 8.0 * s;
 
@@ -3072,7 +3281,12 @@ mod win32_impl {
                 Weight::SEMIBOLD,
                 pal.danger_fg,
             );
-            hits.hit_stop = Some(BoxF { x: sb_x, y: sb_y, w: sb_w, h: sb_h });
+            hits.hit_stop = Some(BoxF {
+                x: sb_x,
+                y: sb_y,
+                w: sb_w,
+                h: sb_h,
+            });
             right_edge = sb_x - 8.0 * s;
         }
 
@@ -3154,7 +3368,12 @@ mod win32_impl {
         // Text input region + single-line horizontal scrolling + strict clip + live caret
         let ix = badge_x + badge_sz + 11.0 * s;
         let iw = (right_edge - ix).max(80.0 * s);
-        hits.hit_input = Some(BoxF { x: ix, y: by, w: iw, h: top_h });
+        hits.hit_input = Some(BoxF {
+            x: ix,
+            y: by,
+            w: iw,
+            h: top_h,
+        });
         let font_sz = 14.0 * s;
         let iy = by + (top_h - font_sz * 1.32) * 0.5;
         let clip_x0 = ix;
@@ -3224,11 +3443,24 @@ mod win32_impl {
         // Status strip (when not Idle/Typing, or when voice error / live caption is active)
         let mut body_y = by + top_h;
         if has_status {
-            stroke_line(pix, bx + 14.0 * s, body_y, bx + bw - 14.0 * s, body_y, 1.0 * s, pal.divider);
+            stroke_line(
+                pix,
+                bx + 14.0 * s,
+                body_y,
+                bx + bw - 14.0 * s,
+                body_y,
+                1.0 * s,
+                pal.divider,
+            );
             let sh = status_h * s;
             let dot_x = bx + 20.0 * s;
             let tx = bx + 32.0 * s;
-            let max_tw = bw - (if inp.state == SurfaceState::Paused { 116.0 } else { 48.0 }) * s;
+            let max_tw = bw
+                - (if inp.state == SurfaceState::Paused {
+                    116.0
+                } else {
+                    48.0
+                }) * s;
             let st_col = if is_voice_error {
                 rgba(0xef, 0x44, 0x44, 0xff)
             } else {
@@ -3362,16 +3594,7 @@ mod win32_impl {
                 let rb_h = 26.0 * s;
                 let rb_x = bx + bw - 14.0 * s - rb_w;
                 let rb_y = body_y + (sh - rb_h) * 0.5;
-                fill_round_rect(
-                    pix,
-                    rb_x,
-                    rb_y,
-                    rb_w,
-                    rb_h,
-                    rb_h * 0.5,
-                    pal.accent,
-                    None,
-                );
+                fill_round_rect(pix, rb_x, rb_y, rb_w, rb_h, rb_h * 0.5, pal.accent, None);
                 let rtw = measure_text(fonts, "Resume", 11.0 * s, Weight::SEMIBOLD);
                 draw_text(
                     pix,
@@ -3389,14 +3612,27 @@ mod win32_impl {
                         Color::rgb(0xff, 0xff, 0xff)
                     },
                 );
-                hits.hit_resume = Some(BoxF { x: rb_x, y: rb_y, w: rb_w, h: rb_h });
+                hits.hit_resume = Some(BoxF {
+                    x: rb_x,
+                    y: rb_y,
+                    w: rb_w,
+                    h: rb_h,
+                });
             }
             body_y += sh;
         }
 
         // Panel body (drawn smoothly once morph > 1.55)
         if inp.morph > 1.55 && bh - (body_y - by) > 120.0 * s {
-            stroke_line(pix, bx + 14.0 * s, body_y, bx + bw - 14.0 * s, body_y, 1.0 * s, pal.divider);
+            stroke_line(
+                pix,
+                bx + 14.0 * s,
+                body_y,
+                bx + bw - 14.0 * s,
+                body_y,
+                1.0 * s,
+                pal.divider,
+            );
             let py = body_y + 12.0 * s;
             let px = bx + 14.0 * s;
             let pw = bw - 28.0 * s;
@@ -3429,7 +3665,14 @@ mod win32_impl {
                 pal.btn_bg,
                 Some((pal.btn_border, 0.85 * s)),
             );
-            draw_icon_theme(pix, tb_x + 14.0 * s, tb_y + tb_h * 0.5, s * 0.9, inp.dark, pal.icon);
+            draw_icon_theme(
+                pix,
+                tb_x + 14.0 * s,
+                tb_y + tb_h * 0.5,
+                s * 0.9,
+                inp.dark,
+                pal.icon,
+            );
             let theme_lbl = if inp.dark { "Dark" } else { "Light" };
             draw_text(
                 pix,
@@ -3443,7 +3686,12 @@ mod win32_impl {
                 Weight::SEMIBOLD,
                 pal.fg_primary,
             );
-            hits.hit_theme = Some(BoxF { x: tb_x, y: tb_y, w: tb_w, h: tb_h });
+            hits.hit_theme = Some(BoxF {
+                x: tb_x,
+                y: tb_y,
+                w: tb_w,
+                h: tb_h,
+            });
 
             if inp.full_mode {
                 let ab_w = 100.0 * s;
@@ -3473,7 +3721,12 @@ mod win32_impl {
                     Weight::SEMIBOLD,
                     pal.danger_fg,
                 );
-                hits.hit_ask = Some(BoxF { x: ab_x, y: ab_y, w: ab_w, h: ab_h });
+                hits.hit_ask = Some(BoxF {
+                    x: ab_x,
+                    y: ab_y,
+                    w: ab_w,
+                    h: ab_h,
+                });
             } else {
                 let mb_w = 88.0 * s;
                 let mb_h = 24.0 * s;
@@ -3536,7 +3789,13 @@ mod win32_impl {
             let nb_h = 22.0 * s;
             let nb_x = px + pw - 5.0 * s - nb_w;
             let nb_y = ry + (ses_h - nb_h) * 0.5;
-            draw_dot(pix, px + 11.0 * s, ry + ses_h * 0.5, 2.8 * s, rgba(0x0a, 0x84, 0xff, 0xff));
+            draw_dot(
+                pix,
+                px + 11.0 * s,
+                ry + ses_h * 0.5,
+                2.8 * s,
+                rgba(0x0a, 0x84, 0xff, 0xff),
+            );
             draw_text(
                 pix,
                 fonts,
@@ -3673,7 +3932,11 @@ mod win32_impl {
                         pw - 24.0 * s - badge_reserve,
                         10.2 * s,
                         Weight::NORMAL,
-                        if item.zero_calls { pal.ok_fg } else { pal.fg_muted },
+                        if item.zero_calls {
+                            pal.ok_fg
+                        } else {
+                            pal.fg_muted
+                        },
                     );
                     if item.zero_calls {
                         let zw = 48.0 * s;
@@ -3703,8 +3966,15 @@ mod win32_impl {
                             pal.ok_fg,
                         );
                     }
-                    hits.hit_recents
-                        .push((BoxF { x: px, y: ry, w: pw, h: rh }, item.title.clone()));
+                    hits.hit_recents.push((
+                        BoxF {
+                            x: px,
+                            y: ry,
+                            w: pw,
+                            h: rh,
+                        },
+                        item.title.clone(),
+                    ));
                     ry += rh + 6.0 * s;
                 }
             }
@@ -3797,7 +4067,12 @@ mod win32_impl {
             (expand_left, expand_up)
         }
 
-        fn canvas_origin_for(&self, s: f32, expand_left: bool, expand_up: bool) -> (i32, i32, f32, f32) {
+        fn canvas_origin_for(
+            &self,
+            s: f32,
+            expand_left: bool,
+            expand_up: bool,
+        ) -> (i32, i32, f32, f32) {
             let orb_local_x = if expand_left {
                 (CANVAS_W - PAD - ORB_SIZE) * s
             } else {
@@ -4175,10 +4450,7 @@ mod win32_impl {
                         state,
                         SurfaceState::WaitingConfirmation | SurfaceState::Failed
                     ) || (!st.user_collapsed
-                        && matches!(
-                            state,
-                            SurfaceState::WaitingForUser | SurfaceState::Paused
-                        )))
+                        && matches!(state, SurfaceState::WaitingForUser | SurfaceState::Paused)))
                         && st.form == SurfaceForm::Orb
                     {
                         if state == SurfaceState::Failed {
@@ -4264,7 +4536,8 @@ mod win32_impl {
                     st.reply_text = reply
                         .map(|s| short_reply_chunk(&s, 8))
                         .filter(|s| !s.is_empty());
-                    if st.reply_text.is_some() && !st.user_collapsed && st.form == SurfaceForm::Orb {
+                    if st.reply_text.is_some() && !st.user_collapsed && st.form == SurfaceForm::Orb
+                    {
                         st.set_form(SurfaceForm::Pill);
                     } else {
                         st.render_and_present();
@@ -4692,7 +4965,15 @@ mod win32_impl {
                 let hwnd = CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     CLASS_NAME.as_ptr(),
-                    [b'A' as u16, b'r' as u16, b'i' as u16, b'e' as u16, b's' as u16, 0].as_ptr(),
+                    [
+                        b'A' as u16,
+                        b'r' as u16,
+                        b'i' as u16,
+                        b'e' as u16,
+                        b's' as u16,
+                        0,
+                    ]
+                    .as_ptr(),
                     WS_POPUP,
                     orb_pos.0,
                     orb_pos.1,
@@ -4870,22 +5151,246 @@ mod win32_impl {
             ];
 
             let cases = [
-                ("orb_idle_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.4_f32),
-                ("orb_listening_dark", SurfaceForm::Orb, 0.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening, 1.15_f32),
-                ("orb_thinking_dark", SurfaceForm::Orb, 0.0, SurfaceState::Planning, true, false, false, false, "", "Planning", "", MicState::Thinking, 2.3_f32),
-                ("orb_hover_acting", SurfaceForm::Orb, 0.0, SurfaceState::Acting, true, false, true, false, "", "Acting", "", MicState::Off, 3.1_f32),
-                ("pill_resting_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.0),
-                ("pill_listening_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Listening", "", MicState::Listening, 0.0),
-                ("pill_transcribing_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Transcribing", "", MicState::Transcribing, 0.0),
-                ("pill_thinking_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Thinking", "", MicState::Thinking, 0.0),
-                ("pill_speaking_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, false, "", "Speaking", "", MicState::Speaking, 0.0),
-                ("pill_error_dark", SurfaceForm::Pill, 1.0, SurfaceState::Failed, true, false, false, false, "", "", "", MicState::Error, 0.0),
-                ("pill_idle_dark", SurfaceForm::Pill, 1.0, SurfaceState::Idle, true, false, false, true, "", "Ready", "", MicState::Off, 0.0),
-                ("pill_idle_light", SurfaceForm::Pill, 1.0, SurfaceState::Idle, false, false, false, true, "Summarize this window", "Ready", "", MicState::Off, 0.0),
-                ("pill_confirm_dark", SurfaceForm::Pill, 1.0, SurfaceState::WaitingConfirmation, true, false, false, false, "", "Ask First", "Click “Delete draft” in Outlook?", MicState::Off, 0.0),
-                ("panel_dark", SurfaceForm::Panel, 2.0, SurfaceState::Idle, true, false, false, false, "", "Ready", "", MicState::Off, 0.0),
-                ("panel_light", SurfaceForm::Panel, 2.0, SurfaceState::Idle, false, false, false, false, "", "Ready", "", MicState::Off, 0.0),
-                ("panel_full_dark", SurfaceForm::Panel, 2.0, SurfaceState::Paused, true, true, false, false, "", "Paused", "Waiting for you to resume", MicState::Off, 0.0),
+                (
+                    "orb_idle_dark",
+                    SurfaceForm::Orb,
+                    0.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Ready",
+                    "",
+                    MicState::Off,
+                    0.4_f32,
+                ),
+                (
+                    "orb_listening_dark",
+                    SurfaceForm::Orb,
+                    0.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Listening",
+                    "",
+                    MicState::Listening,
+                    1.15_f32,
+                ),
+                (
+                    "orb_thinking_dark",
+                    SurfaceForm::Orb,
+                    0.0,
+                    SurfaceState::Planning,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Planning",
+                    "",
+                    MicState::Thinking,
+                    2.3_f32,
+                ),
+                (
+                    "orb_hover_acting",
+                    SurfaceForm::Orb,
+                    0.0,
+                    SurfaceState::Acting,
+                    true,
+                    false,
+                    true,
+                    false,
+                    "",
+                    "Acting",
+                    "",
+                    MicState::Off,
+                    3.1_f32,
+                ),
+                (
+                    "pill_resting_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Ready",
+                    "",
+                    MicState::Off,
+                    0.0,
+                ),
+                (
+                    "pill_listening_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Listening",
+                    "",
+                    MicState::Listening,
+                    0.0,
+                ),
+                (
+                    "pill_transcribing_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Transcribing",
+                    "",
+                    MicState::Transcribing,
+                    0.0,
+                ),
+                (
+                    "pill_thinking_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Thinking",
+                    "",
+                    MicState::Thinking,
+                    0.0,
+                ),
+                (
+                    "pill_speaking_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Speaking",
+                    "",
+                    MicState::Speaking,
+                    0.0,
+                ),
+                (
+                    "pill_error_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Failed,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "",
+                    "",
+                    MicState::Error,
+                    0.0,
+                ),
+                (
+                    "pill_idle_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    true,
+                    "",
+                    "Ready",
+                    "",
+                    MicState::Off,
+                    0.0,
+                ),
+                (
+                    "pill_idle_light",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::Idle,
+                    false,
+                    false,
+                    false,
+                    true,
+                    "Summarize this window",
+                    "Ready",
+                    "",
+                    MicState::Off,
+                    0.0,
+                ),
+                (
+                    "pill_confirm_dark",
+                    SurfaceForm::Pill,
+                    1.0,
+                    SurfaceState::WaitingConfirmation,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Ask First",
+                    "Click “Delete draft” in Outlook?",
+                    MicState::Off,
+                    0.0,
+                ),
+                (
+                    "panel_dark",
+                    SurfaceForm::Panel,
+                    2.0,
+                    SurfaceState::Idle,
+                    true,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Ready",
+                    "",
+                    MicState::Off,
+                    0.0,
+                ),
+                (
+                    "panel_light",
+                    SurfaceForm::Panel,
+                    2.0,
+                    SurfaceState::Idle,
+                    false,
+                    false,
+                    false,
+                    false,
+                    "",
+                    "Ready",
+                    "",
+                    MicState::Off,
+                    0.0,
+                ),
+                (
+                    "panel_full_dark",
+                    SurfaceForm::Panel,
+                    2.0,
+                    SurfaceState::Paused,
+                    true,
+                    true,
+                    false,
+                    false,
+                    "",
+                    "Paused",
+                    "Waiting for you to resume",
+                    MicState::Off,
+                    0.0,
+                ),
             ];
 
             let mut demo_wave = [0.0f32; WAVE_BARS];
@@ -4896,8 +5401,8 @@ mod win32_impl {
                 rms: 0.72,
                 peak_rms: 0.85,
                 bands: [
-                    0.95, 0.88, 0.82, 0.76, 0.70, 0.64, 0.58, 0.52,
-                    0.46, 0.40, 0.36, 0.32, 0.28, 0.24, 0.20, 0.16,
+                    0.95, 0.88, 0.82, 0.76, 0.70, 0.64, 0.58, 0.52, 0.46, 0.40, 0.36, 0.32, 0.28,
+                    0.24, 0.20, 0.16,
                 ],
             };
             compute_wave_targets(
@@ -4910,7 +5415,22 @@ mod win32_impl {
             );
             let zero_wave = [0.0f32; WAVE_BARS];
 
-            for (name, form, morph, state, dark, full_mode, hovered, focused, text, st_title, st_detail, mic_state, orb_time) in cases {
+            for (
+                name,
+                form,
+                morph,
+                state,
+                dark,
+                full_mode,
+                hovered,
+                focused,
+                text,
+                st_title,
+                st_detail,
+                mic_state,
+                orb_time,
+            ) in cases
+            {
                 let wave_ref = if mic_state.is_wave_active() {
                     &demo_wave
                 } else {
@@ -5084,14 +5604,29 @@ mod win32_impl {
 
             // Stale meter (>250 ms) drops to gentle breathing floor ONLY while Listening
             let mut stale = [0.0f32; WAVE_BARS];
-            compute_wave_targets(MicState::Listening, Some(snap), 1500, 1.0, false, &mut stale);
+            compute_wave_targets(
+                MicState::Listening,
+                Some(snap),
+                1500,
+                1.0,
+                false,
+                &mut stale,
+            );
             assert!(stale[WAVE_BARS / 2] > 0.05 && stale[WAVE_BARS / 2] < 0.25);
 
             // Non-wave states collapse cleanly to exact zero
-            for state in [MicState::Off, MicState::Asking, MicState::Done, MicState::Error] {
+            for state in [
+                MicState::Off,
+                MicState::Asking,
+                MicState::Done,
+                MicState::Error,
+            ] {
                 let mut zero = [0.8f32; WAVE_BARS];
                 compute_wave_targets(state, Some(snap), 1050, 1.0, true, &mut zero);
-                assert!(zero.iter().all(|&v| v == 0.0), "{state:?} must collapse waveform");
+                assert!(
+                    zero.iter().all(|&v| v == 0.0),
+                    "{state:?} must collapse waveform"
+                );
             }
 
             // Smoothing moves toward target without overshooting or allocating
@@ -5105,7 +5640,8 @@ mod win32_impl {
             let mut fonts = crate::overlay::render::font_system();
             let mut swash = SwashCache::new();
             let s = 2.0f32;
-            let mut pix = Pixmap::new((CANVAS_W * s).round() as u32, (CANVAS_H * s).round() as u32).unwrap();
+            let mut pix =
+                Pixmap::new((CANVAS_W * s).round() as u32, (CANVAS_H * s).round() as u32).unwrap();
             let mut bars = [0.0f32; WAVE_BARS];
             let snap = AudioMeterSnapshot {
                 active: true,
@@ -5173,4 +5709,6 @@ mod win32_impl {
 }
 
 #[cfg(windows)]
-pub use win32_impl::{SurfaceConfirm, SurfaceEvent, SurfaceHandle, SurfaceInit, SurfaceRecent, spawn_surface};
+pub use win32_impl::{
+    SurfaceConfirm, SurfaceEvent, SurfaceHandle, SurfaceInit, SurfaceRecent, spawn_surface,
+};

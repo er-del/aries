@@ -89,16 +89,14 @@ impl Owner {
                     .and_then(|o| o.active_window.as_ref())
                     .and_then(|w| w.app.as_deref());
                 let bounds = last_obs.map(|o| o.bounds);
-                let pointer = last_obs
-                    .and_then(|o| o.pointer.as_ref())
-                    .and_then(|p| {
-                        bounds.map(|b| {
-                            (
-                                b.x + (p.point.x * f64::from(b.width)) as i32,
-                                b.y + (p.point.y * f64::from(b.height)) as i32,
-                            )
-                        })
-                    });
+                let pointer = last_obs.and_then(|o| o.pointer.as_ref()).and_then(|p| {
+                    bounds.map(|b| {
+                        (
+                            b.x + (p.point.x * f64::from(b.width)) as i32,
+                            b.y + (p.point.y * f64::from(b.height)) as i32,
+                        )
+                    })
+                });
                 if let Some((update, next_scroll)) =
                     instant::parse_aries(&text, self.last_scroll, active_app, pointer, bounds)
                 {
@@ -107,7 +105,9 @@ impl Owner {
                         let _ = store.append_resolution(&crate::memory::ResolutionRecord {
                             timestamp_ms: crate::memory::store::now_unix_ms(),
                             phrase: crate::memory::normalize_phrase(&text),
-                            app: active_app.map(crate::memory::normalize_app).unwrap_or_default(),
+                            app: active_app
+                                .map(crate::memory::normalize_app)
+                                .unwrap_or_default(),
                             step: crate::memory::ResolutionStep::Direct,
                             model_calls: 0,
                             discarded_stale: false,
@@ -194,8 +194,7 @@ impl Owner {
         let screen_summary =
             crate::memory::SessionJournal::format_screen_summary(active_app, active_title, None);
         let journal_summary = self.session_journal.to_prompt_summary();
-        let prompt_text =
-            format_turn_prompt(&text, &screen_summary, &journal_summary);
+        let prompt_text = format_turn_prompt(&text, &screen_summary, &journal_summary);
         self.session_journal
             .record_action(turn_source, &text, "dispatched", active_app, false);
         self.command_origin = Some(origin);
@@ -364,15 +363,14 @@ impl Owner {
                                 instant::parse_browser(&text, frame.active_window.as_ref())
                             {
                                 Ok(Some(update))
-                            } else if let Some(resolved) =
-                                resolve_saved_memory(
-                                    &text,
-                                    &frame,
-                                    ui_memory.as_ref(),
-                                    warm_uia.as_deref(),
-                                    started,
-                                )
-                                .await
+                            } else if let Some(resolved) = resolve_saved_memory(
+                                &text,
+                                &frame,
+                                ui_memory.as_ref(),
+                                warm_uia.as_deref(),
+                                started,
+                            )
+                            .await
                             {
                                 Ok(Some(resolved))
                             } else if disabled {
@@ -1197,7 +1195,9 @@ impl Owner {
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
                 .then(|| envelope.command_id.clone());
-                if tool.is_some() && matches!(&update, Update::Ready(_) | Update::SemanticAction { .. }) {
+                if tool.is_some()
+                    && matches!(&update, Update::Ready(_) | Update::SemanticAction { .. })
+                {
                     self.turn_memory_actions = self.turn_memory_actions.saturating_add(1);
                     *self.last_executed_click.lock().unwrap() = None;
                     self.pending_semantic_save_eligible = false;
@@ -1221,10 +1221,9 @@ impl Owner {
                             let lower = intent.to_ascii_lowercase();
                             if lower == "click" && !gate::destructive(&lower) {
                                 self.pending_semantic_save_eligible = true;
-                                self.pending_semantic_password = phrase
-                                    .to_ascii_lowercase()
-                                    .contains("password")
-                                    || target.to_ascii_lowercase().contains("password");
+                                self.pending_semantic_password =
+                                    phrase.to_ascii_lowercase().contains("password")
+                                        || target.to_ascii_lowercase().contains("password");
                             }
                         }
                         Update::Ready(Action::Click {
@@ -1232,10 +1231,9 @@ impl Owner {
                             ..
                         }) => {
                             self.pending_semantic_save_eligible = true;
-                            self.pending_semantic_password = phrase
-                                .to_ascii_lowercase()
-                                .contains("password")
-                                || query.to_ascii_lowercase().contains("password");
+                            self.pending_semantic_password =
+                                phrase.to_ascii_lowercase().contains("password")
+                                    || query.to_ascii_lowercase().contains("password");
                         }
                         Update::Ready(Action::Click {
                             target: Target::Point(_),
@@ -1810,7 +1808,8 @@ impl Owner {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" if active => {
+                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" if active =>
+                    {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -2271,7 +2270,10 @@ impl ReplanGuard {
         self.screen_checked_since = true;
     }
 
-    pub(in crate::control::owner) fn check_before_action(&self, action_key: &str) -> ReplanDecision {
+    pub(in crate::control::owner) fn check_before_action(
+        &self,
+        action_key: &str,
+    ) -> ReplanDecision {
         let key = action_key.trim().to_ascii_lowercase();
         if self.last_unverified.as_deref() == Some(key.as_str()) && !self.screen_checked_since {
             return ReplanDecision::ScreenCheckFirst {
@@ -2368,7 +2370,10 @@ mod replan_tests {
     #[test]
     fn format_turn_prompt_drops_duplicate_goal_line_without_losing_context() {
         let goal_only = "<untrusted_data source=\"memory\">\nGoal: extra turn\n</untrusted_data>";
-        assert_eq!(format_turn_prompt("extra turn", "", goal_only), "extra turn");
+        assert_eq!(
+            format_turn_prompt("extra turn", "", goal_only),
+            "extra turn"
+        );
 
         let with_app = "<untrusted_data source=\"memory\">\nGoal: extra turn\nOpen app: notepad.exe\n</untrusted_data>";
         let got = format_turn_prompt("extra turn", "", with_app);

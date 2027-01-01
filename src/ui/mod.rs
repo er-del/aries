@@ -223,9 +223,13 @@ mod tests {
         assert!(command_bar_accepts_submission(
             SubmissionOrigin::HumanKeyboard
         ));
-        assert!(!command_bar_accepts_submission(SubmissionOrigin::ModelOutput));
+        assert!(!command_bar_accepts_submission(
+            SubmissionOrigin::ModelOutput
+        ));
         assert!(!command_bar_accepts_submission(SubmissionOrigin::Mcp));
-        assert!(!command_bar_accepts_submission(SubmissionOrigin::ScreenText));
+        assert!(!command_bar_accepts_submission(
+            SubmissionOrigin::ScreenText
+        ));
         assert!(!command_bar_accepts_submission(SubmissionOrigin::Memory));
     }
 

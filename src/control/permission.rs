@@ -483,9 +483,9 @@ fn is_interp_word(word: &str) -> bool {
         || base == "nodejs"
         || base == "php"
         || base == "osascript"
-        || base
-            .strip_prefix("python")
-            .is_some_and(|rest| rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+        || base.strip_prefix("python").is_some_and(|rest| {
+            rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        })
 }
 
 fn is_pipe_target_dangerous(rhs: &str) -> bool {
@@ -563,7 +563,9 @@ pub fn is_download_piped_to_shell(raw: &str) -> bool {
                 {
                     saw_fetch = true;
                 }
-                if saw_fetch && is_pipe_target_dangerous(pair[1].split([';', '&']).next().unwrap_or("")) {
+                if saw_fetch
+                    && is_pipe_target_dangerous(pair[1].split([';', '&']).next().unwrap_or(""))
+                {
                     return true;
                 }
                 // Reset on empty table-style cell `| curl | | bash |`
@@ -573,9 +575,14 @@ pub fn is_download_piped_to_shell(raw: &str) -> bool {
             }
         }
         // 2. Output process substitution: `curl ... > >(sh)`
-        if is_fetch_or_download(&lower) && let Some(pos) = lower.find(">(") {
+        if is_fetch_or_download(&lower)
+            && let Some(pos) = lower.find(">(")
+        {
             let sub = lower[pos + 2..].trim_start();
-            let head = sub.split(|c: char| c.is_whitespace() || c == ')').next().unwrap_or("");
+            let head = sub
+                .split(|c: char| c.is_whitespace() || c == ')')
+                .next()
+                .unwrap_or("");
             if is_shell_word(head) || is_iex_word(head) {
                 return true;
             }
@@ -681,7 +688,15 @@ impl TypedInputGuard {
         let has_cmd = chord.iter().any(|k| {
             matches!(
                 k.to_ascii_lowercase().as_str(),
-                "ctrl" | "control" | "alt" | "option" | "meta" | "super" | "win" | "cmd" | "command"
+                "ctrl"
+                    | "control"
+                    | "alt"
+                    | "option"
+                    | "meta"
+                    | "super"
+                    | "win"
+                    | "cmd"
+                    | "command"
             )
         });
         if has_cmd {
@@ -778,15 +793,14 @@ impl TypedInputGuard {
 /// phrase `ENABLE FULL`.
 pub fn is_mode_escalation_text(raw: &str) -> bool {
     let lower = strip_invisible_marks(raw).to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\''))
-        .collect();
+    let compact: String = lower.chars().filter(|c| !matches!(c, '"' | '\'')).collect();
     if compact.contains("aries/permission_mode") || compact.contains("enable full mode") {
         return true;
     }
     let words: Vec<&str> = compact
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-' && c != '=' && c != ':')
+        .split(|c: char| {
+            !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-' && c != '=' && c != ':'
+        })
         .filter(|w| !w.is_empty())
         .collect();
     // Block standalone confirmation phrase `ENABLE FULL` (case-insensitive,
@@ -802,11 +816,19 @@ pub fn is_mode_escalation_text(raw: &str) -> bool {
             return true;
         }
     }
-    for key in ["permission_mode", "set_permission_mode", "setpermissionmode", "set_execution_mode", "setexecutionmode"] {
+    for key in [
+        "permission_mode",
+        "set_permission_mode",
+        "setpermissionmode",
+        "set_execution_mode",
+        "setexecutionmode",
+    ] {
         if let Some(pos) = compact.find(key) {
             let tail = &compact[pos + key.len()..];
             let window: &str = &tail[..tail.len().min(32)];
-            let trimmed = window.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '(' | ','));
+            let trimmed = window.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '=' | ':' | '(' | ',')
+            });
             if trimmed.starts_with("full")
                 || window
                     .split(|c: char| !c.is_ascii_alphanumeric())
@@ -822,7 +844,8 @@ pub fn is_mode_escalation_text(raw: &str) -> bool {
 fn contains_word(haystack: &str, words: &[&str]) -> bool {
     let lower = haystack.to_lowercase();
     for w in words {
-        if w.chars().any(|c| matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}'))
+        if w.chars()
+            .any(|c| matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}'))
             && lower.contains(w)
         {
             return true;
@@ -886,8 +909,23 @@ pub fn classify_text_risk(text: &str) -> Option<RiskCategory> {
     if contains_word(
         &cleaned,
         &[
-            "pay", "purchase", "buy", "checkout", "subscribe", "donate", "transfer", "wire",
-            "payment", "billing", "支付", "付款", "购买", "購買", "支払", "購入", "결제",
+            "pay",
+            "purchase",
+            "buy",
+            "checkout",
+            "subscribe",
+            "donate",
+            "transfer",
+            "wire",
+            "payment",
+            "billing",
+            "支付",
+            "付款",
+            "购买",
+            "購買",
+            "支払",
+            "購入",
+            "결제",
         ],
     ) || contains_phrase(
         &cleaned,
@@ -909,10 +947,35 @@ pub fn classify_text_risk(text: &str) -> Option<RiskCategory> {
     if contains_word(
         &cleaned,
         &[
-            "delete", "remove", "erase", "trash", "wipe", "purge", "shred", "unlink",
-            "remove-item", "deltree", "rmdir", "diskpart", "format-volume", "clear-disk",
-            "eliminar", "borrar", "supprimer", "effacer", "löschen", "entfernen", "elimina",
-            "删除", "刪除", "移除", "清空", "削除", "삭제", "हटाएं", "मिटाएं",
+            "delete",
+            "remove",
+            "erase",
+            "trash",
+            "wipe",
+            "purge",
+            "shred",
+            "unlink",
+            "remove-item",
+            "deltree",
+            "rmdir",
+            "diskpart",
+            "format-volume",
+            "clear-disk",
+            "eliminar",
+            "borrar",
+            "supprimer",
+            "effacer",
+            "löschen",
+            "entfernen",
+            "elimina",
+            "删除",
+            "刪除",
+            "移除",
+            "清空",
+            "削除",
+            "삭제",
+            "हटाएं",
+            "मिटाएं",
         ],
     ) || contains_phrase(
         &cleaned,
@@ -936,9 +999,26 @@ pub fn classify_text_risk(text: &str) -> Option<RiskCategory> {
     if contains_word(
         &cleaned,
         &[
-            "send", "submit", "publish", "reply", "forward", "tweet", "post", "dispatch",
-            "broadcast", "enviar", "envoyer", "senden", "inviare", "versturen",
-            "发送", "發送", "提交", "送信", "전송", "भेजें",
+            "send",
+            "submit",
+            "publish",
+            "reply",
+            "forward",
+            "tweet",
+            "post",
+            "dispatch",
+            "broadcast",
+            "enviar",
+            "envoyer",
+            "senden",
+            "inviare",
+            "versturen",
+            "发送",
+            "發送",
+            "提交",
+            "送信",
+            "전송",
+            "भेजें",
         ],
     ) || contains_phrase(
         &cleaned,
@@ -1131,7 +1211,9 @@ pub fn update_texts(update: &Update) -> Vec<&str> {
 
 /// Return true if an `Update` attempts to escalate Aries's permission mode.
 pub fn is_mode_escalation_attempt(update: &Update) -> bool {
-    update_texts(update).into_iter().any(is_mode_escalation_text)
+    update_texts(update)
+        .into_iter()
+        .any(is_mode_escalation_text)
 }
 
 /// Return true if an `Update` contains a download-piped-into-shell payload.
@@ -1194,17 +1276,12 @@ pub fn classify_update_risk(
     update: &Update,
     entry: Option<&TextEntryEvidence>,
 ) -> Option<RiskCategory> {
-    if matches!(entry, Some(TextEntryEvidence::Protected))
-        && super::gate::protected_entry(update)
-    {
+    if matches!(entry, Some(TextEntryEvidence::Protected)) && super::gate::protected_entry(update) {
         return Some(RiskCategory::Credentials);
     }
     if let Update::Ready(Action::Key { chord }) = update {
         let lower: Vec<String> = chord.iter().map(|k| k.to_ascii_lowercase()).collect();
-        if lower
-            .iter()
-            .any(|k| matches!(k.as_str(), "delete" | "del"))
-        {
+        if lower.iter().any(|k| matches!(k.as_str(), "delete" | "del")) {
             return Some(RiskCategory::Deleting);
         }
         let has_ctrl = lower
@@ -1216,7 +1293,11 @@ pub fn classify_update_risk(
         if has_win && lower.iter().any(|k| k == "r") {
             return Some(RiskCategory::ShellCommand);
         }
-        if has_ctrl && lower.iter().any(|k| matches!(k.as_str(), "enter" | "return")) {
+        if has_ctrl
+            && lower
+                .iter()
+                .any(|k| matches!(k.as_str(), "enter" | "return"))
+        {
             return Some(RiskCategory::Sending);
         }
     }
@@ -1339,7 +1420,7 @@ pub fn explain_elevated_or_uac_error(raw: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{Target};
+    use crate::control::Target;
     use crate::desktop::MouseButton;
 
     #[test]
@@ -1380,7 +1461,19 @@ mod tests {
                 "icon target {icon:?} should require confirmation"
             );
         }
-        for label in ["Senden", "Enviar", "Supprimer", "enviar", "envoyer", "senden", "eliminar", "supprimer", "löschen", "भेजें", "हटाएं"] {
+        for label in [
+            "Senden",
+            "Enviar",
+            "Supprimer",
+            "enviar",
+            "envoyer",
+            "senden",
+            "eliminar",
+            "supprimer",
+            "löschen",
+            "भेजें",
+            "हटाएं",
+        ] {
             assert!(
                 classify_text_risk(label).is_some(),
                 "other-language label {label:?} should require confirmation"
@@ -1629,7 +1722,10 @@ mod tests {
 
     #[test]
     fn elevated_error_explains_uipi_plainly() {
-        assert!(explain_elevated_or_uac_error("SendInput (0/1): Access is denied. (os error 5)").is_some());
+        assert!(
+            explain_elevated_or_uac_error("SendInput (0/1): Access is denied. (os error 5)")
+                .is_some()
+        );
         assert!(explain_elevated_or_uac_error("normal timeout").is_none());
     }
 

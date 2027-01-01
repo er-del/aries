@@ -314,9 +314,7 @@ impl FakeOverlay {
         );
         chrome.configure(&scene.pill, presentation, *live, options, &mut layout);
         let mut canvas = renderer.annotations(scene, scene.bounds, presentation, layout.scale)?;
-        if pointing.is_some()
-            && true
-        {
+        if pointing.is_some() && true {
             renderer.cues(
                 &mut canvas,
                 &native::Cues {

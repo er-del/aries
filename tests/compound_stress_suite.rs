@@ -55,7 +55,10 @@ async fn slow_motion_259b() {
             }
             // Stopping explicitly still works cleanly.
             owner.stop().await.unwrap();
-            assert_eq!(owner.status().await.unwrap().state, SessionState::Terminated);
+            assert_eq!(
+                owner.status().await.unwrap().state,
+                SessionState::Terminated
+            );
         }
     }
 }
@@ -398,7 +401,10 @@ async fn sigkill_recovery_queue() {
                 .env("XDG_RUNTIME_DIR", home.path())
                 .env("DISPLAY", &display)
                 .env(aries_test_bin::DISABLE_CREDMAN_ENV, "1")
-                .env(aries_test_bin::UI_MEMORY_DIR_ENV, home.path().join("aries_mem"))
+                .env(
+                    aries_test_bin::UI_MEMORY_DIR_ENV,
+                    home.path().join("aries_mem"),
+                )
                 .args(["daemon", "run", "--session", "x11", "--json"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

@@ -3,7 +3,6 @@ use std::{sync::Arc, time::Duration};
 #[path = "control_support.rs"]
 pub mod support;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use aries::{
     control::{Action, ResultMsg, Update},
     desktop::{NormPoint, Observation, Rect},
@@ -13,6 +12,7 @@ use aries::{
     },
     overlay::OverlayShape,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt, TryStreamExt, channel::mpsc::unbounded, stream};
 use serde_json::{Value, json};
 use tokio::{

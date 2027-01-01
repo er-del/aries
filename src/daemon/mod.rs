@@ -10,9 +10,7 @@ pub use crate::host::IPC_PROTOCOL_VERSION;
 pub use ipc::{
     DaemonIpc, IpcRequest, IpcResponse, LocalIpcClient, default_ipc_endpoint, spawn_ipc_server,
 };
-pub use lifecycle::{
-    DaemonStatus, InstanceMetadata, RuntimeSettings, RuntimeSettingsPatch,
-};
+pub use lifecycle::{DaemonStatus, InstanceMetadata, RuntimeSettings, RuntimeSettingsPatch};
 pub use server::DaemonServer;
 pub use watch::{WatchState, WatchStatus};
 

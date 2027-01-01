@@ -9,9 +9,9 @@ use crate::desktop::{NormPoint, Rect};
 
 pub mod aries_cursor;
 pub mod bridge;
-pub mod confirm_pipe;
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod companion;
+pub mod confirm_pipe;
 mod fake;
 pub mod hud_snapshot;
 #[cfg_attr(not(test), allow(dead_code))]

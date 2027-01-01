@@ -90,7 +90,10 @@ fn clamp_to_work_area(pos: (i32, i32), size: (i32, i32), work_area: Rect) -> (i3
         .saturating_add(work_area.height as i32)
         .saturating_sub(size.1)
         .max(work_area.y);
-    (pos.0.clamp(work_area.x, max_x), pos.1.clamp(work_area.y, max_y))
+    (
+        pos.0.clamp(work_area.x, max_x),
+        pos.1.clamp(work_area.y, max_y),
+    )
 }
 
 fn overlaps_any(rect: Rect, avoid_rects: &[Rect]) -> bool {

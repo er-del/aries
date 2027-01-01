@@ -162,10 +162,9 @@ pub(super) async fn dispatch(
             let fg = crate::desktop::win32::foreground_identity().map(|(_, w)| w.id);
             match fg {
                 Some(id) if !work.desktop.is_own_window_id(&id) => id,
-                _ => crate::desktop::win32::find_most_recent_external_window_id()
-                    .ok_or_else(|| {
-                        ControlError::from(DesktopError::Unavailable("No active app window".into()))
-                    })?,
+                _ => crate::desktop::win32::find_most_recent_external_window_id().ok_or_else(
+                    || ControlError::from(DesktopError::Unavailable("No active app window".into())),
+                )?,
             }
         } else {
             target.to_owned()

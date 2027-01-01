@@ -44,9 +44,7 @@ impl BackoffPolicy {
             return server.min(self.max_delay);
         }
         let mult = 1u32.checked_shl(attempt as u32).unwrap_or(u32::MAX);
-        self.base_delay
-            .saturating_mul(mult)
-            .min(self.max_delay)
+        self.base_delay.saturating_mul(mult).min(self.max_delay)
     }
 }
 
@@ -580,7 +578,11 @@ impl FailoverChain {
     }
 
     /// Returns whether transitioning from `from` to `to` obeys the privacy boundary.
-    pub fn check_transition(&self, from: &FailoverTarget, to: &FailoverTarget) -> Result<(), ModelError> {
+    pub fn check_transition(
+        &self,
+        from: &FailoverTarget,
+        to: &FailoverTarget,
+    ) -> Result<(), ModelError> {
         if from.hosting == ProviderHosting::Local
             && to.hosting == ProviderHosting::Hosted
             && !self.allow_local_to_cloud_failover
@@ -601,7 +603,9 @@ impl FailoverChain {
         now: Instant,
     ) -> Result<Vec<FailoverTarget>, ModelError> {
         let Some(first) = self.targets.first() else {
-            return Err(ModelError::Config("Failover chain has no configured providers".into()));
+            return Err(ModelError::Config(
+                "Failover chain has no configured providers".into(),
+            ));
         };
         let mut eligible = Vec::new();
         let mut blocked_cloud: Option<&FailoverTarget> = None;
@@ -784,7 +788,11 @@ impl ScreenshotConsent {
     /// Returns `Some(disclosure_message)` if this is the first screenshot going
     /// to a hosted provider that has not yet been acknowledged. Local providers
     /// always return `None`.
-    pub fn disclosure_needed(&self, provider_name: &str, hosting: ProviderHosting) -> Option<String> {
+    pub fn disclosure_needed(
+        &self,
+        provider_name: &str,
+        hosting: ProviderHosting,
+    ) -> Option<String> {
         if hosting == ProviderHosting::Local {
             return None;
         }
@@ -872,7 +880,11 @@ mod tests {
     fn screenshot_consent_prompts_once_for_hosted_and_never_for_local() {
         let dir = tempfile::tempdir().unwrap();
         let mut consent = ScreenshotConsent::load(dir.path().join("consent.json"));
-        assert!(consent.disclosure_needed("ollama", ProviderHosting::Local).is_none());
+        assert!(
+            consent
+                .disclosure_needed("ollama", ProviderHosting::Local)
+                .is_none()
+        );
         let msg = consent
             .disclosure_needed("gemini", ProviderHosting::Hosted)
             .expect("must disclose first screenshot");
@@ -880,7 +892,11 @@ mod tests {
 
         consent.acknowledge("gemini").unwrap();
         let reloaded = ScreenshotConsent::load(dir.path().join("consent.json"));
-        assert!(reloaded.disclosure_needed("gemini", ProviderHosting::Hosted).is_none());
+        assert!(
+            reloaded
+                .disclosure_needed("gemini", ProviderHosting::Hosted)
+                .is_none()
+        );
     }
 
     #[test]
@@ -905,13 +921,21 @@ mod tests {
 
         // After cooldown elapses, state transitions to HalfOpen and only one probe is claimed.
         let t_half = t0 + Duration::from_secs(5);
-        assert_eq!(tracker.state_at("p1", t_half), ProviderHealthState::HalfOpen);
+        assert_eq!(
+            tracker.state_at("p1", t_half),
+            ProviderHealthState::HalfOpen
+        );
         assert!(tracker.try_claim_at("p1", t_half));
         assert!(!tracker.try_claim_at("p1", t_half));
 
         // Probe failure re-opens cooldown with doubled backoff.
-        let snap2 =
-            tracker.record_failure_at("p1", FailureKind::TransientTransport, None, "HTTP 503", t_half);
+        let snap2 = tracker.record_failure_at(
+            "p1",
+            FailureKind::TransientTransport,
+            None,
+            "HTTP 503",
+            t_half,
+        );
         assert_eq!(snap2.state, ProviderHealthState::Cooldown);
         assert_eq!(snap2.consecutive_failures, 2);
         assert_eq!(snap2.cooldown_remaining, Some(Duration::from_secs(10)));
@@ -942,13 +966,8 @@ mod tests {
         assert!(redacted.contains("quota exceeded"), "lost hint: {redacted}");
 
         let tracker = ProviderHealthTracker::default();
-        let snap = tracker.record_failure_at(
-            "p1",
-            FailureKind::QuotaExhausted,
-            None,
-            raw,
-            Instant::now(),
-        );
+        let snap =
+            tracker.record_failure_at("p1", FailureKind::QuotaExhausted, None, raw, Instant::now());
         let summary = snap.last_error_summary.expect("summary recorded");
         assert!(!summary.contains("FAKE_HDR_KEY_001"));
         assert!(!summary.contains("FAKE_BEARER_003"));

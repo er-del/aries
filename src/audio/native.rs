@@ -422,11 +422,7 @@ where
                         count += 1;
                     }
                 }
-                if count == 0 {
-                    0.0
-                } else {
-                    sum / count as f32
-                }
+                if count == 0 { 0.0 } else { sum / count as f32 }
             } else {
                 frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32
             };
@@ -646,7 +642,10 @@ mod tests {
         input(&samples, &info);
         let packet = packets.try_recv().unwrap().unwrap();
         assert_eq!(packet, [3_000; 320]);
-        assert_eq!(meter.diagnostics(VoiceDeviceState::Healthy).dropped_frames, 0);
+        assert_eq!(
+            meter.diagnostics(VoiceDeviceState::Healthy).dropped_frames,
+            0
+        );
     }
 
     #[test]
@@ -664,7 +663,10 @@ mod tests {
         });
         let mut input = capture_callback(config, tx, None, None, meter.clone());
         input(&vec![1_000i16; 640], &info);
-        assert_eq!(meter.diagnostics(VoiceDeviceState::Healthy).dropped_frames, 1);
+        assert_eq!(
+            meter.diagnostics(VoiceDeviceState::Healthy).dropped_frames,
+            1
+        );
     }
 
     #[test]
