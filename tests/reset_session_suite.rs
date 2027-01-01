@@ -85,24 +85,21 @@ async fn reset_drains_the_stream_rotates_authority_and_keeps_memory_and_mode() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn reset_cannot_clear_takeover_or_break_double_escape() {
+async fn reset_cannot_clear_a_one_escape_stop() {
     let io = Arc::new(Harness::default());
     let handle = io.start().await;
     handle.command("inspect".into()).await.unwrap();
-    let escape = || {
-        io.physical(InputKind::Key {
-            key: "Escape".into(),
-            pressed: true,
-        })
-    };
-    escape();
-    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
-    handle
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    assert_eq!(
+        handle.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    let _ = handle
         .reset_session(SessionResetReason::ProfileChanged)
-        .await
-        .unwrap();
-    assert_eq!(handle.status().await.unwrap().state, SessionState::Paused);
-    escape();
+        .await;
     assert_eq!(
         handle.status().await.unwrap().state,
         SessionState::Terminated

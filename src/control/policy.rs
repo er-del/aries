@@ -119,7 +119,12 @@ impl PolicyDecision {
         match (base, self) {
             (Allow | Review { .. }, Self::Deny(reason)) => Err(reason.refusal_code()),
             (Allow, Self::RequireReview { .. }) => review_id
-                .map(|review_id| Review { review_id })
+                .map(|review_id| Review {
+                    review_id,
+                    ask_action: crate::control::AskAction::ConfirmYesNo(
+                        crate::control::RiskCategory::UnclassifiedAction,
+                    ),
+                })
                 .ok_or(RefusalCode::ConfirmationUnavailable),
             (Review { .. }, _) if review_id.is_none() => Err(RefusalCode::ConfirmationUnavailable),
             (base, _) => Ok(base),

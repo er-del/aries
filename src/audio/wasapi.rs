@@ -1,7 +1,10 @@
 //! Keep WASAPI's native microphone layout, even for four-channel arrays.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -9,7 +12,8 @@ use cpal::{Error, ErrorKind, SupportedStreamConfig, SupportedStreamConfigRange};
 use tokio::sync::mpsc;
 
 use super::{
-    AudioError, AudioTap, CaptureEvent, Pcm, TAP_MIC_RATE_HZ, VoiceDeviceState, microphone,
+    AudioError, AudioMeter, AudioTap, CaptureEvent, Pcm, TAP_MIC_RATE_HZ, VoiceDeviceState,
+    microphone,
 };
 
 type Frames = mpsc::Sender<Result<Pcm, AudioError>>;
@@ -18,29 +22,57 @@ pub(super) async fn capture(
     tx: Frames,
     tap: Option<Arc<AudioTap>>,
     state: Arc<Mutex<VoiceDeviceState>>,
+    meter: Arc<AudioMeter>,
+    generation: u64,
+    active_generation: Arc<AtomicU64>,
 ) {
+    let meter_for_state = meter.clone();
+    let active_for_state = active_generation.clone();
     supervise(
         &tx,
         |events, stalled| {
             let tx = tx.clone();
             let tap = tap.clone();
+            let meter = meter.clone();
             async move {
-                tokio::task::spawn_blocking(move || microphone(tx, events, tap, stalled))
+                tokio::task::spawn_blocking(move || microphone(tx, events, tap, meter, stalled))
                     .await
                     .map_err(|e| Error::with_message(ErrorKind::Other, e.to_string()))?
             }
         },
         move |next| {
+            if active_for_state.load(Ordering::Acquire) != generation {
+                return;
+            }
             *state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
-            let (state, attempt) = match next {
-                VoiceDeviceState::Healthy => ("healthy", None),
-                VoiceDeviceState::Recovering { attempt } => ("recovering", Some(attempt)),
-                VoiceDeviceState::Degraded { .. } => ("degraded", None),
+            let (state_label, attempt, reason) = match &next {
+                VoiceDeviceState::Healthy => {
+                    meter_for_state.clear_error();
+                    meter_for_state.set_active(true);
+                    ("healthy", None, None)
+                }
+                VoiceDeviceState::Recovering { attempt } => {
+                    meter_for_state.reset_levels();
+                    ("recovering", Some(*attempt), None)
+                }
+                VoiceDeviceState::Degraded { reason } => {
+                    meter_for_state.record_error(reason.clone());
+                    meter_for_state.reset_levels();
+                    ("degraded", None, Some(reason.as_str()))
+                }
             };
-            tracing::info!(state, attempt, "microphone_state_changed");
+            tracing::info!(
+                state = state_label,
+                attempt,
+                reason,
+                "microphone_state_changed"
+            );
         },
     )
     .await;
+    if active_generation.load(Ordering::Acquire) == generation {
+        meter.reset_levels();
+    }
 }
 
 async fn supervise<S, F: Future<Output = Result<S, Error>>>(
@@ -132,13 +164,13 @@ pub(super) fn negotiate<S, I: IntoIterator<Item = SupportedStreamConfigRange>>(
     let rejected = |error: &Error| {
         matches!(
             error.kind(),
-            ErrorKind::UnsupportedConfig | ErrorKind::InvalidInput
-        ) || (error.kind() == ErrorKind::BackendError && native.is_some_and(|c| c.channels() > 2))
+            ErrorKind::UnsupportedConfig | ErrorKind::InvalidInput | ErrorKind::BackendError
+        )
     };
-    // On a stalled array try the other advertised layouts/formats first.
+    // On a stalled endpoint try the other advertised layouts/formats first.
     // Keep the native layout as a candidate even on four-channel-only devices.
     let fallback = match default {
-        Ok(config) if stalled && config.channels() > 2 => Ok(config),
+        Ok(config) if stalled => Ok(config),
         default => match default.and_then(&mut open) {
             Err(error) if rejected(&error) => Err(error),
             result => return result,
@@ -344,5 +376,45 @@ mod tests {
         .unwrap();
         assert_eq!(selected, range(SampleFormat::I16).with_max_sample_rate());
         assert_eq!(tried, [native, selected]);
+    }
+
+    #[test]
+    fn mono_backend_error_and_stall_fall_back_to_advertised_format() {
+        let native = SupportedStreamConfig::new(1, 48_000, Default::default(), SampleFormat::F32);
+        let alt = SupportedStreamConfigRange::new(
+            1,
+            48_000,
+            48_000,
+            Default::default(),
+            SampleFormat::I16,
+        );
+        let selected = negotiate(
+            Ok(native),
+            || Ok([alt]),
+            false,
+            |config| {
+                if config == native {
+                    Err(ErrorKind::BackendError.into())
+                } else {
+                    Ok(config)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.sample_format(), SampleFormat::I16);
+
+        let mut tried_stalled = Vec::new();
+        let selected_stalled = negotiate(
+            Ok(native),
+            || Ok([alt]),
+            true,
+            |config| {
+                tried_stalled.push(config);
+                Ok(config)
+            },
+        )
+        .unwrap();
+        assert_eq!(selected_stalled.sample_format(), SampleFormat::I16);
+        assert_eq!(tried_stalled, [selected_stalled]);
     }
 }

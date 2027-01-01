@@ -35,6 +35,7 @@ use aries::{
 
 mod doctor;
 #[cfg(target_os = "linux")]
+#[rustfmt::skip]
 mod headless;
 mod interactive;
 
@@ -430,7 +431,7 @@ async fn launch(
         &app,
         ledger,
         Some(&hud),
-        (!headless).then(aries::tray::platform_tray),
+        (!headless && !aries::tray::desktop_ui_running()).then(aries::tray::platform_tray),
         claim,
         resident.then(|| desktop.clone()),
     )?;
@@ -1116,7 +1117,7 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap) -> Result<(), Error> {
         return doctor::run(&app, all_routes, auth, cli.json, hud).await;
     }
     if matches!(cli.command, Some(Command::Ui)) {
-        return aries::ui::app::launch_desktop_ui();
+        return Err("Command::Ui must be started from the main thread".into());
     }
     match cli.command {
         Some(Command::Events { after, .. }) => {
@@ -1395,7 +1396,225 @@ fn interrupted() -> Error {
     })
 }
 
+/// Initialize the guarded in-process control runtime and `LocalHost` for `aries ui`.
+///
+/// Missing config or provider credentials degrade gracefully to disabled routes so
+/// the onboarding wizard and Settings window remain usable on first launch.
+async fn launch_ui_runtime(
+    cli: &Cli,
+) -> Result<
+    (
+        Arc<dyn aries::host::Host>,
+        aries::host::UiOverlayBridge,
+        Option<String>,
+    ),
+    Error,
+> {
+    let mut app = match cli_app_config(cli) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(target: "aries::cli", error = %err, "ui_config_fallback_default");
+            AppConfig::default()
+        }
+    };
+    let root = default_config_dir().ok_or("Home directory unavailable")?;
+    let store = aries::config::LayeredCredentialsStore::new(
+        aries::config::CredManStore::default(),
+        EnvFileStore::new(root.join("env")),
+    );
+    let saved_prefs = aries::ui::state::UiPreferences::load_from(
+        &aries::ui::state::UiPreferences::default_path(),
+    );
+    aries::ui::setup::set_hosted_screenshot_consent(saved_prefs.hosted_screenshot_consent);
+    aries::control::physical_gate::set_pause_settings(
+        saved_prefs.mouse_pauses,
+        saved_prefs.keyboard_pauses,
+    );
+    let permission_mode = aries::control::permission::load_authorized_mode();
+    aries::overlay::hud_snapshot::set_full_mode_indicator(permission_mode.is_full());
+
+    let desktop: Arc<dyn DesktopBackend> = {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("ARIES_TEST_FAKE_DESKTOP").is_some_and(|v| v == "1") {
+            Arc::new(desktop::FakeDesktop::new())
+        } else {
+            desktop::platform_desktop()?
+        }
+        #[cfg(not(debug_assertions))]
+        desktop::platform_desktop()?
+    };
+    desktop.configure_exclusions(&app.privacy.excluded_apps)?;
+
+    let ledger = Arc::new(JsonlLedger::new(root.join("telemetry"))?);
+    let models_toml_text = std::fs::read_to_string("config/models.toml")
+        .unwrap_or_else(|_| include_str!("../config/models.toml").to_string());
+    let custom_ep = {
+        let ep = saved_prefs.custom_endpoint.trim();
+        (!ep.is_empty()).then_some(ep)
+    };
+    let has_local_stt_route = |cfg: &AppConfig| {
+        let speech_id = cfg.routing.speech.provider();
+        speech_id != "disabled"
+            && cfg.providers.get(speech_id).is_some_and(|p| {
+                matches!(
+                    p.kind.as_str(),
+                    "openai-stt" | "openai-transcribe" | "openai-transcription"
+                ) && p.endpoint.as_deref().is_some_and(|ep| {
+                    matches!(
+                        aries::ui::stt_models::resolve_local_stt_endpoint(Some(ep)),
+                        Ok(Some(_))
+                    )
+                })
+            })
+    };
+    let mut startup_voice_notice: Option<String> = None;
+    let (models, mut control_runtime, _decision) = match saved_prefs.active_selection() {
+        None => {
+            app.routing.brain = "disabled".into();
+            if !has_local_stt_route(&app) {
+                app.routing.speech = "disabled".into();
+            }
+            app.routing.decide = "local".into();
+            app.routing.motor = "direct".into();
+            app.routing.verify = "os".into();
+            if let Err(err) = aries::models::routing::preflight_speech_endpoint(&app).await {
+                tracing::warn!(target: "aries::cli", error = %err, "ui_speech_preflight_failed");
+                startup_voice_notice = Some(err.to_string());
+                app.routing.speech = "disabled".into();
+            }
+            bind_runtime(&app, &store, ledger)?
+        }
+        Some((pid, mid)) => {
+            let mut ui_app = aries::ui::app::app_config_for_ui_selection_with_voice(
+                &models_toml_text,
+                Some(pid),
+                Some(mid),
+                custom_ep,
+                saved_prefs.voice_stays_local,
+                &saved_prefs.local_stt_model,
+                None,
+            )
+            .unwrap_or_else(|err| {
+                tracing::warn!(target: "aries::cli", error = %err, provider = pid, "ui_selection_config_invalid");
+                let mut disabled = app.clone();
+                disabled.routing.brain = "disabled".into();
+                if !has_local_stt_route(&disabled) {
+                    disabled.routing.speech = "disabled".into();
+                }
+                disabled
+            });
+            if !saved_prefs.voice_stays_local {
+                aries::ui::app::attach_cloud_stt_fallback(&mut ui_app, &store);
+            }
+            ui_app.control = app.control.clone();
+            ui_app.privacy = app.privacy.clone();
+            if let Err(err) =
+                aries::models::routing::preflight_speech_endpoint(&ui_app).await
+            {
+                tracing::warn!(target: "aries::cli", error = %err, "ui_speech_preflight_failed");
+                startup_voice_notice = Some(err.to_string());
+                ui_app.routing.speech = "disabled".into();
+            } else {
+                startup_voice_notice = aries::ui::app::speech_route_notice(
+                    &ui_app,
+                    saved_prefs.voice_stays_local,
+                );
+            }
+            match bind_runtime(&ui_app, &store, ledger.clone()) {
+                Ok(bound) => {
+                    app = ui_app;
+                    bound
+                }
+                Err(err) => {
+                    tracing::warn!(target: "aries::cli", error = %err, provider = pid, "ui_bind_selected_model_disabled");
+                    app.routing.brain = "disabled".into();
+                    if !has_local_stt_route(&app) {
+                        app.routing.speech = "disabled".into();
+                    }
+                    app.routing.decide = "local".into();
+                    app.routing.motor = "direct".into();
+                    app.routing.verify = "os".into();
+                    bind_runtime(&app, &store, ledger)?
+                }
+            }
+        }
+    };
+    control_runtime.handle_panel_locally = false;
+
+    // Platform audio opens devices lazily on capture/playback, so keeping it
+    // attached lets the user switch from no-model/HTTP to a live voice model mid-session.
+    let audio = match audio::platform_audio_with_tap(Some(audio::AudioTap::new())) {
+        Ok(audio) => Some(audio),
+        Err(err) => {
+            tracing::warn!(target: "aries::cli", error = %err, "ui_audio_unavailable");
+            None
+        }
+    };
+
+    let (overlay, overlay_bridge) = aries::host::UiOverlayBridge::new();
+    let mut control_config = control::ControlConfig::from(&app);
+    // Load permission mode ONLY from sealed local Credential Manager consent, never from config.toml.
+    control_config.permission_mode = permission_mode;
+    control_config.mouse_pauses = saved_prefs.mouse_pauses;
+    control_config.keyboard_pauses = saved_prefs.keyboard_pauses;
+    control_config.ui_memory_enabled = true;
+
+    let control = ControlHandle::start_with_runtime(
+        control_config,
+        desktop,
+        overlay,
+        audio.clone(),
+        models,
+        control_runtime,
+    )
+    .await?;
+    let host: Arc<dyn aries::host::Host> = Arc::new(
+        aries::host::LocalHost::new(control)
+            .with_monitor(app.control.monitor_id.clone())
+            .with_audio(audio),
+    );
+    Ok((host, overlay_bridge, startup_voice_notice))
+}
+
 fn start(cli: Cli, mut bootstrap: Bootstrap) -> Result<(), Error> {
+    if matches!(cli.command, Some(Command::Ui)) {
+        #[cfg(windows)]
+        let Some(instance_guard) = aries::ui::app::acquire_default_ui_instance_guard() else {
+            return Ok(());
+        };
+        let runtime = tokio::runtime::Runtime::new()
+            .inspect_err(|e| bootstrap.fail(StartupStage::Runtime, e))?;
+        let (host, overlay_bridge, startup_voice_notice) =
+            match runtime.block_on(launch_ui_runtime(&cli)) {
+                Ok(value) => value,
+                Err(e) => {
+                    bootstrap.fail(StartupStage::Runtime, e.as_ref());
+                    runtime.shutdown_background();
+                    aries::subprocess::shutdown();
+                    return Err(e);
+                }
+            };
+        #[cfg(windows)]
+        unsafe {
+            // Detach the auto-allocated console only after the control runtime starts
+            // cleanly, so startup diagnostics remain visible when launched from a terminal.
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
+        let result = aries::ui::app::launch_desktop_ui(
+            host,
+            overlay_bridge,
+            runtime.handle().clone(),
+            startup_voice_notice,
+            #[cfg(windows)]
+            instance_guard,
+        );
+        if let Err(e) = &result {
+            bootstrap.fail(StartupStage::Runtime, e.as_ref());
+        }
+        runtime.shutdown_background();
+        aries::subprocess::shutdown();
+        return result;
+    }
     let runtime =
         tokio::runtime::Runtime::new().inspect_err(|e| bootstrap.fail(StartupStage::Runtime, e))?;
     let owns_shutdown = matches!(

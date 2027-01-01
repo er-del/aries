@@ -1536,6 +1536,7 @@ mod tests {
             HudPresentation::Trusted(TrustedPresentation::DesktopReview {
                 prompt,
                 preview: None,
+                ask_action: crate::control::AskAction::default(),
             }),
         )]
     }

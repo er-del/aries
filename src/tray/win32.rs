@@ -13,19 +13,53 @@ pub(crate) fn menu_items(panel: &QuickPanel) -> Vec<MenuItem> {
     let status = format!("Status: {} · {mode_text}", panel.status_label());
     let mut items = vec![
         (status, None),
-        ("Open Aries".into(), Some(PanelAction::OpenConsole)),
+        ("Command Bar (Alt+A)".into(), Some(PanelAction::TogglePanel)),
+        ("Toggle Mic (Alt+Space)".into(), Some(PanelAction::ToggleMute)),
+        ("Stop (Alt+S)".into(), Some(PanelAction::Stop)),
     ];
     if panel.session_state == Some(crate::control::SessionState::Paused) {
         items.push(("Resume".into(), Some(PanelAction::Resume)));
     } else {
         items.push(("Pause".into(), Some(PanelAction::Pause)));
     }
-    items.push(("Stop".into(), Some(PanelAction::Stop)));
+    items.push(("---".into(), None));
+    if let Some(title) = panel.active_session_title.as_deref().filter(|s| !s.is_empty()) {
+        items.push((format!("Session: {title}"), None));
+    }
+    items.push(("New Session".into(), Some(PanelAction::NewSession)));
+    for (id, title, is_active) in panel.sessions.iter().take(5) {
+        if !is_active {
+            items.push((
+                format!("Switch to: {title}"),
+                Some(PanelAction::SwitchSession(id.clone())),
+            ));
+        }
+    }
     if full {
+        items.push(("---".into(), None));
         items.push(("Switch to Ask".into(), Some(PanelAction::SwitchToAsk)));
     }
+    items.push(("---".into(), None));
+    items.push(("Open Aries".into(), Some(PanelAction::OpenConsole)));
     items.push(("Quit".into(), Some(PanelAction::Quit)));
     items
+}
+
+/// Benson-inspired status dot color (BGRA) for the tray icon corner badge.
+#[allow(dead_code)]
+pub(crate) fn status_dot_bgra(panel: &QuickPanel, full: bool) -> ([u8; 4], bool) {
+    if full {
+        return ([0x26, 0x26, 0xdc, 0xff], false); // Red badge in Full mode
+    }
+    match panel.session_state {
+        Some(crate::control::SessionState::Paused) => ([0x8e, 0x8e, 0x93, 0xff], true), // Muted gray, dimmed
+        Some(crate::control::SessionState::Listening) => ([0xff, 0xc7, 0x3a, 0xff], false), // Cyan
+        Some(crate::control::SessionState::Running) => ([0xff, 0x94, 0x2e, 0xff], false), // Azure
+        Some(crate::control::SessionState::Reviewing) => ([0x40, 0xb3, 0xff, 0xff], false), // Amber
+        Some(crate::control::SessionState::Terminated) => ([0x52, 0x52, 0xff, 0xff], false), // Red
+        Some(crate::control::SessionState::Ready) => ([0x60, 0xb4, 0x30, 0xff], false), // Green
+        _ => ([0xff, 0x8e, 0x82, 0xff], false), // Indigo / standby
+    }
 }
 
 #[cfg(test)]
@@ -44,7 +78,10 @@ mod tray_safety_tests {
                 "tray menu must NEVER offer Switch to Full"
             );
             assert!(items.iter().any(|(l, _)| l == "Open Aries"));
-            assert!(items.iter().any(|(l, _)| l == "Stop"));
+            assert!(items.iter().any(|(l, _)| l == "Command Bar (Alt+A)"));
+            assert!(items.iter().any(|(l, _)| l == "Toggle Mic (Alt+Space)"));
+            assert!(items.iter().any(|(l, _)| l == "New Session"));
+            assert!(items.iter().any(|(l, _)| l.starts_with("Stop")));
             assert!(items.iter().any(|(l, _)| l == "Quit"));
             if full {
                 assert!(items.iter().any(|(l, _)| l == "Switch to Ask"));
@@ -60,6 +97,18 @@ mod tray_safety_tests {
         assert_eq!(px.len(), 16 * 16);
         assert!(!mask.is_empty());
         assert!(px.iter().any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn benson_status_dot_colors_cover_modes() {
+        let mut p = QuickPanel {
+            session_state: Some(crate::control::SessionState::Paused),
+            ..Default::default()
+        };
+        assert!(status_dot_bgra(&p, false).1); // dimmed when paused
+        p.session_state = Some(crate::control::SessionState::Listening);
+        assert!(!status_dot_bgra(&p, false).1);
+        assert_eq!(status_dot_bgra(&p, true).0, [0x26, 0x26, 0xdc, 0xff]);
     }
 }
 
@@ -131,7 +180,12 @@ pub(crate) fn helmet(size: usize) -> (Vec<[u8; 4]>, Vec<u8>) {
 }
 
 #[cfg(target_os = "windows")]
-pub use os::start;
+pub use os::{desktop_ui_running, start};
+
+#[cfg(not(target_os = "windows"))]
+pub fn desktop_ui_running() -> bool {
+    false
+}
 
 #[cfg(target_os = "windows")]
 mod os {
@@ -141,36 +195,64 @@ mod os {
     use std::{
         cell::{Cell, OnceCell},
         ptr::{null, null_mut},
-        sync::{Arc, mpsc},
+        sync::{Arc, Mutex, mpsc},
         thread,
     };
     use tokio::sync::broadcast;
     use windows_sys::{
         Win32::{
             Foundation::{
-                ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+                CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError,
+                HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
             },
             Graphics::Gdi::{CreateBitmap, DeleteObject},
-            System::LibraryLoader::GetModuleHandleW,
+            System::{
+                LibraryLoader::GetModuleHandleW,
+                Threading::{CreateMutexW, OpenMutexW},
+            },
             UI::{
                 HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
                 Shell::{
-                    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_SELECT,
-                    NOTIFYICONDATAW, Shell_NotifyIconW,
+                    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                    NIN_SELECT, NOTIFYICONDATAW, Shell_NotifyIconW,
                 },
                 WindowsAndMessaging::*,
             },
         },
-        core::w,
+        core::{GUID, w},
     };
 
     const CALLBACK: u32 = WM_APP + 2;
     const PING: u32 = WM_APP + 3;
+    const SYNCHRONIZE_RIGHT: u32 = 0x0010_0000;
+    /// Stable Shell icon identity so Windows replaces stale entries instead of duplicating them.
+    const ARIES_TRAY_GUID: GUID = GUID {
+        data1: 0x4E8A_7C31,
+        data2: 0x9B24,
+        data3: 0x4F6D,
+        data4: [0xA1, 0xE5, 0x73, 0x2C, 0x9D, 0x0B, 0x41, 0x18],
+    };
     type MenuState = (Vec<MenuItem>, String);
+
+    pub fn desktop_ui_running() -> bool {
+        unsafe {
+            let handle = OpenMutexW(
+                SYNCHRONIZE_RIGHT,
+                0,
+                w!("Local\\Aries.DesktopUi.SingleInstance"),
+            );
+            if handle.is_null() {
+                false
+            } else {
+                CloseHandle(handle);
+                true
+            }
+        }
+    }
 
     struct Host {
         hwnd: isize,
-        thread: Option<thread::JoinHandle<()>>,
+        thread: Mutex<Option<thread::JoinHandle<()>>>,
         status: watch::Receiver<TrayAvailability>,
         actions: broadcast::Sender<PanelAction>,
         menu: watch::Sender<MenuState>,
@@ -200,18 +282,31 @@ mod os {
             unsafe { PostMessageW(self.hwnd as HWND, PING, 0, 0) };
             Ok(())
         }
-    }
-
-    impl Drop for Host {
-        fn drop(&mut self) {
-            if let Some(thread) = self.thread.take() {
+        fn shutdown(&self) {
+            let handle = self.thread.lock().ok().and_then(|mut g| g.take());
+            if let Some(thread) = handle {
                 unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
                 let _ = thread.join();
             }
         }
     }
 
+    impl Drop for Host {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
     pub fn start() -> Arc<dyn TrayHost> {
+        let owner_mutex = unsafe { CreateMutexW(null(), 0, w!("Local\\Aries.Tray.Owner")) };
+        if owner_mutex.is_null() {
+            return Arc::new(NoopTrayHost);
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(owner_mutex) };
+            return Arc::new(NoopTrayHost);
+        }
+        let owner_raw = owner_mutex as isize;
         let (ready, window) = mpsc::sync_channel(1);
         let (status, rx) = watch::channel(TrayAvailability::Unavailable);
         let (actions, _) = broadcast::channel(32);
@@ -224,8 +319,10 @@ mod os {
             .name("aries-tray".into())
             .spawn(move || {
                 run(ready, status, sender, items);
+                unsafe { CloseHandle(owner_raw as HANDLE) };
             })
         else {
+            unsafe { CloseHandle(owner_mutex) };
             return Arc::new(NoopTrayHost);
         };
         let Ok(hwnd) = window.recv() else {
@@ -234,7 +331,7 @@ mod os {
         };
         Arc::new(Host {
             hwnd,
-            thread: Some(thread),
+            thread: Mutex::new(Some(thread)),
             status: rx,
             actions,
             menu,
@@ -284,7 +381,15 @@ mod os {
             }
         }
         fn register(&self) {
-            taskbar_created(&self.status, || self.publish(NIM_ADD));
+            taskbar_created(&self.status, || {
+                if self.publish(NIM_ADD) {
+                    true
+                } else {
+                    // Remove any lingering ghost entry registered with the same GUID and retry.
+                    unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data) };
+                    self.publish(NIM_ADD)
+                }
+            });
         }
         fn verify(&self) {
             if !self.publish(NIM_MODIFY) {
@@ -339,7 +444,32 @@ mod os {
         })
     }
 
+    fn enable_dark_menus() {
+        // Windows 10 1903+ / Windows 11 native dark context menu (uxtheme ordinal 135/136).
+        unsafe {
+            let dll: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+            let h = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(dll.as_ptr());
+            if !h.is_null() {
+                if let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    h,
+                    135usize as *const u8,
+                ) {
+                    let set_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+                    let _ = set_mode(2); // ForceDark
+                }
+                if let Some(f) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    h,
+                    136usize as *const u8,
+                ) {
+                    let flush: extern "system" fn() = std::mem::transmute(f);
+                    flush();
+                }
+            }
+        }
+    }
+
     fn popup(hwnd: HWND, items: &[MenuItem]) -> i32 {
+        enable_dark_menus();
         unsafe {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt) == 0 {
@@ -350,6 +480,13 @@ mod os {
                 return 0;
             }
             for (index, (label, action)) in items.iter().enumerate() {
+                if label == "---" {
+                    if AppendMenuW(menu, MF_SEPARATOR, 0, null()) == 0 {
+                        DestroyMenu(menu);
+                        return 0;
+                    }
+                    continue;
+                }
                 let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
                 let flags = if action.is_none() {
                     MF_STRING | MF_GRAYED
@@ -441,8 +578,9 @@ mod os {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
                 uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uFlags: NIF_GUID | NIF_ICON | NIF_MESSAGE | NIF_TIP,
                 uCallbackMessage: CALLBACK,
+                guidItem: ARIES_TRAY_GUID,
                 ..Default::default()
             };
             TRAY.with(|cell| {

@@ -436,7 +436,8 @@ async fn exercise(
         }
     );
     let action = match fault {
-        Control | Http500 => ExternalAction::Update(crate::support::query_click("Draft tab")),
+        // Known-safe label: unknown query labels now require confirmation (b064c42 gate).
+        Control | Http500 => ExternalAction::Update(crate::support::query_click("New tab")),
         FocusSteal => ExternalAction::Update(click(1)),
         _ => hold(fault == DestroyWindow),
     };
@@ -451,7 +452,7 @@ async fn exercise(
                 early=&mut task=>panic!("no grounding request: {early:?}"),
             };
             let post = crate::grounding::request(&mut socket).await;
-            assert!(post.body.to_string().contains("Draft tab"));
+            assert!(post.body.to_string().contains("New tab"));
             burst.through(750).await;
             let (status, body) = if fault == Control {
                 (

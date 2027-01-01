@@ -1,14 +1,11 @@
-//! Real command executor for the floating Aries surface (`Orb / Pill / Panel`).
+//! Command adapter for the floating Aries surface (`Orb / Pill / Panel`).
 //!
-//! Routes submitted user commands through:
-//! 1. Own-hotkey chord guard (`is_own_hotkey_chord`)
-//! 2. `instant::match_intent` (offline fast path: `"open Notepad"`, `"scroll down"`,
-//!    `"minimize this"`, `"close this"`, `"press ..."`, `"next/previous tab"`, `"zoom"`, `"type ..."`)
-//! 3. Single Aries permission gate (`evaluate_permission_gate`) — hard blocks refuse in both
-//!    modes; risky actions in Ask mode return `ExecutionResult::NeedsConfirmation` so the UI
-//!    opens `ConfirmPromptWindow` (physical input required to approve).
-//! 4. Previous-foreground focus restoration before sending input so Aries never targets itself.
-//! 5. Append-only `ActionLogRecord` written to `%LOCALAPPDATA%\Aries\telemetry\action_log-*.jsonl`.
+//! Submits user commands through the single in-process `Host` control plane
+//! (`Host` -> `ControlHandle` -> `Owner` -> `instant::parse_aries` / Brain ->
+//! `PolicyGate` / permission gate / preflight / `Driver` / verification / logging).
+//!
+//! This module contains no Win32 input injection, no foreign-window focus or show
+//! calls, no independent permission gating, and no parallel instant parser.
 
 use std::{
     path::Path,
@@ -16,47 +13,48 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
 };
 
 use uuid::Uuid;
 
 use crate::{
     control::{
-        Action, Update,
-        permission::{
-            ActionSource, GateDecision, PermissionMode, RiskCategory, evaluate_permission_gate,
-            load_authorized_mode,
-        },
+        CommandOrigin, CommandOutcome as ControlCommandOutcome, ExecutionMode, PauseCause,
+        SessionState,
+        permission::{ActionSource, PermissionMode, RiskCategory},
     },
-    desktop::{DesktopBackend, MouseButton, NormPoint},
-    instant::{self, Intent},
+    host::{Host, HostError},
     telemetry::{
         ActionLogRecord, ActionOutcome, JsonlLedger, TelemetryEvent, TelemetrySink,
         action_log::{now_unix_ms, redact_secrets},
     },
 };
 
-use super::is_own_hotkey_chord;
-
 static MANUAL_PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// Set or clear manual pause state for instant typing commands.
+/// Set or clear manual pause state for surface status coordination.
 pub fn set_manual_paused(paused: bool) {
     MANUAL_PAUSED.store(paused, Ordering::Release);
 }
 
-/// Return true while a user-initiated manual pause is active.
-pub fn is_manual_paused() -> bool {
-    MANUAL_PAUSED.load(Ordering::Acquire)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
-    Done { title: String, detail: String, model_calls: u32 },
-    Failed { title: String, detail: String },
-    Stopped { title: String, detail: String },
-    DelegateModel { prompt: String },
+    Done {
+        title: String,
+        detail: String,
+        model_calls: u32,
+    },
+    Failed {
+        title: String,
+        detail: String,
+    },
+    Stopped {
+        title: String,
+        detail: String,
+    },
+    DelegateModel {
+        prompt: String,
+    },
     NeedsConfirmation {
         command_text: String,
         action_summary: String,
@@ -67,52 +65,15 @@ pub enum CommandOutcome {
     },
 }
 
-/// Pure check converting an `Intent` into a representative `Update` for the permission gate.
-pub fn update_for_intent(intent: &Intent, _raw_text: &str) -> Update {
-    match intent {
-        Intent::Open { target } => Update::SemanticAction {
-            intent: if target.starts_with("http://") || target.starts_with("https://") {
-                "open_url".into()
-            } else {
-                "launch_app".into()
-            },
-            target: target.clone(),
-            expected_effect: format!("Open {target}"),
-        },
-        Intent::Scroll { dx: _, dy, pages } => Update::Ready(Action::Scroll {
-            target: crate::models::Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-            delta: if *dy != 0 { *dy } else { (*pages * 600.0) as i32 },
-        }),
-        Intent::RepeatScroll { dx: _, dy, scale } => Update::Ready(Action::Scroll {
-            target: crate::models::Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-            delta: (*dy as f64 * *scale) as i32,
-        }),
-        Intent::Press { keys } => Update::Ready(Action::Key {
-            chord: keys.iter().map(|s| (*s).to_string()).collect(),
-        }),
-        Intent::Click { button, count } => Update::Ready(Action::Click {
-            target: crate::models::Target::Point(NormPoint { x: 0.5, y: 0.5 }),
-            button: match button {
-                instant::MouseClickButton::Left => MouseButton::Left,
-                instant::MouseClickButton::Right => MouseButton::Right,
-                instant::MouseClickButton::Middle => MouseButton::Middle,
-            },
-            count: *count,
-        }),
-        Intent::Type { text } => Update::Ready(Action::Text(text.clone())),
-        Intent::Minimize => Update::SemanticAction {
-            intent: "minimize_window".into(),
-            target: "active".into(),
-            expected_effect: "Minimize active window".into(),
-        },
-        Intent::Close => Update::SemanticAction {
-            intent: "close_window".into(),
-            target: "active".into(),
-            expected_effect: "Close active window".into(),
-        },
-        Intent::CloseTab => Update::Ready(Action::Key {
-            chord: vec!["ctrl".into(), "w".into()],
-        }),
+/// Map the UI execution style selector to the control-plane `ExecutionMode`.
+/// Permission elevation (Ask vs. Full) is never decided here; it lives exclusively
+/// in the control runtime's authorized permission state.
+pub fn execution_mode_for_style(execution_style: &str) -> ExecutionMode {
+    match execution_style {
+        "dry-run" => ExecutionMode::DryRun,
+        "guide" => ExecutionMode::Guide,
+        "background" | "drive" => ExecutionMode::Standard,
+        _ => ExecutionMode::Standard,
     }
 }
 
@@ -170,10 +131,12 @@ pub fn find_latest_telemetry_action_log(data_dir: &Path) -> Option<std::path::Pa
     None
 }
 
-/// Execute a user command coming from the floating Pill/Panel.
-/// Runs off the UI thread. Restores focus to `target_hwnd` before sending any input.
+/// Submit a user command from the floating Pill/Panel through `Host` with default
+/// `"background"` execution style. Must run off the UI thread.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_surface_command(
+    host: &dyn Host,
+    runtime_handle: &tokio::runtime::Handle,
     raw_text: &str,
     target_hwnd: Option<isize>,
     target_title: &str,
@@ -184,6 +147,44 @@ pub fn execute_surface_command(
     approved_once: bool,
     has_provider_ready: bool,
 ) -> CommandOutcome {
+    execute_surface_command_with_style(
+        host,
+        runtime_handle,
+        raw_text,
+        target_hwnd,
+        target_title,
+        bar_hotkey,
+        stop_hotkey,
+        data_dir,
+        stop_flag,
+        approved_once,
+        has_provider_ready,
+        "background",
+    )
+}
+
+/// Submit a user command from the floating Pill/Panel through `Host`, honoring the
+/// 4 execution styles:
+/// `"dry-run"` (preview only), `"guide"` (explain only), `"background"` (Standard),
+/// and `"drive"` (Standard; Full mode only when sealed-authorized in control).
+///
+/// Must run off the UI thread. All parsing, permission gating, own-window checks,
+/// preflight, verification, modifier release, and action logging happen in control.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_surface_command_with_style(
+    host: &dyn Host,
+    runtime_handle: &tokio::runtime::Handle,
+    raw_text: &str,
+    _target_hwnd: Option<isize>,
+    _target_title: &str,
+    _bar_hotkey: &str,
+    _stop_hotkey: &str,
+    _data_dir: &Path,
+    stop_flag: &Arc<AtomicBool>,
+    _approved_once: bool,
+    _has_provider_ready: bool,
+    execution_style: &str,
+) -> CommandOutcome {
     let text = raw_text.trim();
     if text.is_empty() {
         return CommandOutcome::Failed {
@@ -192,556 +193,776 @@ pub fn execute_surface_command(
         };
     }
     if stop_flag.load(Ordering::Acquire) {
-        release_all_modifiers();
+        let _ = runtime_handle.block_on(host.stop());
         return CommandOutcome::Stopped {
             title: "Stopped".into(),
             detail: "Task was cancelled.".into(),
         };
     }
 
-    let mode = load_authorized_mode();
-
-    // Also allow plain `"open notepad"` / `"open calc"` / `"launch ..."` reliably even if
-    // capitalization differs.
-    let intent = match_surface_intent(text, target_title);
-
-    let Some(intent) = intent else {
-        // Run the permission gate even for non-instant text (blocks escalation / download-pipe).
-        let check = Update::Ready(Action::Text(text.to_string()));
-        if let GateDecision::HardBlock(reason) = evaluate_permission_gate(mode, &check, None, false)
-        {
-            log_action(
-                data_dir,
-                ActionSource::Operator,
-                mode,
-                "blocked",
-                text,
-                None,
-                ActionOutcome::ModeBlocked,
-                Some(reason.message().into()),
-            );
-            return CommandOutcome::Failed {
-                title: "Blocked by safety policy".into(),
-                detail: reason.message().into(),
-            };
-        }
-        return if !has_provider_ready {
-            CommandOutcome::Failed {
-                title: "Offline commands only".into(),
-                detail: "No API key or local model is ready for multi-step tasks. Try \"open Notepad\", \"scroll down\", or \"minimize this\", or open Models to configure a provider.".into(),
-            }
-        } else {
-            CommandOutcome::DelegateModel {
-                prompt: text.to_string(),
-            }
-        };
-    };
-
-    // Guard against synthesizing Aries's own hotkeys.
-    if let Intent::Press { ref keys } = intent {
-        let chord = keys.join("+");
-        if is_own_hotkey_chord(&chord, bar_hotkey, stop_hotkey) {
-            log_action(
-                data_dir,
-                ActionSource::Instant,
-                mode,
-                "key",
-                &chord,
-                None,
-                ActionOutcome::Blocked,
-                Some("Cannot synthesize Aries own hotkey".into()),
-            );
-            return CommandOutcome::Failed {
-                title: "Blocked hotkey".into(),
-                detail: "Aries cannot press its own command bar or stop shortcut.".into(),
-            };
-        }
-    }
-
-    // Check own-window guard on window-targeting commands.
-    let target_is_own = target_hwnd.is_some_and(is_own_window_raw);
-    let targets_active_window = matches!(
-        intent,
-        Intent::Minimize | Intent::Close | Intent::Scroll { .. } | Intent::RepeatScroll { .. }
-            | Intent::Press { .. } | Intent::CloseTab | Intent::Type { .. } | Intent::Click { .. }
-    );
-    let update = update_for_intent(&intent, text);
-    let gate = evaluate_permission_gate(
-        mode,
-        &update,
-        None,
-        targets_active_window && target_is_own && !matches!(intent, Intent::Open { .. }),
-    );
-    if let GateDecision::HardBlock(reason) = gate {
-        log_action(
-            data_dir,
-            ActionSource::Instant,
-            mode,
-            "instant",
-            text,
-            None,
-            ActionOutcome::Blocked,
-            Some(reason.message().into()),
-        );
+    // Apply the requested execution mode before submitting; refuse to dispatch if
+    // the control plane cannot apply the mode so we never run less strictly than asked.
+    // A previous user-initiated Pause/Stop left Owner in Paused or Terminated; recover
+    // once because the user is explicitly submitting a brand-new command. Safety
+    // pauses (physical takeover, review rejection, ...) are never auto-resumed here.
+    let mode = execution_mode_for_style(execution_style);
+    if let Err(detail) = recover_for_new_command(host, runtime_handle) {
         return CommandOutcome::Failed {
-            title: "Blocked by safety policy".into(),
-            detail: reason.message().into(),
+            title: "Action failed".into(),
+            detail,
+        };
+    }
+    if let Err(err) = runtime_handle.block_on(host.set_execution_mode(mode)) {
+        return CommandOutcome::Failed {
+            title: "Action failed".into(),
+            detail: format!("Could not set execution mode: {err}"),
         };
     }
 
-    // In Ask mode, confirm closing windows or risky gate categories before acting.
-    if !approved_once && mode == PermissionMode::Ask {
-        let confirm_cat = match gate {
-            GateDecision::Confirm(cat) => Some(cat),
-            GateDecision::Allow if matches!(intent, Intent::Close) => Some(RiskCategory::Deleting),
-            _ => None,
-        };
-        if let Some(category) = confirm_cat {
-            log_action(
-                data_dir,
-                ActionSource::Instant,
-                mode,
-                "confirm",
-                text,
-                Some(category),
-                ActionOutcome::WaitingConfirmation,
-                Some("Ask mode confirmation required".into()),
-            );
-            return CommandOutcome::NeedsConfirmation {
-                command_text: text.to_string(),
-                action_summary: text.to_string(),
-                category,
-                target_app: "Active window".into(),
-                target_window: target_title.to_string(),
-                target_hwnd,
-            };
-        }
-    }
-
-    // Check cancellation before dispatching.
+    // Re-check cancellation right before submitting to control.
     if stop_flag.load(Ordering::Acquire) {
-        release_all_modifiers();
+        let _ = runtime_handle.block_on(host.stop());
         return CommandOutcome::Stopped {
             title: "Stopped".into(),
             detail: "Stopped before sending input.".into(),
         };
     }
 
-    // Execute real desktop action through the single gate-protected input/native layer!
-    let exec_res = dispatch_instant_win32(&intent, target_hwnd, mode, stop_flag);
-    match exec_res {
-        Ok((kind, title, detail)) => {
-            log_action(
-                data_dir,
-                ActionSource::Instant,
-                mode,
-                kind,
-                text,
-                None,
-                ActionOutcome::Dispatched,
-                None,
-            );
+    let mut result =
+        runtime_handle.block_on(host.command(CommandOrigin::LocalText, text.to_string()));
+    if !stop_flag.load(Ordering::Acquire)
+        && matches!(
+            result,
+            Err(HostError::Blocked(
+                SessionState::Paused | SessionState::Terminated
+            ))
+        )
+    {
+        // A pause/stop landed between the status check and dispatch. The blocked
+        // command was never dispatched; re-check the cause before one retry.
+        match recover_for_new_command(host, runtime_handle) {
+            Ok(true) => {
+                if let Err(err) = runtime_handle.block_on(host.set_execution_mode(mode)) {
+                    return CommandOutcome::Failed {
+                        title: "Action failed".into(),
+                        detail: format!("Could not set execution mode: {err}"),
+                    };
+                }
+                result = runtime_handle
+                    .block_on(host.command(CommandOrigin::LocalText, text.to_string()));
+            }
+            Ok(false) => {}
+            Err(detail) => {
+                return CommandOutcome::Failed {
+                    title: "Action failed".into(),
+                    detail,
+                };
+            }
+        }
+    }
+    map_control_result(text, execution_style, stop_flag, result)
+}
+
+/// A brand-new user command may recover a pause the user caused themselves
+/// (Pause hotkey/manual pause) or a session stopped by Stop. Safety pauses
+/// (physical takeover, external input, monitor loss, no progress, review
+/// rejection) stay paused until the user resumes from Aries.
+fn auto_recoverable_pause(cause: Option<PauseCause>) -> bool {
+    matches!(cause, None | Some(PauseCause::Operator))
+}
+
+/// Make the session dispatchable for a brand-new user command, or explain why
+/// it cannot be recovered. If status cannot be read, recovery is skipped and
+/// control decides (it refuses a paused session).
+fn recover_for_new_command(
+    host: &dyn Host,
+    runtime_handle: &tokio::runtime::Handle,
+) -> Result<bool, String> {
+    let status = match runtime_handle.block_on(host.status()) {
+        Ok(status) => status,
+        Err(_) => return Ok(false),
+    };
+    match status.state {
+        SessionState::Paused => {
+            if !auto_recoverable_pause(status.pause_cause) {
+                let cause = status
+                    .pause_cause
+                    .map(|cause| format!("{cause:?}"))
+                    .unwrap_or_else(|| "error".into());
+                return Err(format!(
+                    "Session is paused for safety ({cause}). Resume from Aries before sending a new command."
+                ));
+            }
+            runtime_handle
+                .block_on(host.resume())
+                .map_err(|err| format!("Could not resume session: {err}"))?;
+            Ok(true)
+        }
+        SessionState::Terminated => {
+            runtime_handle
+                .block_on(host.reset_session())
+                .map_err(|err| format!("Could not reset session: {err}"))?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn map_control_result(
+    text: &str,
+    execution_style: &str,
+    stop_flag: &Arc<AtomicBool>,
+    result: Result<ControlCommandOutcome, HostError>,
+) -> CommandOutcome {
+    match result {
+        Ok(ControlCommandOutcome::Planned) | Ok(ControlCommandOutcome::Completed)
+            if execution_style == "dry-run" =>
+        {
             CommandOutcome::Done {
-                title,
-                detail,
+                title: "Preview only".into(),
+                detail: format!("Would run: {text} (no clicks or typing sent)."),
                 model_calls: 0,
             }
         }
-        Err(err) if stop_flag.load(Ordering::Acquire) => {
-            release_all_modifiers();
-            log_action(
-                data_dir,
-                ActionSource::Instant,
-                mode,
-                "instant",
-                text,
-                None,
-                ActionOutcome::Stopped,
-                Some(err),
-            );
+        Ok(ControlCommandOutcome::Planned) | Ok(ControlCommandOutcome::Completed)
+            if execution_style == "guide" =>
+        {
+            CommandOutcome::Done {
+                title: "Guide mode".into(),
+                detail: format!("Next step for you: {text} (desktop input disabled)."),
+                model_calls: 0,
+            }
+        }
+        Ok(ControlCommandOutcome::Planned) => CommandOutcome::Done {
+            title: "Planned".into(),
+            detail: format!("Planned: {text}"),
+            model_calls: 0,
+        },
+        Ok(ControlCommandOutcome::Completed) => CommandOutcome::Done {
+            title: "Done".into(),
+            detail: text.to_string(),
+            model_calls: 0,
+        },
+        Ok(ControlCommandOutcome::AppliedUnverified) => CommandOutcome::Done {
+            title: "Done (unverified)".into(),
+            detail: format!("{text} — sent, awaiting verification."),
+            model_calls: 0,
+        },
+        Ok(ControlCommandOutcome::Stopped) | Ok(ControlCommandOutcome::Cancelled) => {
             CommandOutcome::Stopped {
                 title: "Stopped".into(),
-                detail: "Action cancelled by Stop hotkey.".into(),
+                detail: "Task was cancelled.".into(),
             }
         }
-        Err(err) => {
-            release_all_modifiers();
-            log_action(
-                data_dir,
-                ActionSource::Instant,
-                mode,
-                "instant",
-                text,
-                None,
-                ActionOutcome::Failed,
-                Some(err.clone()),
-            );
-            CommandOutcome::Failed {
-                title: "Action failed".into(),
-                detail: err,
-            }
-        }
-    }
-}
-
-/// Match instant commands, also accepting short friendly aliases like `"open notepad"`.
-pub fn match_surface_intent(text: &str, active_app: &str) -> Option<Intent> {
-    let app = if active_app.is_empty() {
-        None
-    } else {
-        Some(active_app)
-    };
-    if let Some(intent) = instant::match_intent(text, None, Instant::now(), app) {
-        return Some(intent);
-    }
-    let trimmed = text.trim().trim_end_matches(['.', '!', '?']);
-    let lower = trimmed.to_ascii_lowercase();
-    for prefix in ["open ", "launch ", "start "] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            let name = trimmed[prefix.len()..].trim();
-            if !name.is_empty()
-                && name.len() <= 60
-                && !name.contains(['&', '|', ';', '`', '$', '\r', '\n'])
-                && !rest.contains(" and ")
-                && !rest.contains(" then ")
-            {
-                return Some(Intent::Open {
-                    target: name.to_string(),
-                });
-            }
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn is_own_window_raw(hwnd: isize) -> bool {
-    crate::desktop::win32::is_own_window_id(&format!("0x{:x}", hwnd as usize))
-}
-#[cfg(not(windows))]
-fn is_own_window_raw(_hwnd: isize) -> bool {
-    false
-}
-
-#[cfg(windows)]
-pub fn release_all_modifiers() {
-    crate::desktop::win32::release_all_modifiers();
-}
-#[cfg(not(windows))]
-pub fn release_all_modifiers() {}
-
-#[cfg(windows)]
-fn restore_foreground(target_hwnd: Option<isize>) -> Result<isize, String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsIconic, IsWindow, SW_RESTORE, SetForegroundWindow, ShowWindow,
-    };
-    let Some(raw) = target_hwnd else {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg.is_null() {
-            return Err("No target window is active. Switch to a window first.".into());
-        }
-        let val = fg as isize;
-        if is_own_window_raw(val) {
-            return Err("Blocked: Aries cannot act on its own window.".into());
-        }
-        return Ok(val);
-    };
-    if is_own_window_raw(raw) {
-        return Err("Blocked: Aries cannot act on its own window.".into());
-    }
-    let hwnd = raw as windows_sys::Win32::Foundation::HWND;
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return Err("The previous window was closed.".into());
-        }
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetForegroundWindow(hwnd);
-    }
-    std::thread::sleep(Duration::from_millis(80));
-    Ok(raw)
-}
-
-#[cfg(windows)]
-struct InstantCursorGuard;
-
-#[cfg(windows)]
-impl InstantCursorGuard {
-    fn show_at_hwnd(hwnd: isize, typing: bool, clicking: bool) -> Self {
-        use windows_sys::Win32::{
-            Foundation::RECT,
-            UI::WindowsAndMessaging::GetWindowRect,
-        };
-        let mut r = RECT::default();
-        unsafe {
-            if GetWindowRect(hwnd as windows_sys::Win32::Foundation::HWND, &mut r) != 0 {
-                let cx = (r.left + r.right) / 2;
-                let cy = (r.top + r.bottom) / 2;
-                crate::overlay::hud_snapshot::set_aries_cursor(Some(
-                    crate::overlay::hud_snapshot::AriesCursorSnapshot {
-                        x: cx,
-                        y: cy,
-                        clicking,
-                        typing,
-                        scale_factor: 1.0,
-                    },
-                ));
-                let w = r.right.saturating_sub(r.left) as u32;
-                let h = r.bottom.saturating_sub(r.top) as u32;
-                if w > 0 && h > 0 {
-                    crate::overlay::hud_snapshot::set_action_highlight(Some(
-                        crate::overlay::hud_snapshot::ActionHighlight {
-                            rect: crate::desktop::Rect {
-                                x: r.left,
-                                y: r.top,
-                                width: w,
-                                height: h,
-                            },
-                            guide_only: false,
-                        },
-                    ));
-                }
-            }
-        }
-        Self
-    }
-}
-
-#[cfg(windows)]
-impl Drop for InstantCursorGuard {
-    fn drop(&mut self) {
-        crate::overlay::hud_snapshot::set_aries_cursor(None);
-        crate::overlay::hud_snapshot::set_action_highlight(None);
-    }
-}
-
-#[cfg(windows)]
-fn dispatch_instant_win32(
-    intent: &Intent,
-    target_hwnd: Option<isize>,
-    mode: PermissionMode,
-    stop_flag: &Arc<AtomicBool>,
-) -> Result<(&'static str, String, String), String> {
-    use windows_sys::Win32::{
-        Foundation::RECT,
-        UI::{
-            Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB},
-            WindowsAndMessaging::{GetWindowRect, SetCursorPos},
+        Ok(ControlCommandOutcome::Failed) => CommandOutcome::Failed {
+            title: "Action failed".into(),
+            detail: "The control plane refused or could not complete this command.".into(),
         },
-    };
-
-    match intent {
-        Intent::Open { target } => {
-            let _cursor = target_hwnd.map(|hwnd| InstantCursorGuard::show_at_hwnd(hwnd, false, false));
-            let t = target.clone();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("Could not start runtime: {e}"))?;
-            if t.starts_with("http://") || t.starts_with("https://") {
-                let desktop = crate::desktop::Win32Desktop::new()
-                    .map_err(|e| format!("Desktop unavailable: {e}"))?;
-                let cancel = tokio_util::sync::CancellationToken::new();
-                rt.block_on(desktop.open_url(&t, cancel))
-                    .map_err(|e| format!("Could not open URL: {e}"))?;
-            } else {
-                rt.block_on(crate::desktop::win32::launch_app(&t))
-                    .map_err(|e| format!("Could not open {t}: {e}"))?;
+        Err(HostError::Blocked(SessionState::Terminated | SessionState::Paused)) => {
+            CommandOutcome::Stopped {
+                title: "Stopped".into(),
+                detail: "Task was cancelled.".into(),
             }
-            Ok((
-                "open",
-                format!("Opened {t}"),
-                "0 model calls · instant command".into(),
-            ))
         }
-        Intent::Minimize => {
-            let hwnd = restore_foreground(target_hwnd)?;
-            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, false);
-            let id = format!("0x{:x}", hwnd as usize);
-            crate::control::native::gated_window_op(mode, "minimize_window", &id)
-                .map_err(|e| format!("Could not minimize window: {e}"))?;
-            Ok((
-                "minimize",
-                "Minimized window".into(),
-                "0 model calls · instant command".into(),
-            ))
-        }
-        Intent::Close => {
-            let hwnd = restore_foreground(target_hwnd)?;
-            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, false);
-            let id = format!("0x{:x}", hwnd as usize);
-            crate::control::native::gated_window_op(mode, "close_window", &id)
-                .map_err(|e| format!("Could not close window: {e}"))?;
-            Ok((
-                "close",
-                "Closed window".into(),
-                "0 model calls · instant command".into(),
-            ))
-        }
-        Intent::Scroll { dx: _, dy, pages } => {
-            let hwnd = restore_foreground(target_hwnd)?;
-            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, false);
-            let mut r = RECT::default();
-            unsafe {
-                if GetWindowRect(hwnd as windows_sys::Win32::Foundation::HWND, &mut r) != 0 {
-                    let cx = (r.left + r.right) / 2;
-                    let cy = (r.top + r.bottom) / 2;
-                    SetCursorPos(cx, cy);
-                }
-            }
-            // Win32 WHEEL_DELTA: positive = scroll up, negative = scroll down.
-            let total_notches = if *pages != 0.0 {
-                (*pages * 6.0).round() as i32
-            } else {
-                (*dy / instant::NOTCH_PX).clamp(-20, 20)
-            };
-            crate::desktop::win32::wheel(-total_notches)
-                .map_err(|e| format!("Scroll failed: {e}"))?;
-            let dir = if total_notches >= 0 { "down" } else { "up" };
-            Ok((
-                "scroll",
-                format!("Scrolled {dir}"),
-                format!("{} notch(es) · 0 model calls · instant", total_notches.abs()),
-            ))
-        }
-        Intent::CloseTab => {
-            let hwnd = restore_foreground(target_hwnd)?;
-            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, false, true);
-            crate::desktop::win32::send_vk_chord(&[VK_CONTROL, b'W' as u16])
-                .map_err(|e| format!("Key chord failed: {e}"))?;
-            Ok((
-                "press",
-                "Closed tab".into(),
-                "Ctrl+W · 0 model calls · instant".into(),
-            ))
-        }
-        Intent::Press { keys } => {
-            let hwnd = restore_foreground(target_hwnd)?;
-            let _cursor = InstantCursorGuard::show_at_hwnd(hwnd, true, false);
-            let mut vks = Vec::new();
-            for k in keys {
-                let vk = match k.to_ascii_lowercase().as_str() {
-                    "ctrl" | "control" => VK_CONTROL,
-                    "alt" => VK_MENU,
-                    "shift" => VK_SHIFT,
-                    "tab" => VK_TAB,
-                    "enter" | "return" => VK_RETURN,
-                    "esc" | "escape" => 0x1B,
-                    "space" => 0x20,
-                    "left" => 0x25,
-                    "up" => 0x26,
-                    "right" => 0x27,
-                    "down" => 0x28,
-                    "=" | "+" | "plus" => 0xBB,
-                    "-" | "minus" => 0xBD,
-                    s if s.len() == 1 => s.as_bytes()[0].to_ascii_uppercase() as u16,
-                    _ => return Err(format!("Unsupported key: {k}")),
-                };
-                vks.push(vk);
-            }
-            crate::desktop::win32::send_vk_chord(&vks)
-                .map_err(|e| format!("Key chord failed: {e}"))?;
-            Ok((
-                "press",
-                format!("Pressed {}", keys.join("+")),
-                "0 model calls · instant command".into(),
-            ))
-        }
-        Intent::Type { text } => {
-            let target = restore_foreground(target_hwnd)?;
-            let _cursor = InstantCursorGuard::show_at_hwnd(target, true, false);
-            let target_raw = target as windows_sys::Win32::Foundation::HWND;
-            for ch in text.chars() {
-                loop {
-                    if stop_flag.load(Ordering::Acquire) {
-                        crate::control::physical_gate::set_waiting_for_user(false);
-                        return Err("Stopped during typing".into());
-                    }
-                    unsafe {
-                        use windows_sys::Win32::UI::WindowsAndMessaging::{
-                            GetForegroundWindow, IsWindow,
-                        };
-                        if IsWindow(target_raw) == 0 {
-                            crate::control::physical_gate::set_waiting_for_user(false);
-                            return Err("The target window was closed while typing.".into());
-                        }
-                        let fg = GetForegroundWindow();
-                        let wrong_win = fg != target_raw || is_own_window_raw(fg as isize);
-                        let user_typing = crate::control::physical_gate::is_user_typing_within(
-                            crate::control::physical_gate::USER_TYPING_QUIET_MS,
-                        );
-                        if is_manual_paused() || wrong_win || user_typing {
-                            if !is_manual_paused() {
-                                crate::control::physical_gate::set_waiting_for_user(true);
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                            continue;
-                        }
-                        crate::control::physical_gate::set_waiting_for_user(false);
-                        break;
-                    }
-                }
-                crate::desktop::win32::type_char(ch)
-                    .map_err(|e| format!("Typing failed: {e}"))?;
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Ok((
-                "type",
-                "Typed text".into(),
-                format!("{} char(s) · 0 model calls · instant", text.chars().count()),
-            ))
-        }
-        _ => Err("Command needs a mouse target or model plan.".into()),
+        Err(HostError::Blocked(state)) => CommandOutcome::Failed {
+            title: "Blocked by safety policy".into(),
+            detail: format!("Action blocked by session state ({state:?})."),
+        },
+        Err(HostError::Busy(owner)) => CommandOutcome::Failed {
+            title: "Control busy".into(),
+            detail: format!("Another task is currently active ({owner:?})."),
+        },
+        Err(HostError::Invalid(msg)) => CommandOutcome::Failed {
+            title: "Blocked by safety policy".into(),
+            detail: msg,
+        },
+        Err(_) if stop_flag.load(Ordering::Acquire) => CommandOutcome::Stopped {
+            title: "Stopped".into(),
+            detail: "Action cancelled by Stop hotkey.".into(),
+        },
+        Err(err) => CommandOutcome::Failed {
+            title: "Action failed".into(),
+            detail: err.to_string(),
+        },
     }
-}
-
-#[cfg(not(windows))]
-fn dispatch_instant_win32(
-    _intent: &Intent,
-    _target_hwnd: Option<isize>,
-    _mode: PermissionMode,
-    _stop_flag: &Arc<AtomicBool>,
-) -> Result<(&'static str, String, String), String> {
-    Err("Windows only".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    #[test]
-    fn matches_open_notepad_scroll_down_and_minimize_this() {
-        assert!(matches!(
-            match_surface_intent("open Notepad", ""),
-            Some(Intent::Open { target }) if target.eq_ignore_ascii_case("notepad")
-        ));
-        assert!(matches!(
-            match_surface_intent("scroll down", ""),
-            Some(Intent::Scroll { dy, .. }) if dy > 0
-        ));
-        assert_eq!(
-            match_surface_intent("minimize this", ""),
-            Some(Intent::Minimize)
-        );
+    use futures::future::BoxFuture;
+
+    use crate::{
+        control::{ControlStatus, Envelope, GrantOwner, SessionResetOutcome, Update},
+        desktop::{CaptureRequest, Rect},
+        host::{HostObservation, SubmissionOutcome},
+    };
+
+    #[derive(Default)]
+    struct FakeHostState {
+        modes: Vec<ExecutionMode>,
+        commands: Vec<(CommandOrigin, String)>,
+        stop_calls: usize,
+        resume_calls: usize,
+        reset_calls: usize,
+        blocked_once: Option<SessionState>,
+        next_mode_err: Option<String>,
+        next_command_res: Option<Result<ControlCommandOutcome, String>>,
+        status: Option<(SessionState, Option<PauseCause>)>,
+        resume_err: Option<String>,
+        reset_err: Option<String>,
+    }
+
+    struct FakeHost {
+        state: Mutex<FakeHostState>,
+    }
+
+    impl FakeHost {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(FakeHostState::default()),
+            }
+        }
+
+        fn with_outcome(outcome: ControlCommandOutcome) -> Self {
+            Self {
+                state: Mutex::new(FakeHostState {
+                    next_command_res: Some(Ok(outcome)),
+                    ..Default::default()
+                }),
+            }
+        }
+
+        fn with_mode_error(msg: &str) -> Self {
+            Self {
+                state: Mutex::new(FakeHostState {
+                    next_mode_err: Some(msg.into()),
+                    ..Default::default()
+                }),
+            }
+        }
+    }
+
+    impl Host for FakeHost {
+        fn status(&self) -> BoxFuture<'_, Result<ControlStatus, HostError>> {
+            let status = self.state.lock().unwrap().status;
+            Box::pin(async move {
+                let Some((state, pause_cause)) = status else {
+                    return Err(HostError::Unavailable("unused".into()));
+                };
+                Ok(ControlStatus {
+                    supervision: None,
+                    state,
+                    session_id: "test-session".into(),
+                    generation_id: 1,
+                    scene_revision: 1,
+                    observation_id: None,
+                    next_seq: 1,
+                    review_id: None,
+                    execution_epoch: Default::default(),
+                    grant_owner: None,
+                    pause_cause,
+                    error_pause: false,
+                    permission_mode: Default::default(),
+                })
+            })
+        }
+
+        fn observe(
+            &self,
+            _request: CaptureRequest,
+            _roi: Option<Rect>,
+        ) -> BoxFuture<'_, Result<HostObservation, HostError>> {
+            Box::pin(async { Err(HostError::Unavailable("unused".into())) })
+        }
+
+        fn submit(
+            &self,
+            _owner: Option<GrantOwner>,
+            _envelope: Envelope,
+            _update: Update,
+        ) -> BoxFuture<'_, Result<SubmissionOutcome, HostError>> {
+            Box::pin(async { Err(HostError::Unavailable("unused".into())) })
+        }
+
+        fn pause(&self) -> BoxFuture<'_, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resume(&self) -> BoxFuture<'_, Result<(), HostError>> {
+            let mut st = self.state.lock().unwrap();
+            st.resume_calls += 1;
+            let err = st.resume_err.take();
+            Box::pin(async move {
+                match err {
+                    Some(msg) => Err(HostError::Unavailable(msg)),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn stop(&self) -> BoxFuture<'_, Result<(), HostError>> {
+            self.state.lock().unwrap().stop_calls += 1;
+            Box::pin(async { Ok(()) })
+        }
+
+        fn reset_session(&self) -> BoxFuture<'_, Result<SessionResetOutcome, HostError>> {
+            let mut st = self.state.lock().unwrap();
+            st.reset_calls += 1;
+            let err = st.reset_err.take();
+            Box::pin(async move {
+                if let Some(msg) = err {
+                    return Err(HostError::Unavailable(msg));
+                }
+                Ok(SessionResetOutcome::Reset {
+                    session_id: "new".into(),
+                    reason: crate::control::SessionResetReason::UserRequested,
+                })
+            })
+        }
+
+        fn command(
+            &self,
+            origin: CommandOrigin,
+            text: String,
+        ) -> BoxFuture<'_, Result<ControlCommandOutcome, HostError>> {
+            let mut st = self.state.lock().unwrap();
+            st.commands.push((origin, text));
+            if let Some(blocked) = st.blocked_once.take() {
+                return Box::pin(async move { Err(HostError::Blocked(blocked)) });
+            }
+            let res = match st.next_command_res.take() {
+                Some(Ok(outcome)) => Ok(outcome),
+                Some(Err(msg)) => Err(HostError::Invalid(msg)),
+                None => Ok(ControlCommandOutcome::Completed),
+            };
+            Box::pin(async move { res })
+        }
+
+        fn set_execution_mode(
+            &self,
+            mode: ExecutionMode,
+        ) -> BoxFuture<'_, Result<(), HostError>> {
+            let mut st = self.state.lock().unwrap();
+            if let Some(msg) = st.next_mode_err.take() {
+                return Box::pin(async move { Err(HostError::Unavailable(msg)) });
+            }
+            st.modes.push(mode);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
     }
 
     #[test]
-    fn blocks_escalation_and_own_hotkeys_in_executor() {
+    fn execution_mode_for_style_maps_all_four_styles() {
+        assert_eq!(execution_mode_for_style("dry-run"), ExecutionMode::DryRun);
+        assert_eq!(execution_mode_for_style("guide"), ExecutionMode::Guide);
+        assert_eq!(
+            execution_mode_for_style("background"),
+            ExecutionMode::Standard
+        );
+        assert_eq!(execution_mode_for_style("drive"), ExecutionMode::Standard);
+        assert_eq!(execution_mode_for_style("unknown"), ExecutionMode::Standard);
+    }
+
+    #[test]
+    fn empty_command_fails_without_calling_host() {
+        let rt = test_runtime();
+        let host = FakeHost::new();
         let dir = tempfile::tempdir().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let res = execute_surface_command(
-            "press ctrl+alt+s",
+            &host,
+            rt.handle(),
+            "   ",
             None,
             "Notepad",
-            "Ctrl+Alt+Space",
-            "Ctrl+Alt+S",
+            "Alt+A",
+            "Alt+S",
             dir.path(),
             &stop,
             false,
             false,
         );
-        assert!(matches!(res, CommandOutcome::Failed { title, .. } if title.contains("Blocked")));
+        assert!(matches!(
+            res,
+            CommandOutcome::Failed { title, .. } if title == "Type a command first"
+        ));
+        let st = host.state.lock().unwrap();
+        assert!(st.modes.is_empty());
+        assert!(st.commands.is_empty());
+    }
+
+    #[test]
+    fn stop_flag_calls_host_stop_and_skips_command() {
+        let rt = test_runtime();
+        let host = FakeHost::new();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(true));
+        let res = execute_surface_command(
+            &host,
+            rt.handle(),
+            "open Notepad",
+            None,
+            "Notepad",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            false,
+        );
+        assert!(matches!(res, CommandOutcome::Stopped { title, .. } if title == "Stopped"));
+        let st = host.state.lock().unwrap();
+        assert_eq!(st.stop_calls, 1);
+        assert!(st.commands.is_empty());
+    }
+
+    #[test]
+    fn preview_and_guide_modes_delegate_to_host_and_preserve_wording() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let host_preview = FakeHost::with_outcome(ControlCommandOutcome::Planned);
+        let preview = execute_surface_command_with_style(
+            &host_preview,
+            rt.handle(),
+            "open Notepad",
+            None,
+            "",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            false,
+            "dry-run",
+        );
+        assert!(matches!(
+            preview,
+            CommandOutcome::Done { title, detail, model_calls: 0 }
+                if title == "Preview only" && detail.contains("no clicks or typing sent")
+        ));
+        {
+            let st = host_preview.state.lock().unwrap();
+            assert_eq!(st.modes, vec![ExecutionMode::DryRun]);
+            assert_eq!(
+                st.commands,
+                vec![(CommandOrigin::LocalText, "open Notepad".into())]
+            );
+        }
+
+        let host_guide = FakeHost::with_outcome(ControlCommandOutcome::Planned);
+        let guide = execute_surface_command_with_style(
+            &host_guide,
+            rt.handle(),
+            "scroll down",
+            None,
+            "Chrome",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            false,
+            "guide",
+        );
+        assert!(matches!(
+            guide,
+            CommandOutcome::Done { title, detail, model_calls: 0 }
+                if title == "Guide mode" && detail.contains("desktop input disabled")
+        ));
+        {
+            let st = host_guide.state.lock().unwrap();
+            assert_eq!(st.modes, vec![ExecutionMode::Guide]);
+            assert_eq!(
+                st.commands,
+                vec![(CommandOrigin::LocalText, "scroll down".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn mode_update_failure_refuses_to_dispatch_command() {
+        let rt = test_runtime();
+        let host = FakeHost::with_mode_error("channel closed");
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let res = execute_surface_command_with_style(
+            &host,
+            rt.handle(),
+            "scroll down",
+            None,
+            "Chrome",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            false,
+            "dry-run",
+        );
+        assert!(matches!(
+            res,
+            CommandOutcome::Failed { title, detail }
+                if title == "Action failed" && detail.contains("Could not set execution mode")
+        ));
+        assert!(host.state.lock().unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn maps_control_outcomes_and_host_errors() {
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Ok(ControlCommandOutcome::Completed)
+            ),
+            CommandOutcome::Done { title, .. } if title == "Done"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Ok(ControlCommandOutcome::AppliedUnverified)
+            ),
+            CommandOutcome::Done { title, .. } if title == "Done (unverified)"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Ok(ControlCommandOutcome::Stopped)
+            ),
+            CommandOutcome::Stopped { title, .. } if title == "Stopped"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Ok(ControlCommandOutcome::Cancelled)
+            ),
+            CommandOutcome::Stopped { title, .. } if title == "Stopped"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Ok(ControlCommandOutcome::Failed)
+            ),
+            CommandOutcome::Failed { title, .. } if title == "Action failed"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Err(HostError::Invalid("blocked".into()))
+            ),
+            CommandOutcome::Failed { title, detail }
+                if title == "Blocked by safety policy" && detail == "blocked"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Err(HostError::Busy(GrantOwner::Cli))
+            ),
+            CommandOutcome::Failed { title, .. } if title == "Control busy"
+        ));
+        assert!(matches!(
+            map_control_result(
+                "open Notepad",
+                "background",
+                &stop,
+                Err(HostError::Blocked(SessionState::Terminated))
+            ),
+            CommandOutcome::Stopped { title, .. } if title == "Stopped"
+        ));
+    }
+
+    #[test]
+    fn recovers_from_user_paused_and_terminated_on_new_command() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // User-initiated pause (Pause hotkey / manual pause) is recoverable.
+        let host_paused = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Paused, Some(PauseCause::Operator))),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out_p = execute_surface_command_with_style(
+            &host_paused,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out_p, CommandOutcome::Done { title, .. } if title == "Done"));
+        {
+            let st = host_paused.state.lock().unwrap();
+            assert_eq!(st.resume_calls, 1);
+            assert_eq!(st.commands.len(), 1);
+        }
+
+        // Stop leaves the session Terminated; a new user command resets once.
+        let host_term = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Terminated, None)),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out_t = execute_surface_command_with_style(
+            &host_term,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out_t, CommandOutcome::Done { title, .. } if title == "Done"));
+        {
+            let st = host_term.state.lock().unwrap();
+            assert_eq!(st.reset_calls, 1);
+            assert_eq!(st.commands.len(), 1);
+        }
+    }
+
+    #[test]
+    fn safety_pause_is_never_auto_resumed_by_a_new_command() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        for cause in [
+            PauseCause::PhysicalTakeover,
+            PauseCause::ExternalInput,
+            PauseCause::MonitorLost,
+            PauseCause::NoProgress,
+            PauseCause::Review(crate::control::ReviewRejection::FocusChanged),
+        ] {
+            let host = FakeHost {
+                state: Mutex::new(FakeHostState {
+                    status: Some((SessionState::Paused, Some(cause))),
+                    next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                    ..Default::default()
+                }),
+            };
+            let out = execute_surface_command_with_style(
+                &host,
+                rt.handle(),
+                "open chrome",
+                None,
+                "Desktop",
+                "Alt+A",
+                "Alt+S",
+                dir.path(),
+                &stop,
+                false,
+                true,
+                "background",
+            );
+            assert!(
+                matches!(out, CommandOutcome::Failed { ref title, ref detail }
+                    if title == "Action failed" && detail.contains("paused for safety")),
+                "unexpected outcome for {cause:?}: {out:?}"
+            );
+            let st = host.state.lock().unwrap();
+            assert_eq!(st.resume_calls, 0, "must not resume {cause:?}");
+            assert!(st.commands.is_empty(), "must not dispatch for {cause:?}");
+        }
+    }
+
+    #[test]
+    fn recovery_failures_are_surfaced_without_dispatch() {
+        let rt = test_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let host = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Paused, Some(PauseCause::Operator))),
+                resume_err: Some("monitor offline".into()),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out = execute_surface_command_with_style(
+            &host,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out, CommandOutcome::Failed { ref detail, .. }
+                if detail.contains("Could not resume session") && detail.contains("monitor offline")));
+        assert!(host.state.lock().unwrap().commands.is_empty());
+
+        let host = FakeHost {
+            state: Mutex::new(FakeHostState {
+                status: Some((SessionState::Terminated, None)),
+                reset_err: Some("ipc closed".into()),
+                next_command_res: Some(Ok(ControlCommandOutcome::Completed)),
+                ..Default::default()
+            }),
+        };
+        let out = execute_surface_command_with_style(
+            &host,
+            rt.handle(),
+            "open chrome",
+            None,
+            "Desktop",
+            "Alt+A",
+            "Alt+S",
+            dir.path(),
+            &stop,
+            false,
+            true,
+            "background",
+        );
+        assert!(matches!(out, CommandOutcome::Failed { ref detail, .. }
+                if detail.contains("Could not reset session") && detail.contains("ipc closed")));
+        assert!(host.state.lock().unwrap().commands.is_empty());
     }
 
     #[test]

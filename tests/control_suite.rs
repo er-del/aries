@@ -5093,7 +5093,7 @@ async fn stop_during_client_post_click_capture_returns_non_retryable_receipt() {
     let frame = control.observe(CaptureRequest::default()).await.unwrap();
     io.stall_capture.store(true, Ordering::Relaxed);
     let handle = control.clone();
-    let call = tokio::spawn(async move { submit(&handle, query_click("inbox")).await });
+    let call = tokio::spawn(async move { submit(&handle, query_click("cancel")).await });
     until_logged(&io, "capturing").await;
     control.stop().await.unwrap();
     let message = call.await.unwrap().unwrap();
@@ -6988,19 +6988,20 @@ async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority(
     recorder.recognition.push(Ok(Partial("confirm".into())));
     recorder.recognition.push(Ok(Final("confirm".into())));
     recorder.recognition.push(Ok(Partial("stop".into())));
-    until_state(&control, SessionState::Terminated).await;
+    let status = until_state(&control, SessionState::Listening).await;
+    assert!(status.review_id.is_none());
     assert!(recorder.io.applied.lock().unwrap().is_empty());
     assert!(recorder.io.brains.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn russian_speech_can_stop_or_pause_review_but_never_approve_it() {
-    use SessionState::{Paused, Terminated};
+    use SessionState::{Listening, Paused, Terminated};
     use aries::models::SpeechEvent::{Final, Partial};
 
     for (event, expected) in [
-        (Partial("СТОП!".into()), Terminated),
-        (Final("Остановись.".into()), Terminated),
+        (Partial("СТОП!".into()), Listening),
+        (Final("Остановись.".into()), Listening),
         (Partial("ЭКСТРЕННАЯ ОСТАНОВКА".into()), Terminated),
         (Final("отмена".into()), Paused),
         (Partial("ОТМЕНИ".into()), Paused),
@@ -7067,7 +7068,7 @@ async fn wake_filters_pcm_and_background_before_provisional_and_committed_comman
     assert!(matches!(&io.brain_inputs.lock().unwrap()[0],BrainInput::Text(t) if t=="draft"));
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     recorder.recognition.push(Ok(Partial("Dive, stop".into())));
-    until_state(&control, SessionState::Terminated).await;
+    until_state(&control, SessionState::Listening).await;
 }
 
 #[tokio::test]
@@ -10113,4 +10114,336 @@ async fn interrupt_switches_all_four_combinations_and_resume() {
         });
         assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
     }
+}
+
+#[tokio::test]
+async fn stop_button_and_escape_turn_the_mic_off_but_spoken_stop_keeps_it_on() {
+    use aries::models::SpeechEvent::Partial;
+    enum Stop {
+        Button,
+        Escape,
+        Spoken,
+    }
+    for stop in [Stop::Button, Stop::Escape, Stop::Spoken] {
+        let recorder = Recorder::listening(false);
+        let control = recorder.start().await;
+        review(&control, delete()).await;
+        let mic = recorder.microphone.lock().unwrap().clone().unwrap();
+        let expected = match stop {
+            Stop::Button => {
+                recorder.io.hud.push(OverlayEvent::StopClicked);
+                SessionState::Terminated
+            }
+            Stop::Escape => {
+                recorder.io.physical(InputKind::Key {
+                    key: "Escape".into(),
+                    pressed: true,
+                });
+                SessionState::Terminated
+            }
+            Stop::Spoken => {
+                recorder.recognition.push(Ok(Partial("stop".into())));
+                SessionState::Listening
+            }
+        };
+        until_state(&control, expected).await;
+        assert_eq!(mic.is_cancelled(), expected == SessionState::Terminated);
+        assert!(recorder.io.applied.lock().unwrap().is_empty());
+    }
+}
+
+struct FailApplyDesktop {
+    inner: Arc<Harness>,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DesktopBackend for FailApplyDesktop {
+    fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+        self.inner.text_entry_evidence()
+    }
+    fn preflight<'a>(
+        &'a self,
+        target: &'a aries::desktop::TargetBinding,
+    ) -> BoxFuture<'a, aries::desktop::CheckResult> {
+        self.inner.preflight(target)
+    }
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.inner.observe(request)
+    }
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        if self.fail_next.load(Ordering::Relaxed) {
+            return Box::pin(async { Err(DesktopError::Backend("click failed".into())) });
+        }
+        self.inner.apply(id, primitive, token)
+    }
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        DesktopBackend::events(self.inner.as_ref())
+    }
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.inner.release_all_inputs()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+#[tokio::test]
+async fn replan_guard_blocks_blind_retry_after_unverified_until_screen_check() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    let control = start_control(
+        cfg,
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let reader = control.session_events().await.unwrap();
+    control.command("write once".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+
+    let text = Update::Ready(Action::Text("hello".into()));
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let first = brain_at(
+        &io,
+        &control,
+        envelope(&control.status().await.unwrap()),
+        text.clone(),
+    )
+    .await;
+    assert!(
+        matches!(first, ResultMsg::AppliedUnverified { .. }),
+        "{first:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+
+    io.fail_capture.store(false, Ordering::Relaxed);
+    let retry_env = Envelope {
+        observation_id: None,
+        ..envelope(&control.status().await.unwrap())
+    };
+    let blocked = brain_at(&io, &control, retry_env, text.clone()).await;
+    assert!(
+        matches!(&blocked, ResultMsg::Nack { reason, .. } if reason.contains("applied_unverified")),
+        "{blocked:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+
+    {
+        use aries::session_events::{SessionEventStream, SessionFact};
+        assert!(reader.read_after(0).iter().any(|ev| matches!(
+            ev.fact,
+            SessionFact::ActuationSettled {
+                reason: Some(RefusalCode::StaleContext),
+                dispatch: DispatchDisposition::NotDispatched,
+                ..
+            }
+        )));
+    }
+
+    let inspect_env = Envelope {
+        observation_id: None,
+        ..envelope(&control.status().await.unwrap())
+    };
+    let inspected = brain_at(
+        &io,
+        &control,
+        inspect_env,
+        Update::Ready(Action::Inspect { target: None }),
+    )
+    .await;
+    assert!(
+        matches!(inspected, ResultMsg::Executed { .. }),
+        "{inspected:?}"
+    );
+
+    let retried = brain_submit(&io, &control, text).await;
+    assert!(matches!(retried, ResultMsg::Executed { .. }), "{retried:?}");
+    assert_eq!(io.applied.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn replan_guard_blocks_failed_action_repeat_even_after_inspect_and_allows_other_action() {
+    let io = Arc::new(Harness::default());
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    let control = start_control(
+        cfg,
+        Arc::new(FailApplyDesktop {
+            inner: io.clone(),
+            fail_next: fail_next.clone(),
+        }),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let reader = control.session_events().await.unwrap();
+    control.command("click button".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+
+    let click_a = Update::Ready(Action::Click {
+        target: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
+        button: MouseButton::Left,
+        count: 1,
+    });
+    let click_b = Update::Ready(Action::Click {
+        target: Target::Point(NormPoint { x: 0.75, y: 0.5 }),
+        button: MouseButton::Left,
+        count: 1,
+    });
+
+    let first = brain_submit(&io, &control, click_a.clone()).await;
+    assert!(matches!(first, ResultMsg::Failed(_)), "{first:?}");
+    assert!(io.applied.lock().unwrap().is_empty());
+
+    fail_next.store(false, Ordering::Relaxed);
+    // An uncertain backend error sets `reconcile_after`; an explicit Inspect
+    // establishes a fresh baseline (and must not clear `replan_guard.last_failed`).
+    let inspected = brain_submit(
+        &io,
+        &control,
+        Update::Ready(Action::Inspect { target: None }),
+    )
+    .await;
+    assert!(
+        matches!(inspected, ResultMsg::Executed { .. }),
+        "{inspected:?}"
+    );
+
+    let other = brain_submit(&io, &control, click_b).await;
+    assert!(
+        matches!(
+            other,
+            ResultMsg::Executed { .. }
+                | ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Confirmed { .. },
+                    ..
+                })
+        ),
+        "{other:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+
+    let still_blocked = brain_submit(&io, &control, click_a).await;
+    assert!(
+        matches!(&still_blocked, ResultMsg::Nack { reason, .. } if reason.contains("failed")),
+        "{still_blocked:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+
+    {
+        use aries::session_events::{SessionEventStream, SessionFact};
+        assert!(reader.read_after(0).iter().any(|ev| matches!(
+            ev.fact,
+            SessionFact::ActuationSettled {
+                reason: Some(RefusalCode::StaleContext),
+                dispatch: DispatchDisposition::NotDispatched,
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn replan_guard_repeated_refusals_escalate_to_loop_halt() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("write stuck".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+
+    let text = Update::Ready(Action::Text("stuck".into()));
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let first = brain_at(
+        &io,
+        &control,
+        envelope(&control.status().await.unwrap()),
+        text.clone(),
+    )
+    .await;
+    assert!(
+        matches!(first, ResultMsg::AppliedUnverified { .. }),
+        "{first:?}"
+    );
+    io.fail_capture.store(false, Ordering::Relaxed);
+
+    for _ in 0..5 {
+        let env = Envelope {
+            observation_id: None,
+            ..envelope(&control.status().await.unwrap())
+        };
+        let nack = brain_at(&io, &control, env, text.clone()).await;
+        assert!(
+            matches!(&nack, ResultMsg::Nack { reason, .. } if reason.contains("applied_unverified")),
+            "{nack:?}"
+        );
+    }
+
+    let halt_env = Envelope {
+        observation_id: None,
+        ..envelope(&control.status().await.unwrap())
+    };
+    let halted = brain_at(&io, &control, halt_env, text).await;
+    assert!(
+        matches!(&halted, ResultMsg::Failed(reason) if reason.contains("Stopped after 5 failed tries")),
+        "{halted:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn two_step_stagnant_cycle_still_stops_via_loop_tracker() {
+    let io = Arc::new(Harness::default());
+    let control = start_responsive(&io).await;
+    control.command("alternate".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+
+    let a = Update::Ready(Action::Text("step a".into()));
+    let b = Update::Ready(Action::Text("step b".into()));
+    let c = Update::Ready(Action::Text("step c".into()));
+
+    for step in [a.clone(), b.clone(), a] {
+        let res = brain_submit(&io, &control, step).await;
+        assert!(matches!(res, ResultMsg::Executed { .. }), "{res:?}");
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 3);
+
+    let blocked = brain_submit(&io, &control, b).await;
+    assert!(
+        matches!(&blocked, ResultMsg::Nack { reason, .. } if reason.contains("2-step loop")),
+        "{blocked:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+
+    let different = brain_submit(&io, &control, c).await;
+    assert!(
+        matches!(different, ResultMsg::Executed { .. }),
+        "{different:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
 }

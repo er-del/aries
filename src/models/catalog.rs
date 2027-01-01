@@ -30,6 +30,7 @@ pub enum EnginePresetId {
     LegacyVlx,
     Dexter,
     Aggregate,
+    LocalStt,
     Custom,
 }
 
@@ -47,7 +48,12 @@ impl EnginePresetId {
             "anthropic" => Self::Anthropic,
             "deepseek" | "deepseek-chat" => Self::DeepSeek,
             "cerebras" => Self::Cerebras,
-            "gemini" | "gemini-live" | "gemini-http" => Self::Gemini,
+            "gemini"
+            | "gemini-live"
+            | "gemini-http"
+            | "gemini-stt"
+            | "gemini-transcribe"
+            | "gemini-transcription" => Self::Gemini,
             "qwen" | "qwen-omni-realtime" => Self::Qwen,
             "ollama" => Self::Ollama,
             "vllm" => Self::Vllm,
@@ -61,6 +67,7 @@ impl EnginePresetId {
             "vlx" | "os_then_vlx" | "systemone" => Self::LegacyVlx,
             "dexter" | "vla-msgpack" => Self::Dexter,
             "aggregate" => Self::Aggregate,
+            "local-stt" | "sherpa-local" | "sherpa-onnx" => Self::LocalStt,
             _ => Self::Custom,
         }
     }
@@ -86,6 +93,7 @@ impl EnginePresetId {
             Self::LegacyVlx => "vlx",
             Self::Dexter => "dexter",
             Self::Aggregate => "aggregate",
+            Self::LocalStt => "local-stt",
             Self::Custom => "custom",
         }
     }
@@ -103,6 +111,7 @@ impl EnginePresetId {
                 | Self::LlamaCpp
                 | Self::LegacyVlx
                 | Self::Dexter
+                | Self::LocalStt
         )
     }
 }
@@ -111,11 +120,14 @@ impl EnginePresetId {
 pub enum WireProtocol {
     OpenAiChat,
     OpenAiResponses,
+    ChatGptSiwc,
     OpenAiRealtime,
     OpenAiDecisions,
     OpenAiTranscribe,
+    LocalSherpa,
     AnthropicMessages,
     GeminiHttp,
+    GeminiDecisions,
     GeminiLive,
     DashScopeRealtime,
     OllamaChat,
@@ -137,13 +149,16 @@ impl WireProtocol {
             "openai-chat" | "openai-compat" | "openai-compatible" | "openai-grounding"
             | "cloud-verify" => Some(Self::OpenAiChat),
             "openai-responses" | "responses" => Some(Self::OpenAiResponses),
+            "chatgpt-siwc" | "chatgpt_siwc" => Some(Self::ChatGptSiwc),
             "openai-realtime" | "realtime" => Some(Self::OpenAiRealtime),
             "openai-decisions" | "decisions" => Some(Self::OpenAiDecisions),
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
                 Some(Self::OpenAiTranscribe)
             }
+            "local-stt" | "sherpa-local" | "sherpa-onnx" => Some(Self::LocalSherpa),
             "anthropic" | "anthropic-messages" => Some(Self::AnthropicMessages),
             "gemini-http" => Some(Self::GeminiHttp),
+            "gemini-decision" | "gemini-decisions" => Some(Self::GeminiDecisions),
             "gemini-live" => Some(Self::GeminiLive),
             "dashscope-realtime" | "qwen-omni-realtime" => Some(Self::DashScopeRealtime),
             "ollama" | "ollama-chat" => Some(Self::OllamaChat),
@@ -159,11 +174,14 @@ impl WireProtocol {
         match self {
             Self::OpenAiChat => "openai-chat",
             Self::OpenAiResponses => "openai-responses",
+            Self::ChatGptSiwc => "chatgpt-siwc",
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
             Self::OpenAiTranscribe => "openai-transcribe",
+            Self::LocalSherpa => "local-stt",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiHttp => "gemini-http",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::GeminiLive => "gemini-live",
             Self::DashScopeRealtime => "dashscope-realtime",
             Self::OllamaChat => "ollama-chat",
@@ -178,11 +196,14 @@ impl WireProtocol {
         match self {
             Self::OpenAiChat => "openai-compat",
             Self::OpenAiResponses => "openai-responses",
+            Self::ChatGptSiwc => "chatgpt-siwc",
             Self::OpenAiRealtime => "openai-realtime",
             Self::OpenAiDecisions => "openai-decisions",
             Self::OpenAiTranscribe => "openai-transcribe",
+            Self::LocalSherpa => "local-stt",
             Self::AnthropicMessages => "anthropic",
             Self::GeminiHttp => "gemini-http",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::GeminiLive => "gemini-live",
             Self::DashScopeRealtime => "qwen-omni-realtime",
             Self::OllamaChat => "ollama",
@@ -361,6 +382,23 @@ pub struct ResolvedRoute {
     pub vision_max_edge: Option<u32>,
 }
 
+impl ResolvedRoute {
+    /// Builds a [`crate::models::resilience::FailoverTarget`] matching this route's
+    /// provider name, endpoint, model, and local/hosted disclosure tier.
+    pub fn failover_target(&self) -> crate::models::resilience::FailoverTarget {
+        let hosting = match self.disclosure {
+            DisclosureTier::Local => crate::models::registry::ProviderHosting::Local,
+            DisclosureTier::Cloud => crate::models::registry::ProviderHosting::Hosted,
+        };
+        crate::models::resilience::FailoverTarget {
+            name: self.provider_name.clone(),
+            base_url: self.endpoint.0.clone(),
+            model: self.model.clone().unwrap_or_default(),
+            hosting,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum SpeechPlan {
@@ -440,11 +478,13 @@ impl Catalog {
                 WireProtocol::OpenAiChat
             }
             "openai-responses" => WireProtocol::OpenAiResponses,
+            "chatgpt-siwc" | "chatgpt_siwc" => WireProtocol::ChatGptSiwc,
             "openai-realtime" => WireProtocol::OpenAiRealtime,
             "openai-decisions" => WireProtocol::OpenAiDecisions,
             "openai-transcribe" | "openai-transcription" | "openai-stt" | "whisper" => {
                 WireProtocol::OpenAiTranscribe
             }
+            "local-stt" | "sherpa-local" | "sherpa-onnx" => WireProtocol::LocalSherpa,
             "anthropic" => WireProtocol::AnthropicMessages,
             "deepseek" | "deepseek-chat" => WireProtocol::OpenAiChat,
             "gemini" => {
@@ -459,11 +499,15 @@ impl Catalog {
                     WireProtocol::GeminiLive
                 }
             }
-            "gemini-http" => WireProtocol::GeminiHttp,
+            "gemini-http"
+            | "gemini-stt"
+            | "gemini-transcribe"
+            | "gemini-transcription" => WireProtocol::GeminiHttp,
+            "gemini-decision" | "gemini-decisions" => WireProtocol::GeminiDecisions,
             "gemini-live" => WireProtocol::GeminiLive,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
             "ollama" => WireProtocol::OllamaChat,
-            "opencode" | "opencode-systemone" => WireProtocol::SystemOne,
+            "opencode" | "opencode-systemone" | "jev" | "typesafe" => WireProtocol::SystemOne,
             // Legacy compatibility lock: kind="vlx"|"os_then_vlx"|"systemone" without
             // an explicit protocol resolves to LegacyVlx.
             "vlx" | "os_then_vlx" | "systemone" => WireProtocol::LegacyVlx,
@@ -531,6 +575,7 @@ impl Catalog {
                     ) && matches!(role, CapabilityRole::Speech | CapabilityRole::Motor))
                 }
                 WireProtocol::OpenAiResponses
+                | WireProtocol::ChatGptSiwc
                 | WireProtocol::AnthropicMessages
                 | WireProtocol::GeminiHttp => {
                     matches!(
@@ -542,11 +587,14 @@ impl Catalog {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
                 WireProtocol::OpenAiDecisions
+                | WireProtocol::GeminiDecisions
                 | WireProtocol::SystemOne
                 | WireProtocol::LegacyVlx => {
                     matches!(role, CapabilityRole::Decide | CapabilityRole::Verify)
                 }
-                WireProtocol::OpenAiTranscribe => role == CapabilityRole::Speech,
+                WireProtocol::OpenAiTranscribe | WireProtocol::LocalSherpa => {
+                    role == CapabilityRole::Speech
+                }
                 WireProtocol::GeminiLive => {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
@@ -571,6 +619,14 @@ impl Catalog {
             CapabilityRole::Speech => {
                 matches!(
                     kind,
+                    "local-stt"
+                        | "sherpa-local"
+                        | "sherpa-onnx"
+                        | "gemini-stt"
+                        | "gemini-transcribe"
+                        | "gemini-transcription"
+                ) || (matches!(
+                    kind,
                     "gemini"
                         | "gemini-live"
                         | "openai-realtime"
@@ -585,7 +641,7 @@ impl Catalog {
                         | "strata"
                         | "seppia"
                         | "aggregate"
-                ) && protocol != WireProtocol::GeminiHttp
+                ) && protocol != WireProtocol::GeminiHttp)
             }
             CapabilityRole::Brain => matches!(
                 kind,
@@ -593,6 +649,8 @@ impl Catalog {
                     | "openai-compat"
                     | "openai-compatible"
                     | "openai-responses"
+                    | "chatgpt-siwc"
+                    | "chatgpt_siwc"
                     | "openai-realtime"
                     | "anthropic"
                     | "deepseek"
@@ -629,11 +687,17 @@ impl Catalog {
                         | "openai-compat"
                         | "openai-compatible"
                         | "openai-responses"
+                    | "chatgpt-siwc"
+                    | "chatgpt_siwc"
                         | "anthropic"
                         | "deepseek"
                         | "deepseek-chat"
                         | "gemini"
                         | "gemini-http"
+                        | "gemini-decision"
+                        | "gemini-decisions"
+                        | "jev"
+                        | "typesafe"
                         | "vllm"
                         | "vllm-omni"
                         | "sglang"
@@ -673,12 +737,18 @@ impl Catalog {
                         | "openai-compat"
                         | "openai-compatible"
                         | "openai-responses"
+                    | "chatgpt-siwc"
+                    | "chatgpt_siwc"
                         | "ollama"
                         | "anthropic"
                         | "deepseek"
                         | "deepseek-chat"
                         | "gemini"
                         | "gemini-http"
+                        | "gemini-decision"
+                        | "gemini-decisions"
+                        | "jev"
+                        | "typesafe"
                         | "vllm"
                         | "vllm-omni"
                         | "sglang"
@@ -713,12 +783,15 @@ impl Catalog {
             && (matches!(
                 protocol,
                 WireProtocol::OpenAiResponses
+                    | WireProtocol::ChatGptSiwc
                     | WireProtocol::AnthropicMessages
                     | WireProtocol::GeminiHttp
                     | WireProtocol::OllamaChat
                     | WireProtocol::OpenAiTranscribe
+                    | WireProtocol::LocalSherpa
                     | WireProtocol::OpenAiRealtime
                     | WireProtocol::OpenAiDecisions
+                    | WireProtocol::GeminiDecisions
             ) || (protocol == WireProtocol::OpenAiChat
                 && matches!(
                     kind,
@@ -820,6 +893,9 @@ pub(crate) fn resolve_endpoint(
         }
         (_, WireProtocol::GeminiLive) => Some("wss://generativelanguage.googleapis.com"),
         (_, WireProtocol::GeminiHttp) => Some("https://generativelanguage.googleapis.com"),
+        (_, WireProtocol::GeminiDecisions) => {
+            Some("https://generativelanguage.googleapis.com/v1beta")
+        }
         (EnginePresetId::OpenCodeSystemOne, WireProtocol::SystemOne) => {
             Some("https://opencode.ai/inference/systemone/v1/systemone")
         }
@@ -828,6 +904,7 @@ pub(crate) fn resolve_endpoint(
         }
         (_, WireProtocol::VlaMsgpack) => Some("ws://127.0.0.1:8765/ws"),
         (_, WireProtocol::OpenAiRealtime) => Some("wss://api.openai.com/v1/realtime"),
+        (_, WireProtocol::LocalSherpa) => Some("http://127.0.0.1"),
         (
             EnginePresetId::OpenAi | EnginePresetId::OpenAiCompat,
             WireProtocol::OpenAiChat
@@ -838,6 +915,7 @@ pub(crate) fn resolve_endpoint(
         | (
             _,
             WireProtocol::OpenAiResponses
+            | WireProtocol::ChatGptSiwc
             | WireProtocol::OpenAiDecisions
             | WireProtocol::OpenAiTranscribe,
         ) => Some("https://api.openai.com/v1"),
@@ -948,6 +1026,10 @@ fn default_env_var(
             | WireProtocol::OpenAiDecisions
             | WireProtocol::OpenAiTranscribe,
         ) if host.eq_ignore_ascii_case("api.openai.com") => Some("OPENAI_API_KEY"),
+        (_, WireProtocol::GeminiDecisions) => Some("GEMINI_API_KEY"),
+        (_, WireProtocol::SystemOne) if host.eq_ignore_ascii_case("api.typesafe.ai") => {
+            Some("TYPESAFE_API_KEY")
+        }
         _ => None,
     })
 }
@@ -978,7 +1060,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             prompt_caching: true,
             thinking_toggle: false,
         },
-        WireProtocol::OpenAiTranscribe => Capabilities {
+        WireProtocol::OpenAiTranscribe | WireProtocol::LocalSherpa => Capabilities {
             speech_input: true,
             ..Capabilities::default()
         },
@@ -997,7 +1079,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             decision_vision: engine != EnginePresetId::OpenCodeSystemOne,
             ..Capabilities::default()
         },
-        WireProtocol::OpenAiDecisions => Capabilities {
+        WireProtocol::OpenAiDecisions | WireProtocol::GeminiDecisions => Capabilities {
             decision_text: true,
             decision_vision: true,
             ..Capabilities::default()
@@ -1012,6 +1094,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
         },
         WireProtocol::OpenAiChat
         | WireProtocol::OpenAiResponses
+        | WireProtocol::ChatGptSiwc
         | WireProtocol::AnthropicMessages
         | WireProtocol::GeminiHttp => Capabilities {
             vision_input: true,

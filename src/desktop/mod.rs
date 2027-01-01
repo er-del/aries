@@ -126,6 +126,12 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
+    /// Whether dispatch waits for the real OS foreground window to match the
+    /// target. Defaults to true (fail closed); only fake desktops opt out.
+    fn live_foreground_gate(&self) -> bool {
+        true
+    }
+
     fn supports_hold(&self) -> bool {
         false
     }
@@ -501,12 +507,12 @@ impl InputEvent {
                 if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
     }
 
-    /// Return true for the physical global stop hotkey (`Ctrl+Alt+S`).
+    /// Return true for the physical global stop hotkey (`Alt+S` or legacy `Ctrl+Alt+S`).
     /// Works in both Ask and Full modes regardless of `interrupt_on_external_input`.
     pub(crate) fn is_global_stop_hotkey(&self) -> bool {
         self.source == InputSource::Physical
             && matches!(&self.kind, InputKind::Key { key, pressed: true }
-                if key.eq_ignore_ascii_case("ctrl+alt+s"))
+                if key.eq_ignore_ascii_case("alt+s") || key.eq_ignore_ascii_case("ctrl+alt+s"))
     }
 
     pub fn f8_edge(&self, conversational_pointing: bool) -> Option<F8Edge> {

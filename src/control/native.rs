@@ -159,11 +159,14 @@ pub(super) async fn dispatch(
     #[cfg(windows)]
     if matches!(intent, "minimize_window" | "close_window") {
         let hwnd_id = if target == "active" {
-            crate::desktop::win32::foreground_identity()
-                .map(|(_, w)| w.id)
-                .ok_or_else(|| {
-                    ControlError::from(DesktopError::Unavailable("No active window".into()))
-                })?
+            let fg = crate::desktop::win32::foreground_identity().map(|(_, w)| w.id);
+            match fg {
+                Some(id) if !work.desktop.is_own_window_id(&id) => id,
+                _ => crate::desktop::win32::find_most_recent_external_window_id()
+                    .ok_or_else(|| {
+                        ControlError::from(DesktopError::Unavailable("No active app window".into()))
+                    })?,
+            }
         } else {
             target.to_owned()
         };
@@ -182,39 +185,6 @@ pub(super) async fn dispatch(
     }
     work.wait(launch(intent, target)).await?;
     Ok(DispatchDisposition::Dispatched)
-}
-
-/// Gate-checked direct window minimize/close helper for UI instant commands.
-#[cfg(windows)]
-pub(crate) fn gated_window_op(
-    mode: PermissionMode,
-    intent: &str,
-    hwnd_id: &str,
-) -> Result<(), ControlError> {
-    if !matches!(intent, "minimize_window" | "close_window") {
-        return Err(ControlError::InvalidRequest("Unsupported window op".into()));
-    }
-    let semantic_update = Update::SemanticAction {
-        intent: intent.to_owned(),
-        target: hwnd_id.to_owned(),
-        expected_effect: String::new(),
-    };
-    let own_target = crate::desktop::win32::is_own_window_id(hwnd_id);
-    if let GateDecision::HardBlock(reason) =
-        permission::evaluate_permission_gate(mode, &semantic_update, None, own_target)
-    {
-        return Err(ControlError::InvalidRequest(reason.message().into()));
-    }
-    if own_target {
-        return Err(ControlError::InvalidRequest(
-            HardBlockReason::OwnWindow.message().into(),
-        ));
-    }
-    if intent == "minimize_window" {
-        crate::desktop::Win32Desktop::minimize_window(hwnd_id).map_err(ControlError::from)
-    } else {
-        crate::desktop::Win32Desktop::close_window(hwnd_id).map_err(ControlError::from)
-    }
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {

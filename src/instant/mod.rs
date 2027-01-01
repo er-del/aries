@@ -32,6 +32,7 @@ pub enum MouseClickButton {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     Open { target: String },
+    Switch { target: String },
     Scroll { dx: i32, dy: i32, pages: f64 },
     RepeatScroll { dx: i32, dy: i32, scale: f64 },
     Press { keys: Vec<&'static str> },
@@ -435,6 +436,64 @@ pub fn match_intent(
         _ => {}
     }
 
+    // Fast-path app switching: "switch to <app>", "go to <app>", "focus <app>".
+    let switch_target = if let Some(t) = collapsed
+        .strip_prefix("switch to ")
+        .map(|_| normalized["switch to ".len()..].trim())
+    {
+        Some(t)
+    } else if let Some(t) = collapsed
+        .strip_prefix("go to ")
+        .map(|_| normalized["go to ".len()..].trim())
+    {
+        Some(t)
+    } else if verb == "focus" && !rest.is_empty() {
+        Some(rest)
+    } else {
+        None
+    };
+    if let Some(raw_target) = switch_target {
+        let mut name = raw_target;
+        let name_low = name.to_ascii_lowercase();
+        for prefix in ["the ", "my "] {
+            if name_low.starts_with(prefix) {
+                name = name[prefix.len()..].trim();
+                break;
+            }
+        }
+        for suffix in [" app", " application", " window"] {
+            if name.to_ascii_lowercase().ends_with(suffix) {
+                name = name[..name.len() - suffix.len()].trim();
+                break;
+            }
+        }
+        let nl = name.to_ascii_lowercase();
+        if !name.is_empty()
+            && name.chars().count() <= MAX_APP_NAME_CHARS
+            && name.split_whitespace().count() <= 4
+            && is_valid_open_name(name)
+            && !starts_with_article(name)
+            && !is_tasky(name)
+            && !matches!(
+                nl.as_str(),
+                "tab"
+                    | "window"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "app"
+                    | "application"
+                    | "next tab"
+                    | "previous tab"
+                    | "prev tab"
+            )
+        {
+            return Some(Intent::Switch {
+                target: name.to_owned(),
+            });
+        }
+    }
+
     if verb == "press" && !rest.is_empty() {
         let mut chord = rest;
         if chord.to_ascii_lowercase().starts_with("the ") {
@@ -685,6 +744,12 @@ pub fn plan_lines(
                 return Err(InstantError::OpenTooLong);
             }
             vec![format!("open {}", crate::grammar::quote(target))]
+        }
+        Intent::Switch { target } => {
+            if target.chars().count() > MAX_APP_NAME_CHARS {
+                return Err(InstantError::InvalidTarget("app name too long"));
+            }
+            vec![format!("focus {}", crate::grammar::quote(target))]
         }
         Intent::Click { button, count } => {
             let Some((px, py)) = valid_pointer else {

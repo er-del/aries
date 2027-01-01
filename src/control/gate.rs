@@ -418,6 +418,70 @@ pub(super) fn requires_review_in_plain_editor(update: &Update) -> bool {
     }
 }
 
+/// Returns true when `update` is a plain `Enter` / `Return` keypress with no
+/// command modifiers (`Ctrl`/`Alt`/`Win`).
+pub(super) fn is_plain_enter_update(update: &Update) -> bool {
+    let Update::Ready(Action::Key { chord }) = update else {
+        return false;
+    };
+    if chord.is_empty() {
+        return false;
+    }
+    let lower: Vec<String> = chord.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let has_mod = lower.iter().any(|k| {
+        matches!(
+            k.as_str(),
+            "ctrl" | "control" | "alt" | "option" | "meta" | "super" | "win" | "cmd" | "command"
+        )
+    });
+    !has_mod
+        && lower
+            .iter()
+            .any(|k| matches!(k.as_str(), "enter" | "return" | "kp_enter"))
+}
+
+/// Returns true for known messaging/chat apps where plain `Enter` sends a message.
+pub(super) fn is_chat_app_window(window: Option<&crate::desktop::WindowIdentity>) -> bool {
+    let Some(w) = window else {
+        return false;
+    };
+    let app = w.app.as_deref().unwrap_or("").to_ascii_lowercase();
+    let id = w.id.to_ascii_lowercase();
+    const CHAT_TOKENS: &[&str] = &[
+        "whatsapp",
+        "teams",
+        "slack",
+        "discord",
+        "telegram",
+        "signal",
+        "messenger",
+    ];
+    CHAT_TOKENS.iter().any(|t| app.contains(t) || id.contains(t))
+}
+
+/// Returns true when the target is a verified browser address bar or OS search box.
+pub(super) fn is_search_or_address_bar(
+    window: Option<&crate::desktop::WindowIdentity>,
+    target_label: Option<&str>,
+) -> bool {
+    let label = target_label.unwrap_or("").to_ascii_lowercase();
+    let is_address_label = label.contains("address bar")
+        || label.contains("address and search")
+        || label.contains("search bar")
+        || label.contains("search box")
+        || label.contains("omnibox")
+        || label.contains("url");
+    let Some(w) = window else {
+        return is_address_label;
+    };
+    let app = w.app.as_deref().unwrap_or("").to_ascii_lowercase();
+    let is_browser = ["chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi"]
+        .iter()
+        .any(|b| app.contains(b));
+    let is_os_search = app.contains("searchhost") || app.contains("searchapp") || app.contains("explorer");
+    (is_browser && is_address_label) || (is_os_search && (is_address_label || label.is_empty()))
+}
+
 pub(super) fn requires_review(update: &Update) -> bool {
     match update {
         Update::Ready(Action::Key { chord }) => {

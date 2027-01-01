@@ -13,6 +13,11 @@ pub fn platform_tray() -> std::sync::Arc<dyn TrayHost> {
     win32::start()
 }
 
+/// Returns `true` when the Aries desktop UI process already holds its single-instance mutex.
+pub fn desktop_ui_running() -> bool {
+    win32::desktop_ui_running()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrayAvailability {
     Available,
@@ -43,6 +48,8 @@ pub trait TrayHost: Send + Sync {
     fn availability(&self) -> watch::Receiver<TrayAvailability>;
     fn actions(&self) -> BoxStream<'static, PanelAction>;
     fn update(&self, panel: QuickPanel) -> std::io::Result<()>;
+    /// Explicitly remove the tray icon and join the tray thread before process exit.
+    fn shutdown(&self) {}
 }
 
 /// Headless hosts keep the fallback companion available for their entire lifetime.

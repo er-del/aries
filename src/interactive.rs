@@ -8,7 +8,10 @@ use aries::{
     i18n::{I18nCatalog, Locale, MsgKey::*},
     overlay::{
         OverlayEvent, ReviewActivation,
-        bridge::{BridgeCommand, BridgeEvent, BridgeOverlay, emit_event, parse_command_line},
+        bridge::{
+            BridgeCommand, BridgeEvent, BridgeOverlay, emit_event, emit_task_done_once,
+            is_pipe_broken, parse_command_line,
+        },
     },
     ui_copy::HINT_DOUBLE_ESC,
 };
@@ -76,6 +79,9 @@ pub async fn run_with_bridge(
     let initial_prompt_text = prompt.clone();
     let mut prompt_started = false;
     let mut manually_paused = false;
+    let mut mic_muted = false;
+    let mut task_done_emitted = false;
+    let mut reply_buf = String::new();
     if bridge.is_some() {
         aries::control::physical_gate::set_waiting_notifier(Some(std::sync::Arc::new(
             |waiting| {
@@ -110,10 +116,7 @@ pub async fn run_with_bridge(
     );
     if initial.state == SessionState::Terminated {
         if bridge.is_some() {
-            emit_event(&BridgeEvent::TaskDone {
-                ok: false,
-                message: "Stopped before starting.".into(),
-            });
+            emit_task_done_once(&mut task_done_emitted, false, "Stopped before starting.".into());
         }
         return Ok(());
     }
@@ -142,15 +145,32 @@ pub async fn run_with_bridge(
                         println!();
                         writing = false;
                     }
+                    if bridge.is_some() && !reply_buf.is_empty() && matches!(
+                        state,
+                        SessionState::Ready | SessionState::Paused | SessionState::Terminated
+                    ) {
+                        emit_event(&BridgeEvent::Reply {
+                            text: reply_buf.trim().to_string(),
+                            is_final: true,
+                        });
+                        reply_buf.clear();
+                    }
                     if state == SessionState::Paused {
                         let status = control.status().await?;
                         if status.state == state {
                             show(state, status.pause_cause, status.error_pause, locale);
                             if bridge.is_some() {
-                                emit_event(&BridgeEvent::Status {
-                                    state: "paused".into(),
-                                    message: "Paused".into(),
-                                });
+                                if mic_muted {
+                                    emit_event(&BridgeEvent::Status {
+                                        state: "muted".into(),
+                                        message: "Mic off".into(),
+                                    });
+                                } else {
+                                    emit_event(&BridgeEvent::Status {
+                                        state: "paused".into(),
+                                        message: "Paused".into(),
+                                    });
+                                }
                             }
                         }
                     } else {
@@ -160,6 +180,7 @@ pub async fn run_with_bridge(
                                 SessionState::Running => ("acting", "Working on task…"),
                                 SessionState::Reviewing => ("confirm", "Waiting for your confirmation"),
                                 SessionState::Ready => ("done", "Completed"),
+                                SessionState::Listening => ("listening", "Listening"),
                                 SessionState::Terminated => ("stopped", "Stopped"),
                                 _ => ("planning", "Working…"),
                             };
@@ -171,10 +192,11 @@ pub async fn run_with_bridge(
                     }
                     if state == SessionState::Terminated {
                         if bridge.is_some() {
-                            emit_event(&BridgeEvent::TaskDone {
-                                ok: false,
-                                message: "Cancelled immediately. Held keys released.".into(),
-                            });
+                            emit_task_done_once(
+                                &mut task_done_emitted,
+                                false,
+                                "Cancelled immediately. Held keys released.".into(),
+                            );
                         }
                         break;
                     }
@@ -184,14 +206,18 @@ pub async fn run_with_bridge(
                         && prompt_started
                         && !manually_paused
                     {
-                        emit_event(&BridgeEvent::TaskDone {
-                            ok: !failed,
-                            message: if failed {
+                        emit_task_done_once(
+                            &mut task_done_emitted,
+                            !failed,
+                            if failed {
                                 "Task ended with an error.".into()
                             } else {
                                 "Done.".into()
                             },
-                        });
+                        );
+                        break;
+                    }
+                    if bridge.is_some() && is_pipe_broken() {
                         break;
                     }
                     if !matches!(state, SessionState::Running | SessionState::Reviewing) {
@@ -204,6 +230,15 @@ pub async fn run_with_bridge(
                         stdout.write_all(delta.as_bytes())?;
                         stdout.flush()?;
                         writing = true;
+                    } else {
+                        reply_buf.push_str(&delta);
+                        let trimmed = reply_buf.trim().to_string();
+                        if !trimmed.is_empty() {
+                            emit_event(&BridgeEvent::Reply {
+                                text: trimmed,
+                                is_final: false,
+                            });
+                        }
                     }
                 }
                 SessionEvent::Error(reason) if !interactive => {
@@ -212,10 +247,7 @@ pub async fn run_with_bridge(
                         show(status.state, status.pause_cause, status.error_pause, locale);
                     }
                     if bridge.is_some() {
-                        emit_event(&BridgeEvent::TaskDone {
-                            ok: false,
-                            message: reason.clone(),
-                        });
+                        emit_task_done_once(&mut task_done_emitted, false, reason.clone());
                         return Ok(());
                     }
                     return Err(reason.into());
@@ -257,6 +289,7 @@ pub async fn run_with_bridge(
                         }
                         BridgeCommand::Stop => {
                             manually_paused = false;
+                            mic_muted = false;
                             b.push_event(OverlayEvent::StopClicked);
                         }
                         BridgeCommand::Pause => {
@@ -271,6 +304,7 @@ pub async fn run_with_bridge(
                             let was_manual_pause = manually_paused;
                             let _ = control.resume().await;
                             manually_paused = false;
+                            mic_muted = false;
                             if was_manual_pause
                                 && let Some(orig) = initial_prompt_text.as_deref()
                             {
@@ -301,11 +335,71 @@ pub async fn run_with_bridge(
                                 .set_interrupt_prefs(mouse_pauses, keyboard_pauses)
                                 .await;
                         }
-                        BridgeCommand::Quit => {
-                            emit_event(&BridgeEvent::TaskDone {
-                                ok: !failed,
-                                message: "Stopped.".into(),
+                        BridgeCommand::SetMicEnabled { enabled } => {
+                            // Keep the single long-lived runner alive: toggle pause/listening only.
+                            if enabled {
+                                mic_muted = false;
+                                let _ = control.resume().await;
+                                manually_paused = false;
+                                emit_event(&BridgeEvent::Status {
+                                    state: "listening".into(),
+                                    message: "Listening".into(),
+                                });
+                            } else {
+                                mic_muted = true;
+                                manually_paused = true;
+                                let _ = control.pause().await;
+                                emit_event(&BridgeEvent::Status {
+                                    state: "muted".into(),
+                                    message: "Mic off".into(),
+                                });
+                            }
+                        }
+                        BridgeCommand::BargeInPause { reason } => {
+                            // Pause current action and forward the correction cue to the same session.
+                            manually_paused = true;
+                            let _ = control.pause().await;
+                            emit_event(&BridgeEvent::Status {
+                                state: "listening".into(),
+                                message: if reason.trim().is_empty() {
+                                    "Listening for correction…".into()
+                                } else {
+                                    reason
+                                },
                             });
+                        }
+                        BridgeCommand::SetExecutionMode { mode, full_mode } => {
+                            // Mode semantics:
+                            // - "guide" (Guided): drawing tools / on-screen markers only; no clicks/types/open/close.
+                            // - "dry-run" / "preview" / "background" (Preview): Standard + Ask (~80-90% safe actions without asking).
+                            // - "drive" / "autopilot" (Autopilot): Standard + Full (~95% without asking; critical blocks still enforced).
+                            let exec_mode = match mode.as_str() {
+                                "guide" | "guided" => aries::control::ExecutionMode::Guide,
+                                _ => aries::control::ExecutionMode::Standard,
+                            };
+                            let _ = control.set_execution_mode(exec_mode).await;
+                            if full_mode && exec_mode == aries::control::ExecutionMode::Standard {
+                                if let Ok(token) =
+                                    aries::control::permission::authorize_full_mode_from_ui(
+                                        true, true,
+                                    )
+                                {
+                                    let _ = control.set_permission_mode_full(token).await;
+                                }
+                            } else {
+                                let _ = aries::control::permission::store_ask_mode();
+                                let _ = control.set_permission_mode_ask().await;
+                            }
+                        }
+                        BridgeCommand::Quit => {
+                            if !reply_buf.trim().is_empty() {
+                                emit_event(&BridgeEvent::Reply {
+                                    text: reply_buf.trim().to_string(),
+                                    is_final: true,
+                                });
+                                reply_buf.clear();
+                            }
+                            emit_task_done_once(&mut task_done_emitted, !failed, "Stopped.".into());
                             break;
                         }
                     }

@@ -144,6 +144,11 @@ pub(super) struct Owner {
     last_executed_click: Arc<std::sync::Mutex<Option<work::ExecutedClickMeta>>>,
     turn_memory_actions: u32,
     turn_saved_memory_id: Option<String>,
+    session_journal: crate::memory::SessionJournal,
+    replan_guard: dialogue::ReplanGuard,
+    loop_tracker: autonomy::LoopTracker,
+    last_admitted_step: Option<(autonomy::StateFingerprint, Update)>,
+    pending_screen_check: bool,
     last: Option<Observation>,
     client_observation: Option<Observation>,
     capture_request: CaptureRequest,
@@ -154,6 +159,7 @@ pub(super) struct Owner {
     overlay: Arc<dyn Overlay>,
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
+    brain_disabled_flag: Arc<AtomicBool>,
     annotations: Option<Arc<AnnotationLayer>>,
     last_escape: Option<InputEvent>,
     motion: intervention::MotionWindow,
@@ -185,6 +191,7 @@ pub(super) struct Owner {
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
     runtime: ControlRuntime,
     muted: bool,
+    turn_policy: crate::audio::TurnPolicy,
     authority: authority::Authority,
     voice_grant: Option<GrantLease>,
     memory_reload_task: Option<MemoryReloadTask>,
@@ -231,6 +238,7 @@ impl Owner {
         audio: Option<Arc<dyn AudioBackend>>,
         models: ModelBundle,
         runtime: ControlRuntime,
+        brain_disabled_flag: Arc<AtomicBool>,
     ) -> Self {
         let events = broadcast::channel(256).0;
         // A bound session meter checks each route at dispatch, including its FreeLocal exemption.
@@ -355,15 +363,24 @@ impl Owner {
             last_executed_click: Arc::new(std::sync::Mutex::new(None)),
             turn_memory_actions: 0,
             turn_saved_memory_id: None,
+            session_journal: crate::memory::SessionJournal::new(),
+            replan_guard: dialogue::ReplanGuard::default(),
+            loop_tracker: autonomy::LoopTracker::default(),
+            last_admitted_step: None,
+            pending_screen_check: false,
             last: None,
             client_observation: None,
             capture_request: config.capture.clone(),
             brain_timeout: models.brain.turn_timeout().unwrap_or(config.model_timeout),
+            turn_policy: crate::audio::TurnPolicy::new(crate::audio::TurnPolicyConfig {
+                wake_required: config.wake_enabled,
+            }),
             config,
             desktop,
             overlay,
             audio,
             models,
+            brain_disabled_flag,
             annotations: None,
             last_escape: None,
             motion: Default::default(),
@@ -413,6 +430,45 @@ impl Owner {
 
     fn spending_limit_reached(&self) -> bool {
         self.budget.as_ref().is_some_and(BudgetGuard::exceeded)
+    }
+
+    fn sync_turn_policy_after_reset(&mut self) {
+        use crate::audio::SpeechTurnEvent;
+        self.turn_policy.apply(SpeechTurnEvent::Reset);
+        self.turn_policy.apply(SpeechTurnEvent::Resume);
+        self.turn_policy.apply(if self.muted {
+            SpeechTurnEvent::Mute
+        } else {
+            SpeechTurnEvent::Unmute
+        });
+    }
+
+    fn sync_turn_policy_for_speech(&mut self, speech: &dialogue::VoiceInput) {
+        use crate::audio::SpeechTurnEvent;
+        match speech {
+            dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechStarted))) => {
+                if self.audio.as_ref().is_some_and(|a| a.is_playing()) {
+                    self.turn_policy.apply(SpeechTurnEvent::PlaybackStarted);
+                }
+                self.turn_policy.apply(SpeechTurnEvent::SpeechStarted);
+            }
+            dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::Partial(text)))) => {
+                self.turn_policy
+                    .apply(SpeechTurnEvent::PreviewTranscript(text.clone()));
+            }
+            dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::Final(text)))) => {
+                wake_policy_for_transcript(&self.config, &mut self.turn_policy, text);
+                self.turn_policy
+                    .apply(SpeechTurnEvent::CommittedTranscript(text.clone()));
+            }
+            dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechEnded))) => {
+                self.turn_policy.apply(SpeechTurnEvent::SpeechEnded);
+            }
+            dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::EmergencyStop))) => {
+                self.turn_policy.apply(SpeechTurnEvent::PhysicalStop);
+            }
+            _ => {}
+        }
     }
 
     fn set_monitor(&mut self, state: MonitorState) {
@@ -562,7 +618,11 @@ impl Owner {
                 }
                 Some(event) = hud.next() => match event {
                     Ok(event) => self.overlay_event(event, &mut inputs).await,
-                    Err(_) => { let _ = self.interrupt(Terminated).await; }
+                    Err(_) => {
+                        self.turn_policy
+                            .apply(crate::audio::SpeechTurnEvent::PhysicalStop);
+                        let _ = self.interrupt(Terminated).await;
+                    }
                 },
                 reason = async { entry_watch.unwrap().await }, if can_request && entry_watch.is_some() => {
                     self.reject_review(reason).await;
@@ -605,6 +665,9 @@ impl Owner {
                         // The sink can still hold samples after submission completes.
                         self.playback = None;
                         self.start_playback();
+                        if self.playback.is_none() && self.audio_queue.is_empty() {
+                            let _ = self.present().await;
+                        }
                     }
                     TurnWork::Playback(Err(error)) => {
                         self.clear_playback();
@@ -669,7 +732,23 @@ impl Owner {
                             (_, completion) => self.complete(completion, work.entry).await,
                         }
                     }
-                    TurnWork::Speech(speech) => self.speech_event(speech).await,
+                    TurnWork::Speech(speech) => {
+                        if matches!(
+                            speech,
+                            dialogue::VoiceInput::Raw(Some(Ok(SpeechEvent::EmergencyStop)))
+                        ) {
+                            self.turn_policy
+                                .apply(crate::audio::SpeechTurnEvent::PhysicalStop);
+                            self.speech_event(speech).await;
+                        } else if !matches!(
+                            self.turn_policy.state(),
+                            crate::audio::SpeechTurnState::Stopped
+                                | crate::audio::SpeechTurnState::Muted
+                        ) {
+                            self.sync_turn_policy_for_speech(&speech);
+                            self.speech_event(speech).await;
+                        }
+                    }
                 },
                 _ = async { feedback_wakeup.unwrap().await }, if feedback_wakeup.is_some() => {}
                 permit = async { backlogged.as_ref().unwrap().reserve().await }, if backlogged.is_some() => {
@@ -827,8 +906,43 @@ impl Owner {
                 let result = if !self.authority.is_active() {
                     Err(ControlError::Blocked(self.status.state))
                 } else {
-                    self.require_monitor()
-                        .map(|()| self.authority.acquire(owner, ttl, Instant::now().into()))
+                    self.require_monitor().and_then(|()| {
+                        match self.authority.try_acquire_scoped(
+                            owner,
+                            GrantScope::Actuate,
+                            ttl,
+                            Instant::now().into(),
+                        ) {
+                            Ok(lease) => Ok(Ok(lease)),
+                            Err(GrantError::Busy(holder)) => Ok(Err(holder)),
+                            Err(GrantError::Inactive) => {
+                                Err(ControlError::Blocked(self.status.state))
+                            }
+                            Err(err) => Err(ControlError::InvalidRequest(err.to_string())),
+                        }
+                    })
+                };
+                let _ = reply.send(result);
+            }
+            Control::AcquireScopedGrant(owner, scope, ttl, reply) => {
+                let result = if !self.authority.is_active() {
+                    Err(ControlError::Blocked(self.status.state))
+                } else {
+                    self.require_monitor().and_then(|()| {
+                        match self.authority.try_acquire_scoped(
+                            owner,
+                            scope,
+                            ttl,
+                            Instant::now().into(),
+                        ) {
+                            Ok(lease) => Ok(Ok(lease)),
+                            Err(GrantError::Busy(holder)) => Ok(Err(GrantError::Busy(holder))),
+                            Err(GrantError::Inactive) => {
+                                Err(ControlError::Blocked(self.status.state))
+                            }
+                            Err(err) => Err(ControlError::InvalidRequest(err.to_string())),
+                        }
+                    })
                 };
                 let _ = reply.send(result);
             }
@@ -837,6 +951,10 @@ impl Owner {
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(()));
                 }
+            }
+            Control::ReleaseGrantFor(owner, id, reply) => {
+                let released = self.authority.release_for(owner, id);
+                let _ = reply.send(Ok(released));
             }
             Control::External(request, reply) => self.external_request(*request, reply).await,
             Control::ObservationAccess(client, reply) => {
@@ -861,6 +979,8 @@ impl Owner {
                 let _ = reply.send(Ok(self.events.subscribe()));
             }
             Control::Stop(reply) => {
+                self.turn_policy
+                    .apply(crate::audio::SpeechTurnEvent::PhysicalStop);
                 let result = self.interrupt(Terminated).await;
                 self.reconcile_shutdown().await;
                 let _ = reply.send(result);
@@ -876,7 +996,12 @@ impl Owner {
                 let _ = reply.send(Ok(()));
             }
             Control::Resume(reply) => {
-                let _ = reply.send(self.resume().await);
+                let result = self.resume().await;
+                if result.is_ok() {
+                    self.turn_policy
+                        .apply(crate::audio::SpeechTurnEvent::Resume);
+                }
+                let _ = reply.send(result);
             }
             Control::Interrupt(envelope, update, reply) => {
                 let destination = Destination {
@@ -887,14 +1012,20 @@ impl Owner {
             }
             Control::Command(origin, text, reply) => self.command(origin, text, Some(reply)).await,
             Control::ResetSession(reason, reply) => {
-                let _ = reply.send(self.reset_session(reason).await);
+                let result = self.reset_session(reason).await;
+                if result.is_ok() {
+                    self.sync_turn_policy_after_reset();
+                }
+                let _ = reply.send(result);
             }
             Control::Pause(cause, reply) => {
                 let result = if self.status.state == Terminated {
                     Err(ControlError::Blocked(Terminated))
                 } else if self.status.state == Paused {
+                    self.turn_policy.apply(crate::audio::SpeechTurnEvent::Hold);
                     Ok(())
                 } else {
+                    self.turn_policy.apply(crate::audio::SpeechTurnEvent::Hold);
                     self.pause_for(cause).await
                 };
                 let _ = reply.send(result);
@@ -907,6 +1038,8 @@ impl Owner {
             Control::SetPermissionModeAsk(reply) => {
                 self.config.permission_mode = PermissionMode::Ask;
                 self.status.permission_mode = PermissionMode::Ask;
+                self.loop_tracker.reset_for_command();
+                self.replan_guard = Default::default();
                 crate::overlay::hud_snapshot::set_full_mode_indicator(false);
                 self.log_event(
                     ActionSource::Operator,
@@ -921,6 +1054,8 @@ impl Owner {
             Control::SetPermissionModeFull(_token, reply) => {
                 self.config.permission_mode = PermissionMode::Full;
                 self.status.permission_mode = PermissionMode::Full;
+                self.loop_tracker.reset_for_command();
+                self.replan_guard = Default::default();
                 crate::overlay::hud_snapshot::set_full_mode_indicator(true);
                 self.log_event(
                     ActionSource::Operator,
@@ -950,7 +1085,56 @@ impl Owner {
                 let _ = reply.send(Ok(()));
             }
             Control::SetMuted(muted, reply) => {
-                self.set_muted(muted).await;
+                if !muted && let Some(err) = self.voice_unmute_error() {
+                    self.muted = true;
+                    self.turn_policy.apply(crate::audio::SpeechTurnEvent::Mute);
+                    let reason = err.to_string();
+                    self.overlay.set_voice_status("error", &reason);
+                    let _ = self.events.send(SessionEvent::Error(reason));
+                    self.refresh_local_panel();
+                    let _ = reply.send(Err(err));
+                } else {
+                    let event = if muted {
+                        crate::audio::SpeechTurnEvent::Mute
+                    } else {
+                        crate::audio::SpeechTurnEvent::Unmute
+                    };
+                    self.turn_policy.apply(event);
+                    self.set_muted(muted).await;
+                    self.refresh_local_panel();
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            Control::ReplaceModels(new_models, reply) => {
+                let new_disabled = crate::models::brain::is_disabled(&new_models.brain);
+                let old_session = self.status.session_id.clone();
+                let next_state = match self.status.state {
+                    Terminated | Paused | Editing => self.status.state,
+                    _ => Ready,
+                };
+                self.turn_policy.apply(crate::audio::SpeechTurnEvent::Reset);
+                let _ = self.interrupt(next_state).await;
+                self.models.brain.retire_session(&old_session).await;
+                self.models = *new_models;
+                self.brain_timeout = self
+                    .models
+                    .brain
+                    .turn_timeout()
+                    .unwrap_or(self.config.model_timeout);
+                self.brain_disabled_flag
+                    .store(new_disabled, Ordering::Release);
+                if new_disabled {
+                    self.muted = true;
+                    self.turn_policy.apply(crate::audio::SpeechTurnEvent::Mute);
+                    self.speech = None;
+                    self.dialogue = None;
+                } else {
+                    self.sync_turn_policy_after_reset();
+                    if !self.muted && self.status.state == Ready {
+                        self.listen();
+                    }
+                }
+                self.refresh_capabilities();
                 self.refresh_local_panel();
                 let _ = reply.send(Ok(()));
             }
@@ -985,6 +1169,8 @@ impl Owner {
     ) {
         match event {
             OverlayEvent::StopClicked => {
+                self.turn_policy
+                    .apply(crate::audio::SpeechTurnEvent::PhysicalStop);
                 let _ = self.interrupt(Terminated).await;
             }
             OverlayEvent::BeginEdit => {
@@ -1001,8 +1187,11 @@ impl Owner {
                     self.set_monitor(MonitorState::AwaitingPhysicalInput);
                     return;
                 }
-                if matches!(self.status.state, Paused | Editing) {
-                    let _ = self.resume().await;
+                if matches!(self.status.state, Paused | Editing)
+                    && self.resume().await.is_ok()
+                {
+                    self.turn_policy
+                        .apply(crate::audio::SpeechTurnEvent::Resume);
                 }
             }
             OverlayEvent::ConfirmClicked(click) => {
@@ -1077,13 +1266,19 @@ impl Owner {
             }
             Pause => {
                 if self.status.state != Terminated {
+                    self.turn_policy.apply(crate::audio::SpeechTurnEvent::Hold);
                     let _ = self.pause_for(PauseCause::Operator).await;
                 }
             }
             Resume => {
-                let _ = self.resume().await;
+                if self.resume().await.is_ok() {
+                    self.turn_policy
+                        .apply(crate::audio::SpeechTurnEvent::Resume);
+                }
             }
             Stop | Quit => {
+                self.turn_policy
+                    .apply(crate::audio::SpeechTurnEvent::PhysicalStop);
                 let _ = self.interrupt(Terminated).await;
             }
             SwitchToAsk => {
@@ -1091,7 +1286,21 @@ impl Owner {
                 crate::overlay::hud_snapshot::set_full_mode_indicator(false);
             }
             ToggleMute => {
-                self.set_muted(!self.muted).await;
+                let next_muted = !self.muted;
+                if !next_muted && let Some(err) = self.voice_unmute_error() {
+                    self.muted = true;
+                    self.turn_policy.apply(crate::audio::SpeechTurnEvent::Mute);
+                    let reason = err.to_string();
+                    self.overlay.set_voice_status("error", &reason);
+                    let _ = self.events.send(SessionEvent::Error(reason));
+                } else {
+                    self.turn_policy.apply(if next_muted {
+                        crate::audio::SpeechTurnEvent::Mute
+                    } else {
+                        crate::audio::SpeechTurnEvent::Unmute
+                    });
+                    self.set_muted(next_muted).await;
+                }
             }
             SetMode(mode) => {
                 let _ = self.apply_execution_mode(mode).await;
@@ -1115,12 +1324,37 @@ impl Owner {
                 self.local_skin = skin.clone();
                 self.overlay.set_skin(skin);
             }
-            ResetSession => {
-                let _ = self.reset_session(SessionResetReason::UserRequested).await;
+            ResetSession | NewSession | SwitchSession(_) => {
+                if self
+                    .reset_session(SessionResetReason::UserRequested)
+                    .await
+                    .is_ok()
+                {
+                    self.sync_turn_policy_after_reset();
+                }
             }
             ReplayHistory { .. } | OpenConsole => return,
         }
         self.refresh_local_panel();
+    }
+
+    fn voice_unmute_error(&self) -> Option<ControlError> {
+        if crate::models::brain::is_disabled(&self.models.brain) {
+            return Some(ControlError::Model(
+                crate::models::brain::no_brain_selected(),
+            ));
+        }
+        if self.audio.is_none() {
+            return Some(ControlError::Audio(AudioError::Unavailable(
+                "No audio input backend is available".into(),
+            )));
+        }
+        if !self.models.capabilities.speech_input {
+            return Some(ControlError::Model(ModelError::Unavailable(
+                "Voice input is unavailable: no speech-to-text route is configured".into(),
+            )));
+        }
+        None
     }
 
     pub(super) fn present(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
@@ -1275,7 +1509,10 @@ impl Owner {
                         (work, Completion::Submitted(reply, None, None, result))
                     }));
                 }
-                Ok(AdmissionDecision::Review { review_id }) => {
+                Ok(AdmissionDecision::Review {
+                    review_id,
+                    ask_action,
+                }) => {
                     if !self.overlay.supports_confirmation() || !self.intervention_available() {
                         self.review_fact(review_id, ReviewDisposition::Unavailable);
                         self.finish_step(
@@ -1287,7 +1524,7 @@ impl Owner {
                         );
                         return;
                     }
-                    self.propose(update, reply, review_id, entry);
+                    self.propose(update, reply, review_id, ask_action, entry);
                 }
                 Ok(AdmissionDecision::Block(reason)) => {
                     self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
@@ -1320,8 +1557,14 @@ impl Owner {
                     run.discard_tail();
                     return;
                 }
+                // Awaiting confirmation is NOT a failed attempt: clear the admitted
+                // step so LoopTracker doesn't poison repeated confirmed Ask-mode actions.
+                if result.is_ok() {
+                    self.last_admitted_step = None;
+                }
                 self.finish_step(
-                    reply, None,
+                    reply,
+                    None,
                     result.map(|()| self.nack("Awaiting confirmation on the desktop")),
                 );
             }
@@ -1329,6 +1572,10 @@ impl Owner {
                 self.rechecked(approval, result).await;
             }
             Completion::Submitted(reply, approval, progress, result) => {
+                let inspected = std::mem::take(&mut self.pending_screen_check);
+                if inspected && matches!(result, Ok(ResultMsg::Executed { .. })) {
+                    self.note_replan_screen_check();
+                }
                 if reply.still {
                     let notice = if matches!(result, Ok(ResultMsg::StillExported { .. })) {
                         StillExportNotice::Saved
@@ -1365,6 +1612,7 @@ impl Owner {
                         self.pause_with_error(reason).await;
                         return;
                     }
+                    self.record_step_outcome(&result);
                     self.finalize_active_step(&result);
                     self.pause_with_error(reason).await;
                 } else if result.is_err() && self.holding.is_none() {
@@ -1390,6 +1638,9 @@ impl Owner {
                 self.finish_step(reply, approval, result);
             }
             Completion::Observed(reply, result) => {
+                if result.is_ok() {
+                    self.note_replan_screen_check();
+                }
                 let _ = reply.send(result);
             }
             Completion::Annotated(reply, result, receipt) => {
@@ -1795,6 +2046,42 @@ impl Owner {
         self.admit(update, reply);
     }
 
+    fn record_step_outcome(&mut self, result: &Result<ResultMsg, ControlError>) {
+        if let Some((fp, upd)) = self.last_admitted_step.take() {
+            let action_key = autonomy::semantic_action_signature(&upd);
+            let (failed, changed, replan_outcome) = match result {
+                Ok(ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Confirmed { .. },
+                    ..
+                })) => (false, true, Some(CommandOutcome::Completed)),
+                Ok(ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Contradicted { .. },
+                    ..
+                })) => (true, false, Some(CommandOutcome::Failed)),
+                Ok(
+                    ResultMsg::Verified(Evidence {
+                        verdict: Verdict::Uncertain { .. },
+                        ..
+                    })
+                    | ResultMsg::AppliedUnverified { .. },
+                ) => (false, false, Some(CommandOutcome::AppliedUnverified)),
+                Ok(ResultMsg::Executed { .. }) => (false, false, Some(CommandOutcome::Completed)),
+                Err(
+                    ControlError::Model(ModelError::Cancelled)
+                    | ControlError::Desktop(DesktopError::Cancelled)
+                    | ControlError::Blocked(_),
+                ) => (false, false, None),
+                Ok(ResultMsg::Failed(_)) | Err(_) => (true, false, Some(CommandOutcome::Failed)),
+                Ok(ResultMsg::Nack { .. }) => (true, false, None),
+                _ => (false, false, None),
+            };
+            self.loop_tracker.record_step(fp, &upd, failed, changed);
+            if let Some(outcome) = replan_outcome {
+                self.record_replan_outcome(&action_key, outcome);
+            }
+        }
+    }
+
     fn finish_step(
         &mut self,
         reply: Destination,
@@ -1818,6 +2105,7 @@ impl Owner {
             }
             self.settle_attempt(&result);
         }
+        self.record_step_outcome(&result);
         self.finalize_active_step(&result);
         if self.block.is_none() {
             self.flush_dry_run_steps(&result);
@@ -1876,6 +2164,78 @@ impl Owner {
             return;
         }
         ControlValidation::normalize(&mut update);
+        if reply.tool.is_some() && effect(&update).is_actuation() {
+            let active_win = self.last.as_ref().and_then(|o| o.active_window.as_ref());
+            let obs_id = self.last.as_ref().map_or(0, |o| o.observation_id);
+            let fp = autonomy::StateFingerprint::new(
+                active_win.and_then(|w| w.app.as_deref()),
+                active_win.map(|w| w.title.as_str()),
+                obs_id,
+            );
+            let proposal = self.attempt.as_ref().map_or(0, |a| a.step.proposal_id);
+            let target_summary = format!("proposal#{proposal}");
+            if self.loop_tracker.consecutive_failures() >= autonomy::STUCK_HALT_AFTER {
+                let autonomy::LoopDecision::HaltAndExplain(reason) =
+                    self.loop_tracker.check_before_step(&fp, &update)
+                else {
+                    unreachable!("consecutive_failures >= STUCK_HALT_AFTER always halts");
+                };
+                self.log_event(
+                    self.last_action_source,
+                    "loop_tracker_halt",
+                    &target_summary,
+                    crate::telemetry::ActionOutcome::Blocked,
+                    Some(&reason),
+                );
+                self.loop_tracker.reset_for_command();
+                self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
+                return;
+            }
+            let action_key = autonomy::semantic_action_signature(&update);
+            if let Some((kind, reason)) = self.check_replan_before_action(&action_key) {
+                if let Some(attempt) = &self.attempt {
+                    attempt.refuse(RefusalCode::StaleContext);
+                }
+                self.log_event(
+                    self.last_action_source,
+                    kind,
+                    &target_summary,
+                    crate::telemetry::ActionOutcome::Blocked,
+                    Some(&reason),
+                );
+                self.loop_tracker.record_guard_rejection();
+                self.finish_step(reply, None, Ok(self.nack(&reason)));
+                return;
+            }
+            match self.loop_tracker.check_before_step(&fp, &update) {
+                autonomy::LoopDecision::Proceed => {
+                    self.last_admitted_step = Some((fp, update.clone()));
+                }
+                autonomy::LoopDecision::RetryWithHint(hint) => {
+                    self.log_event(
+                        self.last_action_source,
+                        "loop_tracker_hint",
+                        &target_summary,
+                        crate::telemetry::ActionOutcome::Blocked,
+                        Some(&hint),
+                    );
+                    self.finish_step(reply, None, Ok(self.nack(&hint)));
+                    return;
+                }
+                autonomy::LoopDecision::HaltAndExplain(reason) => {
+                    self.log_event(
+                        self.last_action_source,
+                        "loop_tracker_halt",
+                        &target_summary,
+                        crate::telemetry::ActionOutcome::Blocked,
+                        Some(&reason),
+                    );
+                    self.loop_tracker.reset_for_command();
+                    self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
+                    return;
+                }
+            }
+        }
         self.active_command = reply.active_tool();
         let admission = admission::SafetyAdmission {
             review_id: self.status.next_seq - 1,
@@ -1955,6 +2315,7 @@ impl Owner {
             let scene = self.scene();
             let context = self.hud_context();
             self.active_command = reply.active_tool();
+            self.pending_screen_check = false;
             self.job = Some(Box::pin(async move {
                 let result = work.export_still(settings, original, scene, context).await;
                 (
@@ -2002,8 +2363,10 @@ impl Owner {
         let presentation = (entering || instant).then(|| (self.scene(), self.hud_context()));
         let cues = self.feedback();
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
+        let is_inspect = matches!(update, Update::Ready(Action::Inspect { .. }));
         let ack = self.ack();
         self.active_command = reply.active_tool();
+        self.pending_screen_check = !fragment && is_inspect;
         self.job = Some(Box::pin(async move {
             let mut progress = None;
             let result = async {
@@ -2159,5 +2522,88 @@ impl Owner {
             .await;
             (work, Completion::Annotated(reply, result, receipt))
         }));
+    }
+}
+
+/// The wake word is checked on the transcript, so address the turn policy at
+/// the same point the real wake path accepts an utterance.
+fn wake_policy_for_transcript(
+    config: &ControlConfig,
+    policy: &mut crate::audio::TurnPolicy,
+    text: &str,
+) {
+    use crate::audio::{SpeechTurnEvent, SpeechTurnState};
+    if config.wake_enabled
+        && policy.state() == SpeechTurnState::Idle
+        && dialogue::addressed(config, text).is_some()
+    {
+        policy.apply(SpeechTurnEvent::Wake);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wake_policy_for_transcript;
+    use crate::{
+        audio::{SpeechTurnAction, SpeechTurnEvent, SpeechTurnState, TurnPolicy, TurnPolicyConfig},
+        control::ControlConfig,
+    };
+
+    fn wake_config(wake_enabled: bool) -> ControlConfig {
+        ControlConfig {
+            wake_enabled,
+            wake_words: vec!["Dive".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn addressed_transcript_wakes_an_idle_policy_before_committing() {
+        let config = wake_config(true);
+        let mut policy = TurnPolicy::new(TurnPolicyConfig {
+            wake_required: true,
+        });
+
+        // An unaddressed final gets no wake, so it cannot commit.
+        wake_policy_for_transcript(&config, &mut policy, "Diver in the room");
+        assert_eq!(policy.state(), SpeechTurnState::Idle);
+        let actions = policy.apply(SpeechTurnEvent::CommittedTranscript(
+            "Diver in the room".into(),
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, SpeechTurnAction::CommitUtterance(_)))
+        );
+
+        // An addressed final arms the policy and commits the utterance.
+        wake_policy_for_transcript(&config, &mut policy, "Dive, draft a reply");
+        assert_eq!(policy.state(), SpeechTurnState::Armed);
+        let actions = policy.apply(SpeechTurnEvent::CommittedTranscript(
+            "Dive, draft a reply".into(),
+        ));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SpeechTurnAction::CommitUtterance(u) if u.raw_redacted() == "Dive, draft a reply"
+        )));
+        assert_eq!(policy.state(), SpeechTurnState::Idle);
+    }
+
+    #[test]
+    fn wake_is_not_applied_when_disabled_or_already_listening() {
+        let mut policy = TurnPolicy::new(TurnPolicyConfig {
+            wake_required: true,
+        });
+        wake_policy_for_transcript(&wake_config(false), &mut policy, "Dive, draft");
+        assert_eq!(policy.state(), SpeechTurnState::Idle);
+
+        let config = wake_config(true);
+        let mut listening = TurnPolicy::new(TurnPolicyConfig {
+            wake_required: false,
+        });
+        listening.apply(SpeechTurnEvent::SpeechStarted);
+        assert_eq!(listening.state(), SpeechTurnState::Listening);
+        wake_policy_for_transcript(&config, &mut listening, "Dive, draft");
+        assert_eq!(listening.state(), SpeechTurnState::Listening);
     }
 }

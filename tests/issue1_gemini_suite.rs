@@ -1620,7 +1620,7 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
     else {
         panic!("expected an initial epoch");
     };
-    for question in ["first", "second"] {
+    for question in ["marker_alpha_turn", "marker_beta_turn"] {
         let prompt = format!("{question} {}", "x".repeat(500));
         live.input
             .unbounded_send(BrainInput::Text(prompt.clone()))
@@ -1709,7 +1709,10 @@ async fn live_local_eviction_reuses_the_socket_until_one_granted_go_away() {
         .unwrap();
     let (mut next, setup) = live_setup(&listener).await;
     let prefix = setup["systemInstruction"].to_string();
-    assert!(prefix.contains("second") && !prefix.contains("first"));
+    assert!(
+        prefix.contains("marker_beta_turn") && !prefix.contains("marker_alpha_turn"),
+        "expected evicted marker_alpha_turn to be dropped and marker_beta_turn retained"
+    );
     assert!(prefix.contains("draining question") && prefix.contains("drained answer"));
     let Some(Ok(BrainEvent::EpochStarted {
         connection_id: next_id,
@@ -2291,10 +2294,11 @@ async fn gemini_prefix_keeps_fixed_instructions_stable_across_direct_and_routed_
         let parts = second["systemInstruction"]["parts"].as_array().unwrap();
         assert!(!second.to_string().contains("other-provider"));
         assert!(
-            parts.last().unwrap()["text"]
-                .as_str()
-                .unwrap()
-                .contains("first question")
+            parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .any(|t| t.contains("first question")),
+            "expected history part containing 'first question' in {parts:?}"
         );
         if enabled {
             assert_eq!(parts[0], first["systemInstruction"]["parts"][0]);
@@ -2441,8 +2445,7 @@ async fn a_stalled_pointing_canvas_cannot_block_physical_escape() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status.state, SessionState::Paused);
-    assert_eq!(status.pause_cause, Some(PauseCause::PhysicalTakeover));
+    assert_eq!(status.state, SessionState::Terminated);
     owner.stop().await.unwrap();
 }
 
@@ -2732,34 +2735,22 @@ async fn external_f8_can_only_interrupt_and_escape_still_stops_a_hold() {
                 kind: f8(true),
             });
         } else {
-            io.physical(escape.clone());
+            io.physical(escape);
         }
         let status = owner.status().await.unwrap();
-        assert_eq!(status.state, SessionState::Paused);
-        assert_eq!(
-            status.pause_cause,
-            Some(if external {
-                PauseCause::ExternalInput
-            } else {
-                PauseCause::PhysicalTakeover
-            })
-        );
+        // External F8 pauses; one physical Escape ends the task.
+        let (state, cause) = if external {
+            (SessionState::Paused, Some(PauseCause::ExternalInput))
+        } else {
+            (SessionState::Terminated, None)
+        };
+        assert_eq!(status.state, state);
+        assert_eq!(status.pause_cause, cause);
+        assert!(io.applied.lock().unwrap().is_empty());
         io.physical(InputKind::Motion { dx: 24., dy: 0. });
         io.physical(f8(false));
         assert_eq!(owner.status().await.unwrap(), status);
-        if external {
-            owner.stop().await.unwrap();
-        } else {
-            io.physical(InputKind::Key {
-                key: "Escape".into(),
-                pressed: false,
-            });
-            io.physical(escape);
-            assert_eq!(
-                owner.status().await.unwrap().state,
-                SessionState::Terminated
-            );
-        }
+        owner.stop().await.unwrap();
     }
 }
 

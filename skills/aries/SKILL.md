@@ -71,7 +71,7 @@ To remove the registration later: `aries disconnect <host>`.
 - `session_stop`: stop automation and release held inputs. Pressing `Esc` stops the task while keeping the stdio MCP connection alive.
 - `consult_host_agent`: delegate a command with compact context/envelope, optional `frame_ref` or `include_screenshot`, `fast_path` hint, `hints`, and strict `deadline_ms` (`100..=60000`). Preserves real error codes (`timeout`, `host_unavailable`, `stale_observation`, `policy_denied`, `review_required`, `invalid_request`) and `step` numbers; timeout cancels the waiting job.
 - `list_windows`: list open visible windows (apps, IDs, titles, classes).
-- `find_element`: search UI Automation elements by `name` and/or `role`, returning matches and bounds (never exposes bounds of password fields).
+- `find_element`: search UI Automation elements by `name` and/or `role` (optional `window_id`; invalid/missing `window_id` returns `invalid_window_id` / `window_not_found` and never searches another window). Password fields never expose bounds.
 - `read_text`: read text from a window or element via UI Automation. Password fields are always refused/redacted.
 - `wait_for`: wait up to `timeout_ms` (`100..=30000`) for a window, element, or text (cancellable on stop/Esc).
 - `run_command`: run an instant command or verified saved UI memory action with **zero model calls**, reporting `source: "instant" | "memory" | "none"` and routing through the same permission gate.

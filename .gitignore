@@ -1,23 +1,73 @@
 # Reference source projects (never commit)
 reference/
 
-# Rust build outputs
+# Rust build outputs & release staging
 target/
 **/target/
+dist/
 
-# Local runtime data & secrets
+# Local git worktrees
+.worktrees/
+
+# Local AI agent tooling & instructions
+.agents/
+AGENTS.md
+CLAUDE.md
+opencode.jsonc
+
+# Docs, marketing & media (keep out of commits per repo policy)
+docs/
+marketing/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+
+# Release & installer outputs
+release/
+releases/
+*.exe
+*.msi
+*.zip
+*.7z
+*.pdb
+
+# Local runtime data, logs & secrets
 .env
+.env.*
+!.env.example
 *.local.toml
+*.local.json
+*runtime.toml
 *.key
 *.pem
+*.pfx
+logs/
+*.log
+*.jsonl
+
+# Scratch & temp files
+*.tmp
+*.bak
+__pycache__/
+*.py[cod]
+UPdate.txt
+verify_and_build.ps1
 
 # IDE / OS noise
 .vscode/
 .idea/
 Thumbs.db
 desktop.ini
-*.log
+.DS_Store
 
+# Existing local ignores (already-tracked files under these paths remain tracked;
+# discuss with a maintainer before force-adding new UI assets or screenshots).
 docs/screenshots/
 assets/
-UPdate.txt

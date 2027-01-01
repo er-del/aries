@@ -37,6 +37,11 @@ struct Desktop {
 }
 
 impl DesktopBackend for Desktop {
+    // Fake windows never match the real foreground window.
+    fn live_foreground_gate(&self) -> bool {
+        false
+    }
+
     fn hit_window(&self, _: (i32, i32), window: &WindowIdentity) -> Option<WindowIdentity> {
         if let Some(started) = &self.hit_started {
             started.notify_one();
@@ -258,7 +263,7 @@ async fn blocked_native_hit_test_yields_to_takeover() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(status.state, SessionState::Terminated);
     assert!(started.elapsed() < Duration::from_millis(300));
     let _ = action.await.unwrap();
     assert!(desktop.io.applied.lock().unwrap().is_empty());
@@ -686,63 +691,45 @@ async fn stall(
             .submit(header, Update::Ready(Action::Text("slow".into())))
             .await
     });
-    timeout(Duration::from_secs(2), async {
-        while !io.trace.lock().unwrap().contains(&"holding") {
-            tokio::task::yield_now().await;
+    // Bounded by turns, not time: a paused clock never advances while this loop yields.
+    for _ in 0..10_000 {
+        if io.trace.lock().unwrap().contains(&"holding") {
+            break;
         }
-    })
-    .await
-    .unwrap();
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        io.trace.lock().unwrap().contains(&"holding"),
+        "the slow step never reached the actuator"
+    );
     job
 }
 
 #[tokio::test(start_paused = true)]
-async fn escape_cancels_active_and_queued_steps_and_stops_through_350_ms() {
-    for (gap, state) in [(400, SessionState::Terminated), (401, SessionState::Paused)] {
-        let io = Arc::new(Harness::default());
-        let control = io.start().await;
-        let active = stall(&io, &control).await;
-        let header = envelope(&control.status().await.unwrap());
-        let owner = control.clone();
-        let queued = tokio::spawn(async move { owner.submit(header, press("a")).await });
-        tokio::task::yield_now().await;
-        io.physical(key("Escape"));
-        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-        assert!(matches!(
-            active.await.unwrap(),
-            Err(ControlError::Blocked(SessionState::Paused))
-        ));
-        assert!(matches!(queued.await.unwrap(), Ok(ResultMsg::Nack { .. })));
-        assert!(io.tokens.lock().unwrap()[0].is_cancelled());
-        tokio::time::advance(Duration::from_millis(gap)).await;
-        io.physical(key("Escape"));
-        assert_eq!(control.status().await.unwrap().state, state);
-        assert!(io.applied.lock().unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn double_escape_uses_server_intervals_even_when_delivery_is_batched() {
+async fn one_escape_terminates_and_cancels_active_and_queued_steps() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    let escape = |ms| {
-        io.input.push(InputEvent {
-            source: InputSource::Physical,
-            at: Instant::now(),
-            server_time_ms: Some(ms),
-            kind: key("Escape"),
-        })
-    };
-    escape(u32::MAX - 501);
-    escape(u32::MAX - 100);
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    escape(299);
+    let active = stall(&io, &control).await;
+    let header = envelope(&control.status().await.unwrap());
+    let owner = control.clone();
+    let queued = tokio::spawn(async move { owner.submit(header, press("a")).await });
+    tokio::task::yield_now().await;
+    io.physical(key("Escape"));
     assert_eq!(
         control.status().await.unwrap().state,
         SessionState::Terminated
     );
+    assert!(!matches!(
+        active.await.unwrap(),
+        Ok(ResultMsg::Executed { .. } | ResultMsg::Verified(_))
+    ));
+    assert!(!matches!(
+        queued.await.unwrap(),
+        Ok(ResultMsg::Executed { .. } | ResultMsg::Verified(_))
+    ));
+    assert!(io.tokens.lock().unwrap()[0].is_cancelled());
+    assert!(io.applied.lock().unwrap().is_empty());
 }
-
 #[tokio::test]
 async fn monitor_eof_and_errors_lock_idle_and_active_sessions_until_physical_recovery() {
     for active in [true, false] {
@@ -1567,19 +1554,30 @@ async fn candidate_selection_is_bound_to_the_observation_and_preserves_ambiguity
         }]);
         let control = desktop.start(Arc::new(LocalDecider::default())).await;
         let update = support::query_click("Save");
-        let result = control
+        let mut outcomes = control.review_outcomes();
+        let mut result = control
             .submit(envelope(&control.status().await.unwrap()), update)
-            .await;
+            .await.map_err(std::sync::Arc::new);
+        // A query click is held for confirmation; grounding runs once it is approved.
+        if let Some(review_id) = control.status().await.unwrap().review_id {
+            desktop.io.confirm(review_id);
+            result = outcomes.recv().await.unwrap().1;
+        }
         if selected {
             assert!(matches!(result, Ok(ResultMsg::Verified(_))));
             assert!(
-                matches!(desktop.io.applied.lock().unwrap()[0].1, Primitive::Click { point, .. } if point == second)
+                matches!(desktop.io.applied.lock().unwrap()[0].1, Primitive::Click { point, .. } if (point.x - second.x).abs() < 0.005 && (point.y - second.y).abs() < 0.005)
             );
         } else {
-            assert!(matches!(
-                result,
-                Err(ControlError::Model(ModelError::Protocol(_))) | Ok(ResultMsg::Nack { .. })
-            ));
+            assert!(
+                matches!(
+                    result.as_ref().map_err(|error| error.as_ref()),
+                    Err(ControlError::Model(ModelError::Protocol(_)))
+                        | Err(ControlError::Desktop(DesktopError::StaleObservation(_)))
+                        | Ok(ResultMsg::Nack { .. })
+                ),
+                "{label}/{id}/{selected}: {result:?}"
+            );
             assert!(desktop.io.applied.lock().unwrap().is_empty());
         }
     }

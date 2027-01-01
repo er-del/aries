@@ -4,6 +4,92 @@
 
 schema_version = 1
 
+# Optional tiered routing: use a stronger planner for multi-step tasks and a
+# fast model for simple turns. Providers must exist below.
+[routing]
+planner_provider = "gemini"
+planner_model = "gemini-3.5-flash"
+fast_provider = "gemini"
+fast_model = "gemini-3.5-flash-lite"
+decider_provider = "local"
+decider_model = "local"
+
+# --- Helper / Decision Model providers (free-tier first) ---
+
+[decision_providers.local]
+display_name = "Built-in Local (Offline)"
+adapter = "local"
+base_url = ""
+hosting = "local"
+free_tier = true
+default_model = "local"
+data_use_note = "Zero network calls. Deterministic wake/risk/condition rules run locally."
+
+[decision_providers.gemini_decision]
+display_name = "Google Gemini Decision"
+adapter = "gemini-decisions"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "GEMINI_API_KEY"
+credential_name = "GEMINI_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "gemini-decision-2"
+models = ["gemini-decision-2", "gemini-decision-1"]
+data_use_note = "Free tier decisions share text/frames with Google using your GEMINI_API_KEY."
+
+[decision_providers.jev]
+display_name = "TypeSafe JEV (Direct)"
+adapter = "systemone"
+base_url = "https://api.typesafe.ai/v1"
+api_key_env = "TYPESAFE_API_KEY"
+credential_name = "TYPESAFE_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "jev-latest"
+models = ["jev-latest"]
+data_use_note = "Talks to TypeSafe System One (/systemone) with TYPESAFE_API_KEY."
+
+[decision_providers.openrouter_jev]
+display_name = "JEV via OpenRouter"
+adapter = "openai-decisions"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+credential_name = "OPENROUTER_API_KEY"
+hosting = "hosted"
+free_tier = true
+default_model = "typesafe/jev-1.14"
+models = ["typesafe/jev-1.14"]
+data_use_note = "Uses OpenRouter Decisions API (/decisions) with your existing OPENROUTER_API_KEY."
+
+[decision_providers.ollama]
+display_name = "Ollama Decision (Local)"
+adapter = "ollama"
+base_url = "http://127.0.0.1:11434"
+hosting = "local"
+free_tier = true
+default_model = "qwen3-vl:4b-instruct"
+models = ["qwen3-vl:4b-instruct"]
+data_use_note = "Runs locally on this PC via Ollama. Nothing leaves your machine."
+
+[decision_providers.custom]
+display_name = "Custom Decision Endpoint"
+adapter = "openai-decisions"
+base_url = ""
+hosting = "custom"
+free_tier = true
+default_model = ""
+models = []
+data_use_note = "Point to any OpenAI Decisions, SystemOne, or Gemini Decisions compatible URL."
+
+[decision_providers.disabled]
+display_name = "Disabled"
+adapter = "disabled"
+base_url = ""
+hosting = "local"
+free_tier = true
+default_model = "disabled"
+data_use_note = "Skips remote decision calls; deterministic safety gate stays active."
+
 # --- Free-tier-first hosted providers ---
 
 [providers.gemini]
@@ -14,6 +100,8 @@ api_key_env = "GEMINI_API_KEY"
 credential_name = "GEMINI_API_KEY"
 hosting = "hosted"
 free_tier = true
+vision_max_edge = 1600
+vision_detail = "high"
 default_model = "gemini-3.5-flash-lite"
 fallback_models = ["gemini-3.5-flash", "gemini-3.8-flash"]
 data_use_note = "Free tier inputs and screenshots may be reviewed/used to improve Google products. Paid tiers exclude training use."
@@ -26,16 +114,18 @@ models = [
 ]
 
 [providers.gemini_live]
-display_name = "Google Gemini Live"
+display_name = "Google Gemini Live (Audio is sent to Google)"
 adapter = "gemini-live"
 base_url = "wss://generativelanguage.googleapis.com"
 api_key_env = "GEMINI_API_KEY"
 credential_name = "GEMINI_API_KEY"
 hosting = "hosted"
 free_tier = true
+vision_max_edge = 1600
+vision_detail = "high"
 default_model = "gemini-live-1"
 fallback_models = []
-data_use_note = "Free tier audio, video/screenshots, and text may be reviewed/used to improve Google products. Paid tiers exclude training use."
+data_use_note = "OFF by default. Audio is sent to Google. Free tier audio, video/screenshots, and text may be reviewed/used to improve Google products."
 docs_url = "https://ai.google.dev/gemini-api/docs/live"
 docs_verified = "2026-12-25"
 models = [
@@ -139,23 +229,21 @@ docs_url = "https://lmstudio.ai/docs/api/openai-compatibility"
 docs_verified = "2026-12-24"
 models = []
 
-# --- Additional hosted providers ---
+# --- ChatGPT Plus/Pro (official SIWC) & Paid API key exception ---
 
-[providers.openai]
-display_name = "OpenAI"
-adapter = "openai-compat"
+[providers.chatgpt_siwc]
+display_name = "ChatGPT Plus/Pro (SIWC)"
+adapter = "chatgpt-siwc"
 base_url = "https://api.openai.com/v1"
-api_key_env = "OPENAI_API_KEY"
-credential_name = "OPENAI_API_KEY"
 hosting = "hosted"
 free_tier = false
-default_model = "gpt-4.1"
-data_use_note = "API inputs are not used to train models by default under OpenAI API terms."
-docs_url = "https://platform.openai.com/docs/models"
-docs_verified = "2026-12-24"
+default_model = "gpt-6-luna"
+data_use_note = "Paid ChatGPT Plus/Pro plan required. Uses official OpenAI Sign in with ChatGPT (OAuth + PKCE, chatgpt.tokens.use.direct scope, store: false, stream: true). No API key needed."
+docs_url = "https://developers.openai.com/siwc/token-sharing-open-source"
+docs_verified = "2026-12-29"
 models = [
-  { id = "gpt-4.1", vision = true, context_tokens = 1048576, free = false },
-  { id = "gpt-4o", vision = true, context_tokens = 128000, free = false },
+  { id = "gpt-6-luna", vision = true, context_tokens = 128000, free = false, note = "Default preview slug; live list comes from GET /v1/models after sign-in" },
+  { id = "gpt-6.2-sol", vision = true, context_tokens = 128000, free = false, note = "Available when listed by GET /v1/models for your ChatGPT account" },
 ]
 
 [providers.anthropic]
@@ -167,26 +255,9 @@ credential_name = "ANTHROPIC_API_KEY"
 hosting = "hosted"
 free_tier = false
 default_model = "claude-sonnet-5-6"
-data_use_note = "API inputs are not used to train models by default under Anthropic commercial terms."
+data_use_note = "Paid API key required. API inputs are not used to train models by default under Anthropic commercial terms."
 docs_url = "https://docs.anthropic.com/en/docs/about-claude/models"
 docs_verified = "2026-12-24"
 models = [
   { id = "claude-sonnet-5-6", vision = true, context_tokens = 200000, free = false },
-]
-
-[providers.deepseek]
-display_name = "DeepSeek"
-adapter = "openai-compat"
-base_url = "https://api.deepseek.com"
-api_key_env = "DEEPSEEK_API_KEY"
-credential_name = "DEEPSEEK_API_KEY"
-hosting = "hosted"
-free_tier = false
-default_model = "deepseek-flash"
-data_use_note = "Legacy deepseek-chat/deepseek-reasoner are retired. deepseek-flash supports vision; deepseek-v4-pro is text-only."
-docs_url = "https://api-docs.deepseek.com"
-docs_verified = "2026-12-24"
-models = [
-  { id = "deepseek-flash", vision = true, context_tokens = 128000, free = false },
-  { id = "deepseek-v4-pro", vision = false, context_tokens = 128000, free = false },
 ]

@@ -1,6 +1,6 @@
 use super::{Action, ControlError, Duration, Reason, Target, Update, Work, gate};
 use crate::control::ExecutionMode;
-use crate::desktop::TextEntryEvidence;
+use crate::desktop::{TextEntryEvidence, WindowIdentity};
 use crate::models::{
     ModelError, RiskEscalation, RiskInput,
     motor::{is_explicit, is_explicit_query},
@@ -53,7 +53,10 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
 pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
-    Review { review_id: u64 },
+    Review {
+        review_id: u64,
+        ask_action: crate::control::AskAction,
+    },
     Block(Reason),
     RepeatBlocked,
 }
@@ -134,8 +137,12 @@ impl SafetyAdmission {
             return Ok(AdmissionDecision::Block(reason.message().into()));
         }
         let mut base = self.safety(update, work, nodes).await?;
-        let risk_cat =
-            crate::control::permission::classify_update_risk(update, work.entry.as_ref());
+        let ask_action = match &base {
+            AdmissionDecision::Review { ask_action, .. } => Some(*ask_action),
+            _ => None,
+        };
+        let risk_cat = crate::control::permission::classify_update_risk(update, work.entry.as_ref())
+            .or_else(|| ask_action.and_then(crate::control::AskAction::risk_category));
         let sensitive = matches!(work.entry, Some(TextEntryEvidence::Protected))
             || risk_cat == Some(crate::control::RiskCategory::Credentials);
         match &base {
@@ -210,6 +217,13 @@ impl SafetyAdmission {
         {
             base = AdmissionDecision::Review {
                 review_id: self.review_id,
+                ask_action: crate::control::permission::classify_update_risk(
+                    update,
+                    work.entry.as_ref(),
+                )
+                    .map(crate::control::RiskCategory::ask_action)
+                    .map(review_ask_action)
+                    .unwrap_or_else(default_review_ask_action),
             };
         }
         let decision = match work.evaluate(&frame, &pin).await {
@@ -243,10 +257,7 @@ impl SafetyAdmission {
 
     fn targets_own_window(update: &Update, work: &Work) -> bool {
         if let Update::SemanticAction { intent, target, .. } = update
-            && matches!(
-                intent.as_str(),
-                "minimize_window" | "close_window" | "focus_window"
-            )
+            && is_own_window_semantic_target(intent)
             && work.desktop.is_own_window_id(target)
         {
             return true;
@@ -265,10 +276,19 @@ impl SafetyAdmission {
                         target: Target::Point(p),
                         ..
                     } => Some(*p),
-                    Action::Drag {
-                        from: Target::Point(p),
-                        ..
-                    } => Some(*p),
+                    Action::Drag { from, to } => {
+                        let own = |t: &Target| match t {
+                            Target::Point(p) => p
+                                .to_pixel(frame.bounds)
+                                .ok()
+                                .is_some_and(|(x, y)| work.desktop.is_own_point(x, y)),
+                            _ => false,
+                        };
+                        if own(from) || own(to) {
+                            return true;
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(p) = point
@@ -284,7 +304,7 @@ impl SafetyAdmission {
             ) || matches!(
                 update,
                 Update::SemanticAction { intent, target, .. }
-                    if matches!(intent.as_str(), "minimize_window" | "close_window") && target == "active"
+                    if is_own_window_active_semantic(intent, target)
             );
             if touches_active && crate::control::permission::is_own_window_info(frame.active_window.as_ref())
             {
@@ -304,6 +324,7 @@ impl SafetyAdmission {
             return Ok(if work.ctx.execution_mode == ExecutionMode::StepConfirm {
                 AdmissionDecision::Review {
                     review_id: self.review_id,
+                    ask_action: default_review_ask_action(),
                 }
             } else {
                 AdmissionDecision::Allow
@@ -316,6 +337,39 @@ impl SafetyAdmission {
                 "Desktop input is disabled in Guide mode".into(),
             ));
         }
+        let is_plain_enter = gate::is_plain_enter_update(update);
+        let enter_window = if is_plain_enter {
+            if mode == ExecutionMode::StepConfirm {
+                // StepConfirm reviews every action and recaptures the pin itself,
+                // so reuse any caller observation instead of consuming a capture.
+                work.last
+                    .as_ref()
+                    .and_then(|frame| frame.active_window.as_ref())
+                    .map(WindowIdentity::from)
+            } else {
+                risk_capture(work)
+                    .await?
+                    .active_window
+                    .as_ref()
+                    .map(WindowIdentity::from)
+            }
+        } else {
+            None
+        };
+        let ask_action = match crate::control::permission::evaluate_ask_action(
+            work.permission_mode,
+            update,
+            work.entry.as_ref(),
+            enter_window.as_ref(),
+            None,
+            Self::targets_own_window(update, work),
+        ) {
+            Ok(action) => action,
+            Err(reason) => return Ok(AdmissionDecision::Block(reason.message().into())),
+        };
+        let allow_search_enter = is_plain_enter
+            && ask_action == crate::control::AskAction::Allow
+            && gate::is_search_or_address_bar(enter_window.as_ref(), None);
         let mut node_review = false;
         if nodes {
             let checked = if work.semantic.is_some() {
@@ -371,6 +425,7 @@ impl SafetyAdmission {
         let floor = if node_review
             || mode == ExecutionMode::StepConfirm
             || aries_risk.is_some()
+            || ask_action != crate::control::AskAction::Allow
             || matches!(
                 entry,
                 Some(TextEntryEvidence::UnknownFocus { .. } | TextEntryEvidence::Protected)
@@ -383,12 +438,42 @@ impl SafetyAdmission {
             !gate::editable(&work.capture(work.capture_request.clone()).await?)
         } else if plain_editor_text {
             gate::requires_review_in_plain_editor(update)
+        } else if allow_search_enter {
+            false
         } else {
             gate::requires_review(update)
         };
         // Plain multi-line prose inside a verified text editor (no risky category,
         // no shell payload, no protected/unknown focus) does not need confirmation.
         if plain_editor_text && !floor {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
+        // Pointer moves, scrolls, and harmless navigation shortcuts press nothing
+        // destructive, so once the mandatory floor has passed they run without
+        // blocking on a decider model call.
+        if !floor
+            && (matches!(
+                update,
+                Update::Ready(Action::Move { .. } | Action::Scroll { .. })
+            ) || is_safe_navigation_chord(update))
+        {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
+        // When the unified permission gate already allows an unflagged action
+        // in Standard mode (no mandatory floor, no visual-context override),
+        // skip the redundant decider model call.
+        let gate_allows = matches!(
+            crate::control::permission::evaluate_permission_gate(
+                work.permission_mode,
+                update,
+                work.entry.as_ref(),
+                Self::targets_own_window(update, work),
+            ),
+            crate::control::GateDecision::Allow
+        );
+        if !floor && gate_allows && mode == ExecutionMode::Standard && !self.visual_context {
             work.decider_calls_saved += 1;
             return Ok(AdmissionDecision::Allow);
         }
@@ -423,6 +508,8 @@ impl SafetyAdmission {
                 .decide(|decider, ctx| decider.risk_escalation_with_focus(ctx, input, editable))
                 .await
             {
+                // Only reached when the mandatory floor passed, so Allow clears an
+                // unflagged action. It can never waive a floor rule.
                 Ok(RiskEscalation::Allow) => return Ok(AdmissionDecision::Allow),
                 Ok(RiskEscalation::Review) | Err(ModelError::DeadlineExceeded) => {}
                 Err(ModelError::Transport(_) | ModelError::Http { .. } | ModelError::Io { .. }) => {
@@ -436,8 +523,78 @@ impl SafetyAdmission {
 
         Ok(AdmissionDecision::Review {
             review_id: self.review_id,
+            ask_action: review_ask_action(ask_action),
         })
     }
+}
+
+fn is_own_window_semantic_target(intent: &str) -> bool {
+    intent.eq_ignore_ascii_case("minimize_window")
+        || intent.eq_ignore_ascii_case("close_window")
+        || intent.eq_ignore_ascii_case("focus_window")
+}
+
+fn default_review_ask_action() -> crate::control::AskAction {
+    crate::control::AskAction::ConfirmYesNo(crate::control::RiskCategory::UnclassifiedAction)
+}
+
+fn review_ask_action(action: crate::control::AskAction) -> crate::control::AskAction {
+    if action == crate::control::AskAction::Allow {
+        default_review_ask_action()
+    } else {
+        action
+    }
+}
+
+fn is_own_window_active_semantic(intent: &str, target: &str) -> bool {
+    (intent.eq_ignore_ascii_case("minimize_window") || intent.eq_ignore_ascii_case("close_window"))
+        && target.eq_ignore_ascii_case("active")
+        || intent.eq_ignore_ascii_case("clipboard_paste")
+}
+
+/// True only for harmless, reversible navigation/focus chords that never send,
+/// delete, close, submit, or execute commands.
+pub(super) fn is_safe_navigation_chord(update: &Update) -> bool {
+    let Update::Ready(Action::Key { chord }) = update else {
+        return false;
+    };
+    let mut keys: Vec<String> = chord
+        .iter()
+        .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+            "control" | "ctrl" | "lctrl" | "rctrl" => "ctrl".into(),
+            "menu" | "alt" | "lalt" | "ralt" => "alt".into(),
+            "arrowup" | "up" => "up".into(),
+            "arrowdown" | "down" => "down".into(),
+            "arrowleft" | "left" => "left".into(),
+            "arrowright" | "right" => "right".into(),
+            "pgup" | "pageup" => "pageup".into(),
+            "pgdn" | "pagedown" => "pagedown".into(),
+            other => other.into(),
+        })
+        .collect();
+    keys.sort();
+    let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["tab"]
+            | ["shift", "tab"]
+            | ["up"]
+            | ["down"]
+            | ["left"]
+            | ["right"]
+            | ["home"]
+            | ["end"]
+            | ["pageup"]
+            | ["pagedown"]
+            | ["a", "ctrl"]
+            | ["c", "ctrl"]
+            | ["ctrl", "f"]
+            | ["ctrl", "l"]
+            | ["ctrl", "t"]
+            | ["ctrl", "tab"]
+            | ["ctrl", "shift", "tab"]
+            | ["alt", "tab"]
+    )
 }
 
 impl super::ResolvedAction {
@@ -447,5 +604,54 @@ impl super::ResolvedAction {
             bounds: frame.bounds,
             step: super::ResolvedStep::Wait(delay),
         }
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    fn key(chord: &[&str]) -> Update {
+        Update::Ready(Action::Key {
+            chord: chord.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+
+    #[test]
+    fn allows_harmless_navigation_and_blocks_destructive_chords() {
+        for safe in [
+            &["Ctrl", "L"][..],
+            &["ctrl", "t"][..],
+            &["Tab"][..],
+            &["Shift", "Tab"][..],
+            &["Alt", "Tab"][..],
+            &["ArrowDown"][..],
+            &["Control", "c"][..],
+        ] {
+            assert!(is_safe_navigation_chord(&key(safe)), "expected safe: {safe:?}");
+        }
+        for gated in [
+            &["Ctrl", "W"][..],
+            &["Alt", "F4"][..],
+            &["Shift", "Delete"][..],
+            &["Enter"][..],
+            &["Ctrl", "V"][..],
+        ] {
+            assert!(!is_safe_navigation_chord(&key(gated)), "expected gated: {gated:?}");
+        }
+    }
+
+    #[test]
+    fn own_window_semantic_matching_is_case_insensitive_and_covers_paste() {
+        assert!(is_own_window_semantic_target("close_window"));
+        assert!(is_own_window_semantic_target("CLOSE_WINDOW"));
+        assert!(is_own_window_semantic_target("Focus_Window"));
+        assert!(is_own_window_semantic_target("MINIMIZE_WINDOW"));
+        assert!(!is_own_window_semantic_target("launch_app"));
+
+        assert!(is_own_window_active_semantic("CLOSE_WINDOW", "ACTIVE"));
+        assert!(is_own_window_active_semantic("minimize_window", "active"));
+        assert!(is_own_window_active_semantic("CLIPBOARD_PASTE", ""));
+        assert!(!is_own_window_active_semantic("close_window", "other-win"));
     }
 }

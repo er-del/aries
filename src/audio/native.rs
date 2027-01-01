@@ -16,7 +16,7 @@ use cpal::{
 };
 use tokio::sync::watch;
 
-use super::{rate::Converter, *};
+use super::{meter::MeterAnalyzer, rate::Converter, *};
 
 fn timestamp_ns() -> u64 {
     static ORIGIN: std::sync::LazyLock<std::time::Instant> =
@@ -28,11 +28,18 @@ fn timestamp_ns() -> u64 {
 #[path = "wasapi.rs"]
 mod wasapi;
 
-#[derive(Default)]
 pub(super) struct CpalAudio {
     output: Mutex<Output>,
     tap: Option<Arc<AudioTap>>,
     voice_state: Arc<Mutex<VoiceDeviceState>>,
+    meter: Arc<AudioMeter>,
+    capture_generation: Arc<AtomicU64>,
+}
+
+impl Default for CpalAudio {
+    fn default() -> Self {
+        Self::with_tap(None)
+    }
 }
 
 impl CpalAudio {
@@ -41,6 +48,8 @@ impl CpalAudio {
             output: Mutex::default(),
             tap,
             voice_state: Arc::default(),
+            meter: AudioMeter::new(),
+            capture_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -106,20 +115,56 @@ impl AudioBackend for CpalAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
         let tap = self.tap.clone();
+        let meter = self.meter.clone();
+        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let active_generation = self.capture_generation.clone();
+        meter.reset_levels();
         #[cfg(target_os = "windows")]
-        tokio::spawn(wasapi::capture(tx, tap, self.voice_state.clone()));
+        tokio::spawn(wasapi::capture(
+            tx,
+            tap,
+            self.voice_state.clone(),
+            meter,
+            generation,
+            active_generation,
+        ));
         #[cfg(target_os = "macos")]
-        tokio::spawn(async move {
-            let (events, mut errors) = mpsc::channel(1);
-            let error = match microphone(tx.clone(), events, tap) {
-                Err(error) => unavailable(error),
-                Ok(_stream) => tokio::select! {
-                    _ = tx.closed() => return,
-                    Some(Err(error)) = errors.recv() => AudioError::Capture(error.to_string()),
-                },
-            };
-            let _ = tx.send(Err(error)).await;
-        });
+        {
+            let voice_state = self.voice_state.clone();
+            tokio::spawn(async move {
+                let (events, mut errors) = mpsc::channel(2);
+                let error = match microphone(tx.clone(), events, tap, meter.clone()) {
+                    Err(error) => unavailable(error),
+                    Ok(_stream) => {
+                        if active_generation.load(Ordering::Acquire) == generation {
+                            *voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                VoiceDeviceState::Healthy;
+                            meter.clear_error();
+                            meter.set_active(true);
+                        }
+                        tokio::select! {
+                            _ = tx.closed() => {
+                                if active_generation.load(Ordering::Acquire) == generation {
+                                    meter.reset_levels();
+                                }
+                                return;
+                            }
+                            Some(Err(error)) = errors.recv() => AudioError::Capture(error.to_string()),
+                        }
+                    }
+                };
+                if active_generation.load(Ordering::Acquire) == generation {
+                    let reason = error.to_string();
+                    *voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        VoiceDeviceState::Degraded {
+                            reason: reason.clone(),
+                        };
+                    meter.record_error(reason);
+                    meter.reset_levels();
+                }
+                let _ = tx.send(Err(error)).await;
+            });
+        }
         capture_stream(rx)
     }
 
@@ -138,7 +183,7 @@ impl AudioBackend for CpalAudio {
     }
 
     fn playback_position(&self) -> Option<PlaybackPosition> {
-        let output = self.output.lock().unwrap();
+        let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
         let (key, samples) = output.cursor.as_ref()?;
         Some(PlaybackPosition {
             key: *key,
@@ -148,7 +193,7 @@ impl AudioBackend for CpalAudio {
     }
 
     fn interrupted(&self, heard_prefix: PlaybackPosition) {
-        let mut output = self.output.lock().unwrap();
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
         if output
             .cursor
             .as_ref()
@@ -160,7 +205,7 @@ impl AudioBackend for CpalAudio {
 
     fn flush_playback(&self) -> BoxFuture<'_, Result<(), AudioError>> {
         Box::pin(async {
-            let mut output = self.output.lock().unwrap();
+            let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
             output.generation += 1;
             output.cursor = None;
             // Destroy the stream, including callback-local samples, device
@@ -173,7 +218,7 @@ impl AudioBackend for CpalAudio {
     fn is_playing(&self) -> bool {
         self.output
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .player
             .as_ref()
             .is_some_and(|player| {
@@ -190,14 +235,22 @@ impl AudioBackend for CpalAudio {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn meter_handle(&self) -> Option<Arc<AudioMeter>> {
+        Some(self.meter.clone())
+    }
 }
 
 impl CpalAudio {
     fn enqueue(&self, key: Option<PlaybackKey>, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
-        let generation = self.output.lock().unwrap().generation;
+        let generation = self
+            .output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
         Box::pin(async move {
             let (tx, progress, mut error, rendered) = {
-                let mut output = self.output.lock().unwrap();
+                let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
                 if pcm.is_empty() || generation != output.generation {
                     return Ok(());
                 }
@@ -205,7 +258,9 @@ impl CpalAudio {
                     output.player = Some(Player::open(self.tap.clone())?);
                 }
                 let rendered = output.counter(key);
-                let player = output.player.as_ref().unwrap();
+                let Some(player) = output.player.as_ref() else {
+                    return Ok(());
+                };
                 (
                     player.tx.clone(),
                     player.progress.clone(),
@@ -219,7 +274,9 @@ impl CpalAudio {
                     failure = error.wait_for(Option::is_some) => {
                         // The error sender and data receiver close together on flush.
                         return match failure {
-                            Ok(message) => Err(AudioError::Playback(message.clone().unwrap())),
+                            Ok(message) => Err(AudioError::Playback(
+                                message.clone().unwrap_or_default(),
+                            )),
                             Err(_) => Ok(()),
                         };
                     }
@@ -245,23 +302,49 @@ fn microphone(
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
     events: mpsc::Sender<CaptureEvent>,
     tap: Option<Arc<AudioTap>>,
+    meter: Arc<AudioMeter>,
     #[cfg(target_os = "windows")] stalled: bool,
 ) -> Result<Stream, cpal::Error> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or(cpal::ErrorKind::DeviceNotAvailable)?;
-    let open = |supported| {
+    let device_name = device
+        .description()
+        .map(|d| d.name().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let open = |supported: cpal::SupportedStreamConfig| {
+        if supported.channels() == 0 || supported.sample_rate() == 0 {
+            return Err(cpal::Error::with_message(
+                cpal::ErrorKind::UnsupportedConfig,
+                "input stream reported zero channels or sample rate",
+            ));
+        }
         let stream = build_stream!(
             input,
             &device,
             supported,
             tx.clone(),
             events.clone(),
-            tap.clone()
+            tap.clone(),
+            meter.clone()
         )?;
         if tx.is_closed() {
             return Err(cpal::ErrorKind::DeviceNotAvailable.into());
         }
+        let sample_format = supported.sample_format().to_string();
+        meter.record_device_open(
+            device_name.clone(),
+            supported.sample_rate(),
+            supported.channels(),
+            sample_format.clone(),
+        );
+        tracing::info!(
+            device = %device_name,
+            sample_rate_hz = supported.sample_rate(),
+            channels = supported.channels(),
+            sample_format = %sample_format,
+            "microphone_opened"
+        );
         stream.play()?;
         Ok(stream)
     };
@@ -282,15 +365,17 @@ fn input<T: SizedSample>(
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
     events: mpsc::Sender<CaptureEvent>,
     tap: Option<Arc<AudioTap>>,
+    meter: Arc<AudioMeter>,
 ) -> Result<Stream, cpal::Error>
 where
     f32: FromSample<T>,
 {
     let ready = cfg!(target_os = "windows").then(|| events.clone());
+    let err_meter = meter.clone();
     device.build_input_stream(
         config,
-        capture_callback::<T>(config, tx, ready, tap),
-        move |error| report_capture_error(error, &events),
+        capture_callback::<T>(config, tx, ready, tap, meter),
+        move |error| report_capture_error(error, &events, &err_meter),
         None,
     )
 }
@@ -300,14 +385,23 @@ fn capture_callback<T: SizedSample>(
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
     mut ready: Option<mpsc::Sender<CaptureEvent>>,
     tap: Option<Arc<AudioTap>>,
+    meter: Arc<AudioMeter>,
 ) -> impl FnMut(&[T], &cpal::InputCallbackInfo) + Send + 'static
 where
     f32: FromSample<T>,
 {
+    const MAX_TRACKED_CHANNELS: usize = 16;
+    const ACTIVE_CHANNEL_THRESHOLD: f32 = 1e-4;
+
     let mut resample = Converter::new(config.sample_rate, TAP_MIC_RATE_HZ);
+    let mut analyzer = MeterAnalyzer::new();
     let mut packet = Vec::with_capacity(CAPTURE_SAMPLES);
+    let mut active_channels = [false; MAX_TRACKED_CHANNELS];
     let channels = usize::from(config.channels);
     move |data: &[T], info| {
+        if channels == 0 || config.sample_rate == 0 {
+            return;
+        }
         let observer = tap.as_ref().filter(|tap| tap.is_active());
         let mut start_ns = observer.map_or(0, |_| {
             let time = info.timestamp();
@@ -315,10 +409,32 @@ where
             timestamp_ns().saturating_sub(latency.as_nanos() as u64 + packet.len() as u64 * 62_500)
         });
         for frame in data.chunks_exact(channels) {
-            let mono = frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32;
+            let mono = if channels > 2 && channels <= MAX_TRACKED_CHANNELS {
+                let mut sum = 0.0f32;
+                let mut count = 0usize;
+                for (&s, active) in frame.iter().zip(&mut active_channels[..channels]) {
+                    let v = f32::from_sample(s);
+                    if !*active && v.abs() > ACTIVE_CHANNEL_THRESHOLD {
+                        *active = true;
+                    }
+                    if *active {
+                        sum += v;
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    0.0
+                } else {
+                    sum / count as f32
+                }
+            } else {
+                frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32
+            };
             resample.push(mono, |sample| {
-                packet.push(i16::from_sample(sample));
+                packet.push(i16::from_sample(sample.clamp(-1.0, 1.0)));
                 if packet.len() == CAPTURE_SAMPLES {
+                    let (rms, bands) = analyzer.analyze_i16_frame(&packet);
+                    meter.publish_levels(rms, &bands);
                     // Never block the hardware callback on a slow consumer.
                     let complete =
                         std::mem::replace(&mut packet, Vec::with_capacity(CAPTURE_SAMPLES));
@@ -326,7 +442,9 @@ where
                         tap.try_push_mic(start_ns, &complete);
                         start_ns += 20_000_000;
                     }
-                    let _ = tx.try_send(Ok(complete));
+                    if tx.try_send(Ok(complete)).is_err() {
+                        meter.record_dropped_frame();
+                    }
                     if let Some(ready) = ready.take() {
                         let _ = ready.try_send(Ok(()));
                     }
@@ -336,8 +454,14 @@ where
     }
 }
 
-fn report_capture_error(error: cpal::Error, events: &mpsc::Sender<CaptureEvent>) {
-    if error.kind() != cpal::ErrorKind::Xrun {
+fn report_capture_error(
+    error: cpal::Error,
+    events: &mpsc::Sender<CaptureEvent>,
+    meter: &AudioMeter,
+) {
+    if error.kind() == cpal::ErrorKind::Xrun {
+        meter.record_xrun();
+    } else {
         let _ = events.try_send(Err(error));
     }
 }
@@ -442,7 +566,10 @@ fn renderer<T: SizedSample + FromSample<f32>>(
                     }
                 }
             }
-            frame.fill(T::from_sample(samples.pop_front().unwrap()));
+            let Some(next) = samples.pop_front() else {
+                break 'frames;
+            };
+            frame.fill(T::from_sample(next));
             played += 1;
             if samples.is_empty() && current.is_none() {
                 completed += 1;
@@ -486,7 +613,8 @@ mod tests {
             capture: cpal::StreamInstant::ZERO,
             callback: cpal::StreamInstant::ZERO,
         });
-        let mut input = capture_callback(config, tx, Some(notify), Some(tap));
+        let meter = AudioMeter::new();
+        let mut input = capture_callback(config, tx, Some(notify), Some(tap), meter.clone());
         let samples = [1_000i16, 2_000, 3_000, 4_000].repeat(960);
         let (first, last) = samples.split_at(191 * usize::from(config.channels));
         input(first, &info);
@@ -496,6 +624,47 @@ mod tests {
         let packet = packets.try_recv().unwrap().unwrap();
         assert_eq!(packet, [2_500; 320]);
         assert_eq!(frames.try_recv().unwrap().samples, packet);
+        assert!(meter.snapshot().active);
+        assert!(meter.snapshot().rms > 0.05);
+    }
+
+    #[test]
+    fn four_channel_capture_ignores_dead_reference_channels() {
+        let (tx, mut packets) = mpsc::channel(1);
+        let meter = AudioMeter::new();
+        let config = StreamConfig {
+            channels: 4,
+            sample_rate: 48_000,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let info = cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::ZERO,
+            callback: cpal::StreamInstant::ZERO,
+        });
+        let mut input = capture_callback(config, tx, None, None, meter.clone());
+        let samples = [4_000i16, 2_000, 0, 0].repeat(960);
+        input(&samples, &info);
+        let packet = packets.try_recv().unwrap().unwrap();
+        assert_eq!(packet, [3_000; 320]);
+        assert_eq!(meter.diagnostics(VoiceDeviceState::Healthy).dropped_frames, 0);
+    }
+
+    #[test]
+    fn capture_counts_dropped_frames_when_consumer_queue_is_full() {
+        let (tx, _packets) = mpsc::channel(1);
+        let meter = AudioMeter::new();
+        let config = StreamConfig {
+            channels: 1,
+            sample_rate: 16_000,
+            buffer_size: cpal::BufferSize::Default,
+        };
+        let info = cpal::InputCallbackInfo::new(cpal::InputStreamTimestamp {
+            capture: cpal::StreamInstant::ZERO,
+            callback: cpal::StreamInstant::ZERO,
+        });
+        let mut input = capture_callback(config, tx, None, None, meter.clone());
+        input(&vec![1_000i16; 640], &info);
+        assert_eq!(meter.diagnostics(VoiceDeviceState::Healthy).dropped_frames, 1);
     }
 
     #[test]
@@ -563,15 +732,17 @@ mod tests {
     #[test]
     fn capture_ignores_xruns_and_reports_device_loss() {
         let (failed, mut errors) = mpsc::channel(1);
+        let meter = AudioMeter::new();
 
-        report_capture_error(cpal::ErrorKind::Xrun.into(), &failed);
+        report_capture_error(cpal::ErrorKind::Xrun.into(), &failed, &meter);
         assert_eq!(
             errors.try_recv().unwrap_err(),
             mpsc::error::TryRecvError::Empty
         );
+        assert_eq!(meter.diagnostics(VoiceDeviceState::Healthy).xrun_count, 1);
 
         let error = cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable);
-        report_capture_error(error.clone(), &failed);
+        report_capture_error(error.clone(), &failed, &meter);
         assert_eq!(errors.try_recv(), Ok(Err(error)));
     }
 }

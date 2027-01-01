@@ -73,9 +73,23 @@ impl ProviderEntry {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingProfiles {
+    #[serde(default)]
+    pub planner_provider: Option<String>,
+    #[serde(default)]
+    pub planner_model: Option<String>,
+    #[serde(default)]
+    pub fast_provider: Option<String>,
+    #[serde(default)]
+    pub fast_model: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRegistry {
     pub schema_version: u32,
+    #[serde(default)]
+    pub routing: Option<RoutingProfiles>,
     pub providers: BTreeMap<String, ProviderEntry>,
 }
 
@@ -130,6 +144,24 @@ impl ModelRegistry {
             .get(provider_id)
             .is_some_and(|p| p.supports_vision(model_id))
     }
+
+    /// Optional stronger model profile for multi-step planning turns.
+    pub fn planner_profile(&self) -> Option<(&str, &str)> {
+        let routing = self.routing.as_ref()?;
+        Some((
+            routing.planner_provider.as_deref()?,
+            routing.planner_model.as_deref()?,
+        ))
+    }
+
+    /// Optional fast model profile for simple follow-up turns.
+    pub fn fast_profile(&self) -> Option<(&str, &str)> {
+        let routing = self.routing.as_ref()?;
+        Some((
+            routing.fast_provider.as_deref()?,
+            routing.fast_model.as_deref()?,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -164,8 +196,14 @@ mod tests {
         let lm_studio = reg.provider("lm_studio").expect("lm_studio");
         assert!(lm_studio.is_local());
 
-        let deepseek = reg.provider("deepseek").expect("deepseek");
-        assert!(deepseek.supports_vision("deepseek-flash"));
-        assert!(!deepseek.supports_vision("deepseek-v4-pro"));
+        assert!(reg.provider("deepseek").is_none());
+        assert!(reg.provider("openai").is_none());
+        assert!(reg.provider("anthropic").is_some());
+
+        assert_eq!(reg.planner_profile(), Some(("gemini", "gemini-3.5-flash")));
+        assert_eq!(
+            reg.fast_profile(),
+            Some(("gemini", "gemini-3.5-flash-lite"))
+        );
     }
 }

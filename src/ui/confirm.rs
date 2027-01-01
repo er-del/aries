@@ -24,12 +24,25 @@ impl ConfirmationInputOrigin {
     }
 }
 
-/// Identifies the exact target window bound to a pending confirmation.
+/// Compute a non-reversible 64-bit FNV-1a hash for payload binding without storing plaintext.
+pub fn hash_payload(payload: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in payload.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Identifies the exact process, window, element, and payload bound to a pending confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetFingerprint {
     pub app: String,
     pub window_title: String,
     pub window_id: u64,
+    pub process_id: Option<u32>,
+    pub element_id: Option<String>,
+    pub payload_hash: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +214,9 @@ mod tests {
             app: "Outlook.exe".into(),
             window_title: title.into(),
             window_id: id,
+            process_id: None,
+            element_id: None,
+            payload_hash: None,
         }
     }
 
@@ -265,6 +281,39 @@ mod tests {
         c2.try_allow_once(ConfirmationInputOrigin::PhysicalKeyboard, &orig)
             .unwrap();
         assert_eq!(c2.consume_approval(&changed), Err(ApprovalError::TargetChanged));
+    }
+
+    #[test]
+    fn approval_binds_process_element_and_payload() {
+        let base = TargetFingerprint {
+            app: "Outlook.exe".into(),
+            window_title: "Compose".into(),
+            window_id: 42,
+            process_id: Some(1234),
+            element_id: Some("btn_send".into()),
+            payload_hash: Some(hash_payload("hello")),
+        };
+        let mut wrong_pid = base.clone();
+        wrong_pid.process_id = Some(9999);
+        let mut wrong_el = base.clone();
+        wrong_el.element_id = Some("btn_delete".into());
+        let mut wrong_payload = base.clone();
+        wrong_payload.payload_hash = Some(hash_payload("goodbye"));
+
+        for altered in [wrong_pid, wrong_el, wrong_payload] {
+            let mut ctrl = ConfirmationController::new(
+                "Send email",
+                base.clone(),
+                RiskCategory::Sending,
+                ActionSource::Model,
+                false,
+                false,
+            );
+            assert_eq!(
+                ctrl.try_allow_once(ConfirmationInputOrigin::PhysicalMouse, &altered),
+                Err(ApprovalError::TargetChanged)
+            );
+        }
     }
 
     #[test]

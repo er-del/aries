@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=ui/theme.slint");
+    println!("cargo:rerun-if-changed=ui/benson_components.slint");
     println!("cargo:rerun-if-changed=ui/command_bar.slint");
     println!("cargo:rerun-if-changed=ui/main_window.slint");
     println!("cargo:rerun-if-changed=ui/confirm_prompt.slint");

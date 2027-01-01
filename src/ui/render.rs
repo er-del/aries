@@ -51,7 +51,11 @@ pub fn render_command_bar_png(
     let window = ensure_offscreen_window();
 
     let logical_w = 640u32;
-    let logical_h = 120u32;
+    let logical_h = if model.mic_state.is_wave_active() {
+        162u32
+    } else {
+        120u32
+    };
     let phys_w = (logical_w as f32 * scale_factor).round() as u32;
     let phys_h = (logical_h as f32 * scale_factor).round() as u32;
 
@@ -162,7 +166,7 @@ mod tests {
                 "stopped",
                 BarPhase::Stopped,
                 "Fill out the quarterly spreadsheet",
-                "Stopped by Ctrl+Alt+S. All held keys and mouse buttons were released.",
+                "Stopped by Alt+S. All held keys and mouse buttons were released.",
                 false,
                 false,
             ),
@@ -178,7 +182,7 @@ mod tests {
                 "full_mode_acting",
                 BarPhase::Acting,
                 "Install helper update from winget",
-                "Full mode is active. Press Ctrl+Alt+S or Esc to stop immediately.",
+                "Full mode is active. Press Alt+S or Esc to stop immediately.",
                 false,
                 true,
             ),
@@ -229,6 +233,40 @@ mod tests {
                 render_command_bar_png(&model, 1.5, &path).expect("render 150%");
                 assert!(path.exists());
             }
+
+            // Capture live waveform & voice error states
+            let wave_model = CommandBarViewModel {
+                phase: BarPhase::Idle,
+                status_detail: "Listening on default microphone".into(),
+                active_model: "Ollama · qwen2.5".into(),
+                model_is_local: true,
+                dark_mode: dark,
+                mic_state: crate::ui::state::MicState::Listening,
+                voice_level: 0.72,
+                wave_bands: [
+                    0.18, 0.25, 0.38, 0.52, 0.68, 0.80, 0.92, 1.0,
+                    0.96, 0.86, 0.72, 0.56, 0.42, 0.30, 0.22, 0.16,
+                ],
+                heard_sure: "open the".into(),
+                heard_unsure: "browser".into(),
+                ..Default::default()
+            };
+            let wave_path = out_dir.join(format!("listening_waveform_{theme}_100.png"));
+            render_command_bar_png(&wave_model, 1.0, &wave_path).expect("render waveform");
+            assert!(wave_path.exists());
+
+            let err_model = CommandBarViewModel {
+                phase: BarPhase::Failed,
+                status_detail: "Local STT endpoint unreachable at 127.0.0.1:8000".into(),
+                active_model: "Ollama · qwen2.5".into(),
+                model_is_local: true,
+                dark_mode: dark,
+                mic_state: crate::ui::state::MicState::Error,
+                ..Default::default()
+            };
+            let err_path = out_dir.join(format!("voice_error_{theme}_100.png"));
+            render_command_bar_png(&err_model, 1.0, &err_path).expect("render voice error");
+            assert!(err_path.exists());
         }
     }
 }

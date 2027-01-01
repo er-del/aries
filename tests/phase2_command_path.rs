@@ -196,6 +196,15 @@ mod repaint_support {
             self.inner.text_entry_evidence()
         }
 
+        // Fake windows never match the real foreground window.
+
+        fn live_foreground_gate(&self) -> bool {
+
+            false
+
+        }
+
+
         fn supports_hold(&self) -> bool {
             self.inner.supports_hold()
         }
@@ -1539,10 +1548,12 @@ async fn semantic_action_click_saves_pre_click_patch_and_repeat_uses_zero_model_
                                         observation_id: Some(obs_id),
                                         scene_revision: 1,
                                     },
+                                    // Known-safe label: unknown semantic click targets now
+                                    // require confirmation (b064c42 gate).
                                     update: Update::SemanticAction {
                                         intent: "click".into(),
-                                        target: "Save button".into(),
-                                        expected_effect: "Save button clicked".into(),
+                                        target: "Search".into(),
+                                        expected_effect: "Search clicked".into(),
                                     },
                                 }),
                                 (input, ctx, calls, true),

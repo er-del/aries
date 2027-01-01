@@ -1,0 +1,100 @@
+name: Bug report
+description: Report a reproducible bug, crash, or unexpected behavior in Aries.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug!
+
+        **Privacy & security warning:** Never paste API keys, OAuth tokens, passwords, `.env` contents, private screenshots, or unredacted personal logs here. For security vulnerabilities, **do not open a public issue** — follow [SECURITY.md](https://github.com/er-del/aries/blob/master/SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: Aries version or commit hash
+      description: Output of `aries --version` and/or `git rev-parse --short HEAD`
+      placeholder: "0.1.0 (b310a74)"
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version & build
+      description: Press Win+R and run `winver` (e.g., Windows 11 24H2 Build 26100). Note if running standard user or elevated.
+      placeholder: "Windows 11 Pro 24H2 (26100), standard user"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Relevant hardware / display setup (optional)
+      description: Monitor count, display scaling (e.g., 100%, 150%), audio device (for voice issues), or local GPU/RAM (for Ollama/LM Studio).
+      placeholder: "Single monitor 1920x1080 @ 125%"
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop UI (Main Window / Setup / Tray)
+        - Floating Surface (Orb / Pill / Panel) or Cursor
+        - Permission Gate / Confirm Prompt / Safety
+        - MCP Server / Coding Agent Integration
+        - AI Provider / Model Sync / Quota / SIWC
+        - 4-Tier UI Memory / Instant Commands
+        - Voice / Microphone / TTS
+        - Build / Install / Packaging
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Clear numbered steps so a maintainer can reproduce the issue.
+      placeholder: |
+        1. Launch `aries.exe ui`
+        2. Press `Alt+A` and type ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead? Include any plain-English error messages shown by Aries.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: reproducible
+    attributes:
+      label: Is this reproducible?
+      options:
+        - Always (100%)
+        - Often (intermittent)
+        - Once / unclear
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant redacted logs or `aries doctor --json` output (optional)
+      description: Double-check there are NO API keys, tokens, passwords, email addresses, or private text before submitting.
+      render: text

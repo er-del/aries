@@ -86,9 +86,17 @@ impl Policy {
                 a.refuse(code);
                 Err(ReviewRejection::EntryBlocked)
             }
+            Ok(PolicyDecision::Deny(reason)) => {
+                a.progress.lock().unwrap().decision = Some(PolicyDecision::Deny(reason));
+                a.refuse(reason.refusal_code());
+                Err(ReviewRejection::EntryBlocked)
+            }
             _ if live != original => Err(ReviewRejection::FocusChanged),
             Ok(PolicyDecision::Pass | PolicyDecision::RequireReview { .. }) => Ok(()),
-            _ => Err(ReviewRejection::EntryBlocked),
+            Err(code) => {
+                a.refuse(code);
+                Err(ReviewRejection::EntryBlocked)
+            }
         }
     }
 }
@@ -204,6 +212,37 @@ pub(super) fn window_geometry(
             .filter(|geometry| geometry.outer_bounds == outer_bounds)
             .and_then(|geometry| geometry.visible_frame_bounds),
     })
+}
+
+const fn review_rejection_for_refusal(code: RefusalCode) -> ReviewRejection {
+    match code {
+        RefusalCode::EntryEvidenceRequired | RefusalCode::ProtectedEntry => {
+            ReviewRejection::EntryBlocked
+        }
+        RefusalCode::StaleTarget => ReviewRejection::TargetChanged,
+        _ => ReviewRejection::AuthorityLost,
+    }
+}
+
+fn frame_age_ms(captured_at: Instant) -> u64 {
+    captured_at.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+#[cfg(test)]
+fn frame_invalidated_by_physical_input(
+    hook_active: bool,
+    last_physical_ms: u64,
+    last_injected_ms: u64,
+    now_ms: u64,
+    captured_age_ms: u64,
+) -> bool {
+    crate::control::physical_gate::check_physical_window(
+        hook_active,
+        last_physical_ms,
+        last_injected_ms,
+        now_ms,
+        captured_age_ms,
+    )
 }
 
 impl Work {
@@ -372,20 +411,36 @@ impl Work {
         ))?;
         let mut live = bound.request().clone();
         live.target.evidence = self.target(frame, live.target.anchor).await?.evidence;
-        self.policy
+        let allow_full_override =
+            self.permission_mode.is_full() && self.ctx.execution_mode == ExecutionMode::Standard;
+        match self
+            .policy
             .gate
             .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
-            .map_err(|code| {
+        {
+            Ok(PolicyDecision::Deny(reason)) => {
+                let code = reason.refusal_code();
+                a.progress.lock().unwrap().decision = Some(PolicyDecision::Deny(reason));
                 a.refuse(code);
-                ControlError::ReviewRejected(match code {
-                    RefusalCode::EntryEvidenceRequired | RefusalCode::ProtectedEntry => {
-                        ReviewRejection::EntryBlocked
-                    }
-                    RefusalCode::StaleTarget => ReviewRejection::TargetChanged,
-                    _ => ReviewRejection::AuthorityLost,
-                })
-            })?;
-        Ok(())
+                Err(ControlError::ReviewRejected(review_rejection_for_refusal(
+                    code,
+                )))
+            }
+            Ok(decision @ PolicyDecision::RequireReview { .. })
+                if bound.decision() == PolicyDecision::Pass && !allow_full_override =>
+            {
+                a.progress.lock().unwrap().decision = Some(decision);
+                a.refuse(RefusalCode::StaleContext);
+                Err(ControlError::ReviewRejected(ReviewRejection::AuthorityLost))
+            }
+            Ok(_) => Ok(()),
+            Err(code) => {
+                a.refuse(code);
+                Err(ControlError::ReviewRejected(review_rejection_for_refusal(
+                    code,
+                )))
+            }
+        }
     }
 
     pub async fn preflight(
@@ -421,6 +476,12 @@ impl Work {
                 &live.action,
                 crate::control::policy::PolicyAction::Native(step) if !step.targets_existing_window()
             );
+        if targets_window && a.effect.requires_target_preflight() {
+            let captured_age_ms = frame_age_ms(frame.captured_at);
+            if crate::control::physical_gate::is_recent_physical_input(captured_age_ms) {
+                return Err(a.refuse(RefusalCode::ObservationExpired));
+            }
+        }
         if targets_window && a.effect.requires_target_preflight() && self.binding.kind == SurfaceKind::Native {
             match self
                 .wait(async { Ok::<_, DesktopError>(self.desktop.preflight(&target).await) })
@@ -446,15 +507,26 @@ impl Work {
         if targets_window && anchor != live.target.anchor && !self.continuous {
             return Err(a.refuse(RefusalCode::StaleTarget));
         }
-        let rechecked = self
-            .policy
-            .gate
-            .recheck(&mut self.policy.state.lock().unwrap(), bound, &live);
+        let allow_full_override =
+            self.permission_mode.is_full() && self.ctx.execution_mode == ExecutionMode::Standard;
+        let rechecked =
+            self.policy
+                .gate
+                .recheck(&mut self.policy.state.lock().unwrap(), bound, &live);
         match rechecked {
+            Ok(PolicyDecision::Deny(reason)) => {
+                a.progress.lock().unwrap().decision = Some(PolicyDecision::Deny(reason));
+                Err(a.refuse(reason.refusal_code()))
+            }
+            Ok(decision @ PolicyDecision::RequireReview { .. })
+                if bound.decision() == PolicyDecision::Pass && !allow_full_override =>
+            {
+                a.progress.lock().unwrap().decision = Some(decision);
+                Err(a.refuse(RefusalCode::StaleContext))
+            }
             Ok(_) => Ok(target),
             Err(RefusalCode::ProtectedEntry | RefusalCode::EntryEvidenceRequired)
-                if self.permission_mode.is_full()
-                    && self.ctx.execution_mode == ExecutionMode::Standard =>
+                if allow_full_override =>
             {
                 Ok(target)
             }
@@ -496,5 +568,317 @@ impl ResolvedAction {
             ResolvedStep::Text(t) => SurfaceGesture::Text(t.clone()),
             _ => return None,
         })
+    }
+}
+
+/// Wait for a UI/window change event up to `timeout`, returning immediately
+/// when the event reports `true` instead of sleeping the full fixed interval.
+pub async fn verify_by_event<F>(timeout: Duration, wait_event: F) -> bool
+where
+    F: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(timeout, wait_event)
+        .await
+        .unwrap_or(false)
+}
+
+/// Attempt event-driven verification when an event source is available,
+/// returning `false` cleanly when none exists or on timeout so callers fall
+/// back to visual/OS verification without retrying input.
+pub(super) async fn verify_with_optional_event<F>(
+    timeout: Duration,
+    event_source: Option<F>,
+) -> bool
+where
+    F: std::future::Future<Output = bool>,
+{
+    match event_source {
+        Some(wait_event) => verify_by_event(timeout, wait_event).await,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn verify_by_event_returns_immediately_on_match() {
+        let start = Instant::now();
+        let ok = verify_by_event(Duration::from_millis(500), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            true
+        })
+        .await;
+        assert!(ok);
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "should return early instead of sleeping full timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_by_event_returns_false_on_timeout() {
+        let ok = verify_by_event(Duration::from_millis(30), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            true
+        })
+        .await;
+        assert!(!ok);
+    }
+
+    #[tokio::test]
+    async fn verify_with_optional_event_handles_none_and_match() {
+        assert!(
+            !verify_with_optional_event::<std::future::Pending<bool>>(
+                Duration::from_millis(10),
+                None
+            )
+            .await
+        );
+        assert!(verify_with_optional_event(Duration::from_millis(200), Some(async { true })).await);
+    }
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use crate::{
+        control::policy::{ActionClass, ReviewReason, ReviewSource},
+        desktop::{FakeDesktop, WindowInfo},
+        models::{
+            Ctx,
+            routing::{RoutingConfig, build_models},
+        },
+        overlay::FakeOverlay,
+    };
+
+    async fn setup_work(
+        step: ResolvedStep,
+        entry: Option<TextEntryEvidence>,
+    ) -> (Arc<FakeDesktop>, Work, Observation) {
+        let desktop = Arc::new(FakeDesktop::new());
+        let overlay = Arc::new(FakeOverlay::new());
+        let cfg = ControlConfig::default();
+        let policy = Arc::new(Policy::new(&cfg, desktop.as_ref()));
+        let models = build_models(&RoutingConfig::default()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let attempt = Arc::new(Attempt::new(
+            StepRef {
+                origin: ProposalOrigin {
+                    session_id: "recheck-session".into(),
+                    epoch: ExecutionEpoch(1),
+                    generation_id: 1,
+                    turn_id: 1,
+                },
+                proposal_id: 1,
+                step_index: 0,
+            },
+            Effect::DesktopInput,
+            EvidenceRefs::default(),
+            deadline,
+        ));
+        let frame = desktop.observe(CaptureRequest::default()).await.unwrap();
+        let work = Work {
+            ctx: Ctx {
+                budget: None,
+                memory: cfg.memory.clone(),
+                execution_mode: ExecutionMode::Standard,
+                command_origin: None,
+                session_id: "recheck-session".into(),
+                generation_id: 1,
+                deadline,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+            },
+            attempt: Some(attempt),
+            binding: desktop.binding(),
+            topology: 1,
+            semantic: None,
+            policy,
+            permission_mode: PermissionMode::Ask,
+            action_source: ActionSource::Model,
+            typed_input: Arc::new(Mutex::new(permission::TypedInputGuard::default())),
+            telemetry_sink: None,
+            session_id: "recheck-session".into(),
+            pacing: cfg.pacing,
+            post_action: PostAction::Automatic,
+            entry,
+            desktop: desktop.clone(),
+            verify: models.verify,
+            motor: models.motor,
+            decider: models.decider,
+            decider_calls_saved: 0,
+            continuous: false,
+            marker: None,
+            location: None,
+            overlay,
+            capture_request: CaptureRequest::default(),
+            client_frame: false,
+            last: Some(frame.clone()),
+            last_click: Arc::new(Mutex::new(None)),
+        };
+        let pin = ResolvedAction {
+            observation_id: frame.observation_id,
+            bounds: frame.bounds,
+            step,
+        };
+        assert_eq!(
+            work.evaluate(&frame, &pin).await.unwrap(),
+            PolicyDecision::Pass
+        );
+        (desktop, work, frame)
+    }
+
+    #[tokio::test]
+    async fn preflight_and_recheck_refuse_policy_escalation_to_deny_and_record_outcome() {
+        let click = ResolvedStep::Click {
+            target: ResolvedTarget {
+                point: (100, 100),
+                bounds: None,
+            },
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let (_desktop, work, frame) = setup_work(click, None).await;
+        work.policy
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .denied_apps
+            .push("Fake".into());
+
+        let pre = work.preflight(&frame, Some((100, 100))).await;
+        assert!(
+            matches!(pre, Err(ControlError::InvalidRequest(ref msg)) if msg == "policy_denied")
+        );
+        let attempt = work.attempt.as_ref().unwrap();
+        assert_eq!(
+            attempt.progress.lock().unwrap().refusal,
+            Some(RefusalCode::PolicyDenied)
+        );
+        let target_recheck = work.recheck_policy_target(&frame).await;
+        assert!(matches!(
+            target_recheck,
+            Err(ControlError::ReviewRejected(ReviewRejection::AuthorityLost))
+        ));
+    }
+
+    #[tokio::test]
+    async fn preflight_and_recheck_refuse_escalation_from_pass_to_review() {
+        let click = ResolvedStep::Click {
+            target: ResolvedTarget {
+                point: (100, 100),
+                bounds: None,
+            },
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let (_desktop, work, frame) = setup_work(click, None).await;
+        work.policy
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .review_actions
+            .push(ActionClass::Click);
+
+        let pre = work.preflight(&frame, Some((100, 100))).await;
+        assert!(
+            matches!(pre, Err(ControlError::InvalidRequest(ref msg)) if msg == "stale_context")
+        );
+        let expected = PolicyDecision::RequireReview {
+            source: ReviewSource::LocalPolicy,
+            reason: ReviewReason::ActionRestricted,
+        };
+        {
+            let p = work.attempt.as_ref().unwrap().progress.lock().unwrap();
+            assert_eq!(p.decision, Some(expected));
+            assert_eq!(p.refusal, Some(RefusalCode::StaleContext));
+        }
+
+        let target_recheck = work.recheck_policy_target(&frame).await;
+        assert!(matches!(
+            target_recheck,
+            Err(ControlError::ReviewRejected(ReviewRejection::AuthorityLost))
+        ));
+    }
+
+    #[tokio::test]
+    async fn preflight_refuses_changed_foreground_via_recheck() {
+        let click = ResolvedStep::Click {
+            target: ResolvedTarget {
+                point: (100, 100),
+                bounds: None,
+            },
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let (desktop, work, _frame) = setup_work(click, None).await;
+        desktop.set_active_window(Some(WindowInfo {
+            id: "other".into(),
+            title: "Other".into(),
+            app: Some("OtherApp".into()),
+            editable: None,
+            bounds: None,
+        }));
+        let changed = desktop.observe(CaptureRequest::default()).await.unwrap();
+        let pre = work.preflight(&changed, Some((100, 100))).await;
+        assert!(matches!(pre, Err(ControlError::InvalidRequest(ref msg)) if msg == "stale_target"));
+        assert_eq!(
+            work.attempt
+                .as_ref()
+                .unwrap()
+                .progress
+                .lock()
+                .unwrap()
+                .refusal,
+            Some(RefusalCode::StaleTarget)
+        );
+    }
+
+    #[tokio::test]
+    async fn check_entry_records_policy_refusal_on_recheck_denial() {
+        let (_desktop, work, _frame) = setup_work(
+            ResolvedStep::Text("hello".into()),
+            Some(TextEntryEvidence::Clear),
+        )
+        .await;
+        work.policy
+            .state
+            .lock()
+            .unwrap()
+            .config
+            .denied_apps
+            .push("Fake".into());
+        let attempt = work.attempt.as_ref().unwrap();
+        assert_eq!(
+            work.policy.check_entry(
+                attempt,
+                &TextEntryEvidence::Clear,
+                &TextEntryEvidence::Clear
+            ),
+            Err(ReviewRejection::EntryBlocked)
+        );
+        assert_eq!(
+            attempt.progress.lock().unwrap().refusal,
+            Some(RefusalCode::PolicyDenied)
+        );
+    }
+
+    #[test]
+    fn fresh_frame_requirement_rejects_physical_input_after_capture() {
+        // Frame captured at t=100, physical press at t=150, check at t=200 (age=100ms).
+        assert!(frame_invalidated_by_physical_input(
+            true, 150, 0, 200, 100
+        ));
+        // Fresh frame captured at t=170 after physical press at t=150 (age=30ms).
+        assert!(!frame_invalidated_by_physical_input(
+            true, 150, 0, 200, 30
+        ));
+        // Hook inactive does not invalidate frames.
+        assert!(!frame_invalidated_by_physical_input(
+            false, 150, 0, 200, 100
+        ));
     }
 }

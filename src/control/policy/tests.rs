@@ -264,7 +264,10 @@ async fn url_allowlist_checks_only_explicit_open_url_destinations() {
 
 #[test]
 fn policy_only_tightens_safety_admission() {
-    let review = Review { review_id: 42 };
+    let review = Review {
+        review_id: 42,
+        ask_action: crate::control::AskAction::default(),
+    };
     assert_eq!(Pass.restrict(Allow, None), Ok(Allow));
     assert_eq!(
         PolicyDecision::RequireReview.restrict(Allow, Some(42)),

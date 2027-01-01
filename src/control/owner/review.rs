@@ -125,6 +125,7 @@ impl Owner {
         update: Update,
         mut reply: Destination,
         review_id: u64,
+        ask_action: crate::control::AskAction,
         entry: Option<TextEntryEvidence>,
     ) {
         if !self.permits(&reply.origin) {
@@ -255,7 +256,7 @@ impl Owner {
                         Some(work.target(&frame, None).await?.observation);
                 }
                 work.recheck_entry(entry.as_ref()).await?;
-                work.present_review(scene, context, prompt, pin.preview(), timeout)
+                work.present_review(scene, context, prompt, pin.preview(), ask_action, timeout)
                     .await?;
                 Ok(pin)
             }

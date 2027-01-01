@@ -1441,8 +1441,8 @@ async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_
         key: "Escape".into(),
         pressed: true,
     });
-    assert_blocked(&attached(&control, resume).await, "paused");
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert_blocked(&attached(&control, resume).await, "terminated");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Terminated);
     assert!(io.applied.lock().unwrap().is_empty());
     assert_eq!(control.status().await.unwrap().grant_owner, None);
 }
@@ -1740,7 +1740,7 @@ async fn remote_resume_cannot_clear_physical_pause_or_stop() {
         pressed: true,
     });
     let resume = exchange(&control, &[call(2, "session_resume", json!({}))]).await;
-    assert_blocked(&resume[0], "paused");
+    assert_blocked(&resume[0], "terminated");
     let replies = exchange(
         &control,
         &[
@@ -1756,9 +1756,9 @@ async fn remote_resume_cannot_clear_physical_pause_or_stop() {
     )
     .await;
     assert_eq!(replies.len(), 8);
-    assert_blocked(&replies[0], "paused");
-    assert_blocked(&replies[1], "paused");
-    assert_eq!(replies[2]["result"]["structuredContent"]["state"], "paused");
+    assert_blocked(&replies[0], "terminated");
+    assert_blocked(&replies[1], "terminated");
+    assert_eq!(replies[2]["result"]["structuredContent"]["state"], "terminated");
     assert_eq!(
         replies[3]["result"]["structuredContent"]["state"],
         "terminated"

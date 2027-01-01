@@ -52,6 +52,7 @@ struct KeyEdges {
     ctrl_down: [Cell<bool>; 3],
     alt_down: [Cell<bool>; 3],
     stop_hotkey_down: [Cell<bool>; 3],
+    stop_hotkey_had_ctrl: [Cell<bool>; 3],
 }
 
 impl KeyEdges {
@@ -80,19 +81,29 @@ impl KeyEdges {
             self.physical_f8.borrow_mut().edge(source, pressed, false)?
         } else if vk == u32::from(VK_S)
             && pressed
-            && self.ctrl_down[index].get()
             && self.alt_down[index].get()
         {
             if self.stop_hotkey_down[index].replace(true) {
                 return None;
             }
+            let had_ctrl = self.ctrl_down[index].get();
+            self.stop_hotkey_had_ctrl[index].set(had_ctrl);
             InputKind::Key {
-                key: "Ctrl+Alt+S".into(),
+                key: if had_ctrl {
+                    "Ctrl+Alt+S".into()
+                } else {
+                    "Alt+S".into()
+                },
                 pressed: true,
             }
         } else if vk == u32::from(VK_S) && !pressed && self.stop_hotkey_down[index].replace(false) {
+            let had_ctrl = self.stop_hotkey_had_ctrl[index].replace(false);
             InputKind::Key {
-                key: "Ctrl+Alt+S".into(),
+                key: if had_ctrl {
+                    "Ctrl+Alt+S".into()
+                } else {
+                    "Alt+S".into()
+                },
                 pressed: false,
             }
         } else {
@@ -515,17 +526,6 @@ mod native {
             ]),
             other => send(unicode_pairs(other, &mut [INPUT::default(); 4])),
         }
-    }
-
-    pub(crate) fn release_all_modifiers() {
-        let inputs = [
-            keyboard(VK_CONTROL, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_MENU, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_SHIFT, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_LWIN, 0, KEYEVENTF_KEYUP),
-            keyboard(VK_RWIN, 0, KEYEVENTF_KEYUP),
-        ];
-        let _ = send(&inputs);
     }
 
     pub(crate) fn send_vk_chord(vks: &[u16]) -> Result<(), DesktopError> {

@@ -399,7 +399,7 @@ impl Owner {
         if event.source == InputSource::Synthetic {
             return;
         }
-        // Global stop hotkey (Ctrl+Alt+S) ends the task immediately in both Ask and Full modes.
+        // Global stop hotkey (Alt+S / legacy Ctrl+Alt+S) ends the task immediately in both Ask and Full modes.
         // No Resume is needed.
         if event.is_global_stop_hotkey() {
             let running = self.active_automated_control(event.at);
@@ -411,7 +411,7 @@ impl Owner {
             self.log_event(
                 ActionSource::Operator,
                 "stop",
-                "Ctrl+Alt+S",
+                "Alt+S",
                 crate::telemetry::ActionOutcome::Stopped,
                 Some("Global stop hotkey pressed"),
             );
@@ -443,7 +443,11 @@ impl Owner {
         {
             return;
         }
-        if physical && self.input_use != InputUse::Actuating && self.pointing_input(&event).await {
+        if physical
+            && self.input_use != InputUse::Actuating
+            && self.held.clear()
+            && self.pointing_input(&event).await
+        {
             self.motion.clear();
             return;
         }
@@ -480,6 +484,11 @@ impl Owner {
             PauseCause::ExternalInput
         };
         let (should_pause, input_class, reason) = match &event.kind {
+            // F8 is a deliberate hotkey: it interrupts a running action whatever
+            // the keyboard setting says.
+            InputKind::Key { key, pressed: true } if key.eq_ignore_ascii_case("F8") => {
+                (true, "keyboard", "Paused - you pressed F8")
+            }
             InputKind::Key { pressed: true, .. } => {
                 if self.config.keyboard_pauses {
                     (true, "keyboard", "Paused - you pressed a key")

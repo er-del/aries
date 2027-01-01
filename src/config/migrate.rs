@@ -16,6 +16,52 @@ pub struct MigrationPreview {
     pub diff: String,
 }
 
+/// Removed provider IDs that must migrate to `"disabled"` (never auto-switched).
+/// `anthropic` is intentionally NOT in this list (explicit paid API key exception).
+pub const REMOVED_PROVIDER_IDS: &[&str] = &[
+    "chatgpt",
+    "codex-oauth",
+    "openai",
+    "deepseek",
+    "qwen",
+    "qwen-omni-realtime",
+    "openai-realtime",
+    "openai_decisions",
+    "openai-stt",
+    "gemini-stt",
+];
+
+/// Outcome of migrating old saved provider settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderMigrationResult {
+    pub changed: bool,
+    pub disabled_provider: Option<String>,
+    pub notice: Option<String>,
+}
+
+/// Safely migrate a saved active provider selection pointing to a removed provider.
+/// Sets the selection to `"disabled"` (never auto-switches to another provider),
+/// leaves `anthropic` untouched, and emits a one-time user-facing notice.
+pub fn migrate_removed_provider_selection(active_provider: &str) -> ProviderMigrationResult {
+    let trimmed = active_provider.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
+        return ProviderMigrationResult::default();
+    }
+    if REMOVED_PROVIDER_IDS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(trimmed))
+    {
+        return ProviderMigrationResult {
+            changed: true,
+            disabled_provider: Some(trimmed.to_string()),
+            notice: Some(format!(
+                "Provider '{trimmed}' was removed in this version of Aries. It has been set to disabled — please choose a Free API key provider, Anthropic (Paid API key required), or ChatGPT Plus/Pro (SIWC). No API keys were deleted."
+            )),
+        };
+    }
+    ProviderMigrationResult::default()
+}
+
 fn rename(table: &mut dyn TableLike, old: &str, new: &str) {
     let Some(key) = table.key(old) else { return };
     let decor = key.leaf_decor().clone();
@@ -134,4 +180,41 @@ pub fn apply_migration(
     write_new(&backup, source.as_bytes()).map_err(io_error)?;
     replace(path, current.toml.as_bytes()).map_err(io_error)?;
     Ok(Some(backup))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_removed_providers_disables_without_autoswitch_and_keeps_anthropic() {
+        for removed in [
+            "chatgpt",
+            "codex-oauth",
+            "openai",
+            "deepseek",
+            "qwen-omni-realtime",
+            "openai-realtime",
+            "openai-stt",
+            "gemini-stt",
+        ] {
+            let res = migrate_removed_provider_selection(removed);
+            assert!(res.changed, "{removed} should migrate");
+            assert_eq!(res.disabled_provider.as_deref(), Some(removed));
+            let notice = res.notice.expect("must emit one-time notice");
+            assert!(notice.contains("disabled") && notice.contains("No API keys were deleted"));
+        }
+
+        // Override: Anthropic is explicitly KEPT and must never be migrated or disabled.
+        let ant = migrate_removed_provider_selection("anthropic");
+        assert!(!ant.changed);
+        assert!(ant.notice.is_none());
+
+        // Fresh install and kept providers are untouched.
+        for kept in ["", "disabled", "gemini", "groq", "openrouter", "nvidia_nim", "chatgpt_siwc", "ollama"] {
+            let res = migrate_removed_provider_selection(kept);
+            assert!(!res.changed, "{kept} should not migrate");
+            assert!(res.notice.is_none());
+        }
+    }
 }

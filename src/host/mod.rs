@@ -2,10 +2,12 @@ pub mod external;
 pub mod ipc;
 pub mod local;
 pub mod observation;
+pub mod ui_overlay;
 
 pub use external::*;
 pub use ipc::IpcHost;
 pub use local::LocalHost;
+pub use ui_overlay::{PhysicalConfirmToken, UiOverlay, UiOverlayBridge, UiOverlayEvent};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -13,8 +15,9 @@ use thiserror::Error;
 
 use crate::{
     control::{
-        BlockOutcome, ControlError, ControlStatus, Envelope, GrantOwner, ResultMsg,
-        SessionResetOutcome, SessionState, Update, blocked,
+        ActionPacing, BlockOutcome, CommandOrigin, CommandOutcome, ControlError, ControlStatus,
+        Envelope, ExecutionMode, FullModeToken, GrantOwner, ResultMsg, ReviewOutcome,
+        SessionEvent, SessionResetOutcome, SessionState, Update, blocked,
     },
     desktop::{CaptureRequest, MonitorInfo, PointerState, Rect, WindowInfo},
     models::Verdict,
@@ -348,5 +351,132 @@ pub trait Host: Send + Sync {
         &self,
     ) -> BoxFuture<'_, Result<Option<Vec<crate::desktop::FocusCandidate>>, HostError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Execute a local text/instant/model command through `Owner`'s guarded
+    /// pipeline (`parse_aries` -> `PolicyGate` -> `evaluate_permission_gate` ->
+    /// preflight -> verify -> log) and wait for the terminal outcome.
+    fn command(
+        &self,
+        _origin: CommandOrigin,
+        _text: String,
+    ) -> BoxFuture<'_, Result<CommandOutcome, HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("command unsupported".into())) })
+    }
+
+    /// Enqueue a local text command, returning once accepted or its stream opens.
+    fn send_command(&self, _text: String) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("send_command unsupported".into())) })
+    }
+
+    /// Subscribe to session state, streaming text, and error events.
+    fn subscribe_events(
+        &self,
+    ) -> BoxFuture<'_, Result<tokio::sync::broadcast::Receiver<SessionEvent>, HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("events unsupported".into())) })
+    }
+
+    /// Open a reader for persisted session events.
+    fn session_events(
+        &self,
+    ) -> BoxFuture<'_, Result<crate::session_events::EventReader, HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("session_events unsupported".into())) })
+    }
+
+    /// Subscribe to read-only review outcomes (grants no approval authority).
+    fn review_outcomes(&self) -> Option<tokio::sync::broadcast::Receiver<ReviewOutcome>> {
+        None
+    }
+
+    /// Cancel a pending confirmation review.
+    fn cancel_review(&self, _review_id: u64) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("cancel_review unsupported".into())) })
+    }
+
+    /// Update the Owner's execution mode (`Standard`, `StepConfirm`, `DryRun`, `Guide`).
+    fn set_execution_mode(&self, _mode: ExecutionMode) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async {
+            Err(HostError::Unavailable(
+                "set_execution_mode unsupported".into(),
+            ))
+        })
+    }
+
+    /// Switch Owner permission mode back to Ask (never escalates).
+    fn set_permission_mode_ask(&self) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async {
+            Err(HostError::Unavailable(
+                "set_permission_mode_ask unsupported".into(),
+            ))
+        })
+    }
+
+    /// Switch Owner permission mode to Full using an unforgeable local `FullModeToken`.
+    fn set_permission_mode_full(
+        &self,
+        _token: FullModeToken,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async {
+            Err(HostError::Unavailable(
+                "set_permission_mode_full unsupported".into(),
+            ))
+        })
+    }
+
+    fn set_pacing(&self, _pacing: ActionPacing) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("set_pacing unsupported".into())) })
+    }
+
+    fn set_motion_trail(&self, _enabled: bool) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async {
+            Err(HostError::Unavailable(
+                "set_motion_trail unsupported".into(),
+            ))
+        })
+    }
+
+    fn set_interrupt_prefs(
+        &self,
+        _mouse_pauses: bool,
+        _keyboard_pauses: bool,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async {
+            Err(HostError::Unavailable(
+                "set_interrupt_prefs unsupported".into(),
+            ))
+        })
+    }
+
+    fn set_muted(&self, _muted: bool) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("set_muted unsupported".into())) })
+    }
+
+    fn replace_models(
+        &self,
+        _models: crate::models::ModelBundle,
+    ) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async {
+            Err(HostError::Unavailable(
+                "replace_models unsupported".into(),
+            ))
+        })
+    }
+
+    fn is_brain_disabled(&self) -> bool {
+        false
+    }
+
+    fn reload_memory(&self) -> BoxFuture<'_, Result<(), HostError>> {
+        Box::pin(async { Err(HostError::Unavailable("reload_memory unsupported".into())) })
+    }
+
+    /// Optional lock-free audio meter handle for 60 Hz UI waveform polling.
+    fn audio_meter(&self) -> Option<std::sync::Arc<crate::audio::AudioMeter>> {
+        None
+    }
+
+    /// Optional capture endpoint diagnostics snapshot for UI/debug logging.
+    fn audio_diagnostics(&self) -> Option<crate::audio::AudioDiagnostics> {
+        None
     }
 }

@@ -1264,7 +1264,13 @@ fn takeover_is_independent() {
             entry: Some(desktop::TextEntryEvidence::Protected),
             ..Default::default()
         });
-        let owner = io.start().await;
+        let owner = io
+            .start_with_config(control::ControlConfig {
+                keyboard_pauses: true,
+                mouse_pauses: true,
+                ..support::config()
+            })
+            .await;
         let mut env = support::envelope(&owner.status().await.unwrap());
         env.observation_id = Some(987654);
         env.command_id = PRIVATE.into();

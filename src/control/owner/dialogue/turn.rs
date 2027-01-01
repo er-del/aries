@@ -164,6 +164,7 @@ impl Owner {
             return;
         }
         self.begin_turn();
+        self.loop_tracker.reset_for_command();
         self.last_command_phrase = Some(text.clone());
         self.pending_memory_click = None;
         self.pending_semantic_save_eligible = false;
@@ -172,6 +173,31 @@ impl Owner {
         self.turn_memory_actions = 0;
         self.turn_saved_memory_id = None;
         self.context.set_objective(self.turn_id, text.clone());
+        let turn_source = match origin {
+            CommandOrigin::CommittedSpeech => crate::memory::TurnSource::Voice,
+            _ => crate::memory::TurnSource::Text,
+        };
+        let active_app = self
+            .last
+            .as_ref()
+            .and_then(|o| o.active_window.as_ref())
+            .and_then(|w| w.app.as_deref());
+        let active_title = self
+            .last
+            .as_ref()
+            .and_then(|o| o.active_window.as_ref())
+            .map(|w| w.title.as_str());
+        self.session_journal.set_goal(&text);
+        if let Some(app) = active_app {
+            self.session_journal.note_open_app(app);
+        }
+        let screen_summary =
+            crate::memory::SessionJournal::format_screen_summary(active_app, active_title, None);
+        let journal_summary = self.session_journal.to_prompt_summary();
+        let prompt_text =
+            format_turn_prompt(&text, &screen_summary, &journal_summary);
+        self.session_journal
+            .record_action(turn_source, &text, "dispatched", active_app, false);
         self.command_origin = Some(origin);
         self.command_acted = false;
         let reply = match reply {
@@ -204,7 +230,7 @@ impl Owner {
                 elapsed_us: 0,
             });
         }
-        self.prepare_brain(BrainInput::Text(text), reply);
+        self.prepare_brain(BrainInput::Text(prompt_text), reply);
     }
 
     pub(in crate::control::owner) fn reject_command(
@@ -395,6 +421,7 @@ impl Owner {
             return;
         }
         self.begin_turn();
+        self.loop_tracker.reset_for_command();
         self.last_command_phrase = Some(text.clone());
         self.pending_memory_click = None;
         self.pending_semantic_save_eligible = false;
@@ -677,6 +704,32 @@ impl Owner {
         self.interrupt_speech().await;
     }
 
+    /// Spoken "stop": cancel the task and its authority, but keep the mic on.
+    async fn cancel_and_listen(&mut self, heard_final: bool) {
+        self.record_heard_prefix();
+        let generation = self.status.generation_id;
+        let mut microphone = self.speech.take();
+        if let Some(mic) = &mut microphone {
+            mic.check = None;
+            // The rest of this utterance belongs to the cancelled task.
+            mic.started_in = (!heard_final).then(|| mic.started_in.unwrap_or(generation));
+        }
+        self.revoke_except(false, None);
+        self.close_voice_gate();
+        let epoch = self.authority.revoke();
+        self.authority.reactivate();
+        self.emit(SessionFact::AuthorityRevoked { epoch });
+        self.voice_grant = None;
+        let state = if microphone.is_some() {
+            Listening
+        } else {
+            Ready
+        };
+        if self.interrupt(state).await.is_ok() {
+            self.speech = microphone;
+        }
+    }
+
     async fn interrupt_speech(&mut self) {
         self.record_heard_prefix();
         // Local STT owns the start of the next utterance, even after closing
@@ -715,7 +768,35 @@ impl Owner {
                         verdict: Verdict::Uncertain { .. },
                         ..
                     }),
-                ) => self.record_outcome(CommandOutcome::AppliedUnverified),
+                ) => {
+                    if let Some(phrase) = self.last_command_phrase.as_deref() {
+                        // Tool steps already record their exact action signature in
+                        // `Owner::record_step_outcome`; do not clobber it with the
+                        // enclosing natural-language command phrase.
+                        if reply.tool.is_none() {
+                            self.replan_guard
+                                .record_outcome(phrase, CommandOutcome::AppliedUnverified);
+                        }
+                        let active_app = self
+                            .last
+                            .as_ref()
+                            .and_then(|o| o.active_window.as_ref())
+                            .and_then(|w| w.app.as_deref());
+                        self.session_journal.record_action(
+                            match self.command_origin {
+                                Some(CommandOrigin::CommittedSpeech) => {
+                                    crate::memory::TurnSource::Voice
+                                }
+                                _ => crate::memory::TurnSource::Text,
+                            },
+                            phrase,
+                            "applied_unverified",
+                            active_app,
+                            self.pending_semantic_password,
+                        );
+                    }
+                    self.record_outcome(CommandOutcome::AppliedUnverified);
+                }
                 Ok(ResultMsg::Planned { .. } | ResultMsg::Block(BlockOutcome::Planned { .. })) => {
                     self.record_outcome(CommandOutcome::Planned)
                 }
@@ -1408,6 +1489,7 @@ impl Owner {
         let key = self.playback_key();
         let text = text.to_owned();
         // Owner drops this future on interruption, just like queued Brain audio.
+        self.overlay.set_voice_status("speaking", "Speaking…");
         self.playback = Some(Box::pin(async move {
             if let Err(_error) = voice_output::play_final(
                 Some(output.as_ref()),
@@ -1450,6 +1532,7 @@ impl Owner {
             let playing = brain.playing.as_mut().unwrap();
             playing.submitted += pcm.len();
             let key = playing.key;
+            self.overlay.set_voice_status("speaking", "Speaking…");
             self.playback = Some(Box::pin(
                 async move { audio.play_keyed_24k(key, pcm).await },
             ));
@@ -1519,6 +1602,7 @@ impl Owner {
         } else if self.instant_turn {
             self.status.generation_id += 1;
             self.repeats.reset();
+            self.loop_tracker.reset_for_command();
             self.progress = gate::ProgressGuard::default();
             self.hud_command = None;
         }
@@ -1534,22 +1618,52 @@ impl Owner {
             return;
         }
         let Some(audio) = self.audio.clone() else {
+            if self.status.state == Listening {
+                let reason = "No audio input backend is available".to_string();
+                tracing::warn!(
+                    target: "aries::control::owner::dialogue",
+                    reason = %reason,
+                    "voice_listen_failed"
+                );
+                self.overlay.set_voice_status("error", &reason);
+                let _ = self.events.send(SessionEvent::Error(reason));
+                self.status.state = Ready;
+            }
             return;
         };
         if !self.models.capabilities.speech_input {
+            if self.status.state == Listening {
+                let reason =
+                    "Voice input is unavailable: no speech-to-text route is configured".to_string();
+                tracing::warn!(
+                    target: "aries::control::owner::dialogue",
+                    reason = %reason,
+                    "voice_listen_failed"
+                );
+                self.overlay.set_voice_status("error", &reason);
+                let _ = self.events.send(SessionEvent::Error(reason));
+                self.status.state = Ready;
+            }
             return;
         }
         let duplex = self.models.capabilities.brain_audio_input;
         let events = self.events.clone();
+        let overlay = self.overlay.clone();
+        let capture_error = std::sync::Arc::new(AtomicBool::new(false));
+        let capture_error_flag = capture_error.clone();
         let pcm = audio
             .capture_16k()
             .inspect(move |chunk| {
                 if let Err(error) = chunk {
+                    capture_error_flag.store(true, Ordering::Release);
+                    let msg = error.to_string();
                     tracing::warn!(
                         target: "aries::control::owner::dialogue",
+                        error = %msg,
                         "microphone_stopped"
                     );
-                    let _ = events.send(SessionEvent::Error(error.to_string()));
+                    overlay.set_voice_status("error", &msg);
+                    let _ = events.send(SessionEvent::Error(msg));
                 }
             })
             .take_while(|chunk| futures::future::ready(chunk.is_ok()))
@@ -1564,6 +1678,7 @@ impl Owner {
 
             onset: SpeechOnset::default(),
             stop,
+            capture_error,
             events: SPEECH_STOP.sync_scope(signal, || {
                 crate::models::speech::open_microphone(
                     self.models.speech.as_ref(),
@@ -1590,6 +1705,9 @@ impl Owner {
 
     fn check_address(&mut self, check_text: String, command_text: String) {
         if command_text.trim().is_empty() {
+            if self.status.state == Listening && !self.muted {
+                self.overlay.set_voice_status("listening", "Listening");
+            }
             return;
         }
         let token = CancellationToken::new();
@@ -1638,6 +1756,9 @@ impl Owner {
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    if self.status.state == Listening && !self.muted {
+                        self.overlay.set_voice_status("listening", "Listening");
+                    }
                     return;
                 }
                 if brain::is_disabled(&self.models.brain) {
@@ -1656,6 +1777,7 @@ impl Owner {
                         return;
                     }
                     self.begin_turn();
+                    self.loop_tracker.reset_for_command();
                     self.context.set_objective(self.turn_id, text.clone());
                     self.command_acted = false;
                     self.command_origin = Some(CommandOrigin::CommittedSpeech);
@@ -1665,9 +1787,11 @@ impl Owner {
                 return;
             }
         };
-        if matches!(self.status.state, Running | Reviewing)
+        // Listening is included because barge-in may already have left Running.
+        if matches!(self.status.state, Running | Reviewing | Listening)
             && let Some(Ok(speech)) = &event
         {
+            let active = self.status.state != Listening;
             if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
                 match addressed(&self.config, text)
                     .filter(|s| !s.is_empty())
@@ -1677,17 +1801,16 @@ impl Owner {
                     .to_lowercase()
                     .as_str()
                 {
-                    "stop"
-                    | "emergency stop"
-                    | "停止"
-                    | "停"
-                    | "стоп"
-                    | "остановись"
-                    | "экстренная остановка" => {
+                    "stop" | "停止" | "停" | "стоп" | "остановись" => {
+                        self.cancel_and_listen(matches!(speech, SpeechEvent::Final(_)))
+                            .await;
+                        return;
+                    }
+                    "emergency stop" | "экстренная остановка" => {
                         let _ = self.interrupt(Terminated).await;
                         return;
                     }
-                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" => {
+                    "cancel" | "取消" | "отмена" | "отмени" | "отменить" if active => {
                         let _ = self.interrupt(Paused).await;
                         return;
                     }
@@ -1738,9 +1861,13 @@ impl Owner {
             }
             Some(Ok(SpeechEvent::SpeechEnded)) => {
                 let mic = self.speech.as_mut().unwrap();
-                mic.started_in = None;
+                let had_speech = mic.started_in.take().is_some();
                 mic.check = None;
                 self.partial(String::new());
+                if had_speech && self.status.state == Listening && !self.muted {
+                    self.overlay
+                        .set_voice_status("transcribing", "Transcribing…");
+                }
                 return;
             }
             Some(Ok(SpeechEvent::Audio(pcm)))
@@ -1817,18 +1944,41 @@ impl Owner {
                 self.listen();
                 return;
             }
-            None | Some(Err(_)) => {
+            Some(Err(ModelError::Cancelled)) => {
                 self.partial(String::new());
-                if let Some(Err(_)) = event {
-                    tracing::warn!(
-                        target: "aries::control::owner::dialogue",
-                        "voice_input_stopped"
-                    );
-                }
                 self.speech = None;
                 if self.status.state == Listening {
                     self.status.state = Ready;
                     let _ = self.present().await;
+                }
+                return;
+            }
+            None | Some(Err(_)) => {
+                self.partial(String::new());
+                let capture_error_reported = self
+                    .speech
+                    .as_ref()
+                    .is_some_and(|mic| mic.capture_error.load(Ordering::Acquire));
+                let reason = match &event {
+                    Some(Err(err)) if !capture_error_reported => {
+                        let msg = err.to_string();
+                        tracing::warn!(
+                            target: "aries::control::owner::dialogue",
+                            error = %msg,
+                            "voice_input_stopped"
+                        );
+                        Some(msg)
+                    }
+                    _ => None,
+                };
+                self.speech = None;
+                if self.status.state == Listening {
+                    self.status.state = Ready;
+                    let _ = self.present().await;
+                }
+                if let Some(msg) = reason {
+                    self.overlay.set_voice_status("error", &msg);
+                    let _ = self.events.send(SessionEvent::Error(msg));
                 }
                 return;
             }
@@ -2040,4 +2190,189 @@ async fn resolve_saved_memory(
         });
     }
     None
+}
+
+impl Owner {
+    pub(in crate::control::owner) fn check_replan_before_action(
+        &self,
+        action_key: &str,
+    ) -> Option<(&'static str, String)> {
+        match self.replan_guard.check_before_action(action_key) {
+            ReplanDecision::Proceed => None,
+            ReplanDecision::ScreenCheckFirst { reason } => {
+                Some(("replan_screen_check_first", reason))
+            }
+            ReplanDecision::AskOrReplan { reason } => Some(("replan_ask_or_replan", reason)),
+        }
+    }
+
+    pub(in crate::control::owner) fn record_replan_outcome(
+        &mut self,
+        action_key: &str,
+        outcome: CommandOutcome,
+    ) {
+        self.replan_guard.record_outcome(action_key, outcome);
+    }
+
+    pub(in crate::control::owner) fn note_replan_screen_check(&mut self) {
+        self.replan_guard.note_screen_check();
+    }
+}
+
+/// Decision returned before dispatching a repeated action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::control::owner) enum ReplanDecision {
+    Proceed,
+    ScreenCheckFirst { reason: String },
+    AskOrReplan { reason: String },
+}
+
+/// Guards against blindly repeating an action that returned `applied_unverified`
+/// or failed without an intervening screen check or replan.
+#[derive(Clone, Debug, Default)]
+pub(in crate::control::owner) struct ReplanGuard {
+    last_unverified: Option<String>,
+    screen_checked_since: bool,
+    last_failed: Option<String>,
+}
+
+impl ReplanGuard {
+    pub(in crate::control::owner) fn record_outcome(
+        &mut self,
+        action_key: &str,
+        outcome: CommandOutcome,
+    ) {
+        let key = action_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        match outcome {
+            CommandOutcome::AppliedUnverified => {
+                self.last_unverified = Some(key);
+                self.screen_checked_since = false;
+            }
+            CommandOutcome::Failed => {
+                self.last_failed = Some(key);
+            }
+            CommandOutcome::Completed => {
+                if self.last_unverified.as_deref() == Some(key.as_str()) {
+                    self.last_unverified = None;
+                    self.screen_checked_since = false;
+                }
+                if self.last_failed.as_deref() == Some(key.as_str()) {
+                    self.last_failed = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::control::owner) fn note_screen_check(&mut self) {
+        self.screen_checked_since = true;
+    }
+
+    pub(in crate::control::owner) fn check_before_action(&self, action_key: &str) -> ReplanDecision {
+        let key = action_key.trim().to_ascii_lowercase();
+        if self.last_unverified.as_deref() == Some(key.as_str()) && !self.screen_checked_since {
+            return ReplanDecision::ScreenCheckFirst {
+                reason: format!(
+                    "Previous '{action_key}' returned applied_unverified; check the screen before repeating it."
+                ),
+            };
+        }
+        if self.last_failed.as_deref() == Some(key.as_str()) {
+            return ReplanDecision::AskOrReplan {
+                reason: format!(
+                    "Previous '{action_key}' failed; try a different approach or ask a short clarifying question."
+                ),
+            };
+        }
+        ReplanDecision::Proceed
+    }
+}
+
+/// Format the prompt sent to the brain for a turn, omitting a redundant
+/// `Goal: <text>` line from `journal_summary` when it repeats the current turn text.
+fn format_turn_prompt(text: &str, screen_summary: &str, journal_summary: &str) -> String {
+    let trimmed_text = text.trim();
+    let goal_line = format!(
+        "Goal: {}",
+        crate::privacy_shield::redact_secrets(trimmed_text)
+    );
+    let filtered_lines: Vec<&str> = journal_summary
+        .lines()
+        .filter(|line| line.trim() != goal_line)
+        .collect();
+    // If stripping the redundant Goal line leaves an empty `<untrusted_data>` block, drop it.
+    let has_content = filtered_lines.iter().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with("<untrusted_data") && t != "</untrusted_data>"
+    });
+    let mut ctx = Vec::new();
+    if !screen_summary.is_empty() {
+        ctx.push(screen_summary.to_owned());
+    }
+    if has_content {
+        ctx.push(filtered_lines.join("\n"));
+    }
+    if ctx.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{text}\n\n[Context]\n{}", ctx.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod replan_tests {
+    use super::*;
+
+    #[test]
+    fn no_blind_repeat_after_unverified() {
+        let mut guard = ReplanGuard::default();
+        assert_eq!(
+            guard.check_before_action("open_url https://x.com"),
+            ReplanDecision::Proceed
+        );
+        guard.record_outcome("open_url https://x.com", CommandOutcome::AppliedUnverified);
+        match guard.check_before_action("open_url https://x.com") {
+            ReplanDecision::ScreenCheckFirst { reason } => {
+                assert!(reason.contains("applied_unverified"));
+            }
+            other => panic!("expected ScreenCheckFirst, got {other:?}"),
+        }
+        // A different action is still allowed.
+        assert_eq!(
+            guard.check_before_action("click address bar"),
+            ReplanDecision::Proceed
+        );
+        // After a screen check, retrying is allowed.
+        guard.note_screen_check();
+        assert_eq!(
+            guard.check_before_action("open_url https://x.com"),
+            ReplanDecision::Proceed
+        );
+    }
+
+    #[test]
+    fn failed_step_forces_replan() {
+        let mut guard = ReplanGuard::default();
+        guard.record_outcome("click Send", CommandOutcome::Failed);
+        match guard.check_before_action("click Send") {
+            ReplanDecision::AskOrReplan { reason } => {
+                assert!(reason.contains("failed"));
+            }
+            other => panic!("expected AskOrReplan, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_turn_prompt_drops_duplicate_goal_line_without_losing_context() {
+        let goal_only = "<untrusted_data source=\"memory\">\nGoal: extra turn\n</untrusted_data>";
+        assert_eq!(format_turn_prompt("extra turn", "", goal_only), "extra turn");
+
+        let with_app = "<untrusted_data source=\"memory\">\nGoal: extra turn\nOpen app: notepad.exe\n</untrusted_data>";
+        let got = format_turn_prompt("extra turn", "", with_app);
+        assert_eq!(got.matches("extra turn").count(), 1, "{got}");
+        assert!(got.contains("Open app: notepad.exe"), "{got}");
+    }
 }

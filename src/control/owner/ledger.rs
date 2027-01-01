@@ -416,6 +416,7 @@ mod tests {
             None,
             build_models(&RoutingConfig::default()).unwrap(),
             ControlRuntime::default(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )
     }
 
@@ -591,6 +592,7 @@ mod tests {
                 None,
                 build_models(&RoutingConfig::default()).unwrap(),
                 ControlRuntime::default(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
             );
             let reader = owner.stream.reader();
             let provisional = owner.provisional_origin();

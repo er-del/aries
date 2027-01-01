@@ -111,7 +111,153 @@ impl VerifyBudget {
     }
 }
 
+fn resolve_node_in_cache(
+    cache: &mut crate::desktop::semantic::ElementCache,
+    key: crate::desktop::semantic::SemanticCacheKey,
+    expected_surface: SurfaceBindingRef,
+    expected_topology: u64,
+    sample: &crate::desktop::SemanticSnapshot,
+    id: u64,
+    screen: Rect,
+) -> Result<(NormPoint, Rect), RefusalCode> {
+    // Invalidate stale surface entries before lookup so stale revisions/windows fail closed.
+    let _ = cache.get_bound_or_invalidate(&key)?;
+    if cache.get_bound(&key)?.is_none() {
+        if sample.binding != expected_surface || sample.topology_revision != expected_topology {
+            return Err(RefusalCode::StaleContext);
+        }
+        cache.store_snapshot(key.clone(), sample)?;
+    }
+    let element = cache
+        .find_node_bound(&key, id)?
+        .ok_or(RefusalCode::StaleTarget)?;
+    let bounds = element.bounds.ok_or(RefusalCode::StaleTarget)?;
+    let center =
+        crate::models::motor::center(bounds, screen).map_err(|_| RefusalCode::StaleTarget)?;
+    Ok((center, bounds))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_query_in_cache_or_ocr(
+    cache: &mut crate::desktop::semantic::ElementCache,
+    key: Option<crate::desktop::semantic::SemanticCacheKey>,
+    expected_surface: SurfaceBindingRef,
+    expected_topology: u64,
+    sample: Option<&crate::desktop::SemanticSnapshot>,
+    frame: &Observation,
+    query: &str,
+    screen: Rect,
+    ocr: Option<&dyn crate::desktop::semantic::Ocr>,
+) -> Result<Option<(NormPoint, Rect, telemetry::GroundingMethod)>, RefusalCode> {
+    if let Some(sample) = sample {
+        let key = key.ok_or(RefusalCode::StaleContext)?;
+        let _ = cache.get_bound_or_invalidate(&key)?;
+        if cache.get_bound(&key)?.is_none() {
+            if sample.binding != expected_surface || sample.topology_revision != expected_topology {
+                return Err(RefusalCode::StaleContext);
+            }
+            cache.store_snapshot(key.clone(), sample)?;
+        }
+        if let Some(element) = cache.find_label_bound(&key, query)?
+            && let Some(bounds) = element.bounds
+        {
+            let center = crate::models::motor::center(bounds, screen)
+                .map_err(|_| RefusalCode::StaleTarget)?;
+            return Ok(Some((center, bounds, telemetry::GroundingMethod::Query)));
+        }
+    }
+    if let Some(engine) = ocr
+        && let Ok(Some(matched)) =
+            crate::desktop::semantic::ocr::find_label_in_observation(engine, frame, query)
+        && matched.observation_id == frame.observation_id
+    {
+        // OCR text is untrusted screen data wrapped by `UntrustedText::ocr`;
+        // it only supplies a candidate coordinate, never permission authority.
+        let _untrusted: &crate::context::UntrustedText = &matched.label;
+        return Ok(Some((
+            matched.center_norm,
+            matched.source_bounds,
+            telemetry::GroundingMethod::Ocr,
+        )));
+    }
+    Ok(None)
+}
+
 impl Work {
+    fn semantic_cache_key(
+        &self,
+        frame: &Observation,
+    ) -> Option<crate::desktop::semantic::SemanticCacheKey> {
+        let layout_revision = self
+            .desktop
+            .layout_revision(frame.observation_id)
+            .unwrap_or(self.topology);
+        if let Some(binding) = &self.semantic {
+            Some(crate::desktop::semantic::SemanticCacheKey::from_parts(
+                frame.observation_id,
+                self.binding.reference,
+                &binding.sample.window,
+                self.topology,
+                layout_revision,
+            ))
+        } else {
+            crate::desktop::semantic::SemanticCacheKey::from_observation(
+                frame,
+                self.binding.reference,
+                self.topology,
+                layout_revision,
+            )
+        }
+    }
+
+    /// Resolve a semantic node ID through [`crate::desktop::semantic::ElementCache`],
+    /// enforcing revision/identity validation and protected-control refusal.
+    pub(super) fn resolve_node_with_cache(
+        &self,
+        cache: &mut crate::desktop::semantic::ElementCache,
+        frame: &Observation,
+        id: u64,
+        screen: Rect,
+    ) -> Result<(NormPoint, Rect), RefusalCode> {
+        let binding = self.semantic.as_ref().ok_or(RefusalCode::StaleContext)?;
+        let key = self
+            .semantic_cache_key(frame)
+            .ok_or(RefusalCode::StaleContext)?;
+        resolve_node_in_cache(
+            cache,
+            key,
+            self.binding.reference,
+            self.topology,
+            &binding.sample,
+            id,
+            screen,
+        )
+    }
+
+    /// Resolve a `Target::Query` label first through revision-bound
+    /// [`crate::desktop::semantic::ElementCache`], then via offline OCR bound to
+    /// the same fresh observation (with untrusted provenance envelopes).
+    pub(super) fn resolve_query_with_fallbacks(
+        &self,
+        cache: &mut crate::desktop::semantic::ElementCache,
+        frame: &Observation,
+        query: &str,
+        screen: Rect,
+        ocr: Option<&dyn crate::desktop::semantic::Ocr>,
+    ) -> Result<Option<(NormPoint, Rect, telemetry::GroundingMethod)>, RefusalCode> {
+        resolve_query_in_cache_or_ocr(
+            cache,
+            self.semantic_cache_key(frame),
+            self.binding.reference,
+            self.topology,
+            self.semantic.as_ref().map(|b| &b.sample),
+            frame,
+            query,
+            screen,
+            ocr,
+        )
+    }
+
     /// Node numbers are local to a traversal. They are never motor queries.
     pub(super) fn node_location(
         &self,
@@ -119,16 +265,24 @@ impl Work {
         screen: Rect,
     ) -> Result<(NormPoint, Rect), RefusalCode> {
         let binding = self.semantic.as_ref().ok_or(RefusalCode::StaleContext)?;
-        let node = binding
-            .sample
-            .nodes
-            .iter()
-            .find(|n| u64::from(n.id) == id)
-            .ok_or(RefusalCode::StaleTarget)?;
-        if node.protected {
-            return Err(RefusalCode::ProtectedEntry);
+        if binding.sample.binding != self.binding.reference
+            || binding.sample.topology_revision != self.topology
+        {
+            return Err(RefusalCode::StaleContext);
         }
-        let bounds = node.bounds.ok_or(RefusalCode::StaleTarget)?;
+        let key = crate::desktop::semantic::SemanticCacheKey::from_parts(
+            0,
+            self.binding.reference,
+            &binding.sample.window,
+            self.topology,
+            self.topology,
+        );
+        let mut cache = crate::desktop::semantic::ElementCache::new();
+        cache.store_snapshot(key.clone(), &binding.sample)?;
+        let element = cache
+            .find_node_bound(&key, id)?
+            .ok_or(RefusalCode::StaleTarget)?;
+        let bounds = element.bounds.ok_or(RefusalCode::StaleTarget)?;
         let center =
             crate::models::motor::center(bounds, screen).map_err(|_| RefusalCode::StaleTarget)?;
         Ok((center, bounds))
@@ -157,8 +311,10 @@ impl Work {
         {
             return Err(StaleTarget);
         }
+        let mut node_cache = crate::desktop::semantic::ElementCache::new();
         for id in update.node_ids() {
-            let (center, bounds) = self.node_location(id, frame.bounds)?;
+            let (center, bounds) =
+                self.resolve_node_with_cache(&mut node_cache, frame, id, frame.bounds)?;
             let visible = window.visible_frame_bounds.unwrap_or(window.outer_bounds);
             crate::models::motor::center(bounds, visible).map_err(|_| StaleTarget)?;
             let point = center.to_pixel(frame.bounds).map_err(|_| StaleTarget)?;
@@ -245,6 +401,7 @@ impl Work {
         mut context: HudContext,
         mut prompt: ReviewPrompt,
         preview: Option<ConfirmPreview>,
+        ask_action: crate::control::AskAction,
         timeout: Duration,
     ) -> Result<(), ControlError> {
         scene.shapes.clear();
@@ -254,6 +411,7 @@ impl Work {
             TrustedPresentation::DesktopReview {
                 prompt: prompt.clone(),
                 preview: preview.clone(),
+                ask_action,
             },
         ))
         .await?;
@@ -262,8 +420,11 @@ impl Work {
         // so the native 250 ms settle guard is neither bypassed nor restarted.
         prompt.deadline = Instant::now() + timeout;
         scene.pill = PillState::Reviewing(prompt.clone());
-        context.presentation =
-            HudPresentation::Trusted(TrustedPresentation::DesktopReview { prompt, preview });
+        context.presentation = HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+            prompt,
+            preview,
+            ask_action,
+        });
         self.wait(self.overlay.present_hud(scene, context)).await
     }
 
@@ -493,7 +654,8 @@ impl Work {
                 }
                 _ => false,
             };
-            let own_target = own_point || permission::is_own_window_info(frame.active_window.as_ref());
+            let own_foreground = permission::is_own_window_info(frame.active_window.as_ref());
+            let own_target = own_point || own_foreground;
             if let GateDecision::HardBlock(reason) = permission::evaluate_permission_gate(
                 self.permission_mode,
                 du,
@@ -501,7 +663,12 @@ impl Work {
                 own_target,
             ) {
                 a.refuse(RefusalCode::PolicyDenied);
-                return Err(ControlError::InvalidRequest(reason.message().into()));
+                let msg = if own_foreground && !own_point {
+                    "Blocked: Aries window is in front — click your target app or use launch_app first."
+                } else {
+                    reason.message()
+                };
+                return Err(ControlError::InvalidRequest(msg.into()));
             }
             {
                 let mut guard = self.typed_input.lock().unwrap();
@@ -517,7 +684,7 @@ impl Work {
             .capabilities()
             .intervention
             .is_some_and(|i| i.source == InterventionSource::Win32LowLevelHook);
-        if is_win32_live && dispatch_update.is_some() {
+        if is_win32_live && self.desktop.live_foreground_gate() && dispatch_update.is_some() {
             struct WaitReset<'a>(&'a dyn Overlay);
             impl Drop for WaitReset<'_> {
                 fn drop(&mut self) {
@@ -549,6 +716,7 @@ impl Work {
                 if !user_typing && !live_wrong_window {
                     if notified {
                         drop(_reset.take());
+                        return Err(a.refuse(RefusalCode::ObservationExpired));
                     }
                     break;
                 }
@@ -706,7 +874,7 @@ impl Work {
             },
             Update::Ready(Action::Text(text)) => ResolvedStep::Text(text.clone()),
             Update::SemanticAction { intent, target, .. } => {
-                match intent.to_ascii_lowercase().as_str() {
+                match canonical_semantic_intent(intent, target).as_str() {
                     "open_url" => ResolvedStep::OpenUrl(target.clone()),
                     #[cfg(target_os = "linux")]
                     name @ "launch_app" if native::validate_target(name, target).is_ok() => {
@@ -1071,6 +1239,9 @@ impl Work {
         let mut resolved_window_id: Option<String> = None;
         let mut grounded = false;
         let mut effect = String::new();
+        let mut grounding_method = telemetry::GroundingMethod::Point;
+        let mut target_summary = String::new();
+        let mut target_sensitive = false;
         let (receipt, target_roi) = match update {
             Update::SemanticAction {
                 intent,
@@ -1078,8 +1249,10 @@ impl Work {
                 expected_effect,
             } => {
                 effect = expected_effect;
-                match intent.to_ascii_lowercase().as_str() {
+                match canonical_semantic_intent(&intent, &target).as_str() {
                     "clipboard_paste" => {
+                        target_sensitive = true;
+                        target_summary = "clipboard_paste".into();
                         let primitive = if target.is_empty() {
                             Primitive::Key {
                                 chord: self.desktop.paste_chord(),
@@ -1234,8 +1407,35 @@ impl Work {
                         } else {
                             target
                         };
+                        grounding_method = telemetry::GroundingMethod::Query;
+                        target_summary = query.clone();
+                        let mut resolved_target = Target::Query(query.clone());
+                        if pin.is_none() {
+                            let ocr_engine = self
+                                .desktop
+                                .capabilities()
+                                .intervention
+                                .is_some_and(|i| i.source != InterventionSource::Fake)
+                                .then(|| crate::desktop::semantic::ocr::try_platform_ocr().ok())
+                                .flatten();
+                            let mut cache = crate::desktop::semantic::ElementCache::new();
+                            match self.resolve_query_with_fallbacks(
+                                &mut cache,
+                                &before,
+                                &query,
+                                before.bounds,
+                                ocr_engine.as_deref(),
+                            ) {
+                                Ok(Some((center, _bounds, method))) => {
+                                    grounding_method = method;
+                                    resolved_target = Target::Point(center);
+                                }
+                                Ok(None) => {}
+                                Err(code) => return Ok(ResultMsg::Failed(code.label().into())),
+                            }
+                        }
                         let goal = motion::goal(Action::Click {
-                            target: Target::Query(query),
+                            target: resolved_target,
                             button: MouseButton::Left,
                             count: 1,
                         })?;
@@ -1260,6 +1460,60 @@ impl Work {
                 None,
             ),
             Update::Ready(action) => {
+                let mut action = action;
+                match &action {
+                    Action::Click { target, .. }
+                    | Action::Move { target }
+                    | Action::Scroll { target, .. } => match target {
+                        Target::Point(p) => {
+                            grounding_method = telemetry::GroundingMethod::Point;
+                            target_summary = format!("{:.3},{:.3}", p.x, p.y);
+                        }
+                        Target::Node(node_id) => {
+                            grounding_method = telemetry::GroundingMethod::Node;
+                            target_summary = format!("node:{node_id}");
+                        }
+                        Target::Query(q) => {
+                            grounding_method = telemetry::GroundingMethod::Query;
+                            target_summary = q.clone();
+                        }
+                    },
+                    _ => {}
+                }
+                if pin.is_none()
+                    && let Action::Click {
+                        target: Target::Query(q),
+                        button,
+                        count,
+                    } = &action
+                {
+                    let ocr_engine = self
+                        .desktop
+                        .capabilities()
+                        .intervention
+                        .is_some_and(|i| i.source != InterventionSource::Fake)
+                        .then(|| crate::desktop::semantic::ocr::try_platform_ocr().ok())
+                        .flatten();
+                    let mut cache = crate::desktop::semantic::ElementCache::new();
+                    match self.resolve_query_with_fallbacks(
+                        &mut cache,
+                        &before,
+                        q,
+                        before.bounds,
+                        ocr_engine.as_deref(),
+                    ) {
+                        Ok(Some((center, _bounds, method))) => {
+                            grounding_method = method;
+                            action = Action::Click {
+                                target: Target::Point(center),
+                                button: *button,
+                                count: *count,
+                            };
+                        }
+                        Ok(None) => {}
+                        Err(code) => return Ok(ResultMsg::Failed(code.label().into())),
+                    }
+                }
                 effect = match &action {
                     Action::Click { .. } => "The requested target was clicked.",
                     Action::Drag { .. } => "The item moved to its destination.",
@@ -1285,7 +1539,18 @@ impl Work {
         }
         let mut after = match self.after(receipt).await {
             Ok(frame) => frame,
-            Err(failure) => return Ok(failure),
+            Err(failure) => {
+                telemetry::record_pointer_accuracy(telemetry::PointerAccuracyRecord::new(
+                    grounding_method,
+                    &target_summary,
+                    target_sensitive,
+                    target_roi,
+                    Some(receipt.observation_id),
+                    telemetry::TargetHitOutcome::Unverified,
+                    None,
+                ));
+                return Ok(failure);
+            }
         };
         // Real desktop apps often take 50-250 ms to repaint after a click; if the first
         // post-action frame (~24 ms) shows no change in the target ROI, wait briefly and
@@ -1325,7 +1590,16 @@ impl Work {
             predicate,
             stop_condition: None,
         };
-        let verdict = if let Some(expected_id) = resolved_window_id.as_deref() {
+        let event_confirmed = execution::verify_with_optional_event::<std::future::Pending<bool>>(
+            Duration::ZERO,
+            None,
+        )
+        .await;
+        let verdict = if event_confirmed {
+            Verdict::Confirmed {
+                reason: "Confirmed by event".into(),
+            }
+        } else if let Some(expected_id) = resolved_window_id.as_deref() {
             native::verify_focused_window_id(&check.after, expected_id)
         } else if let Some(OsPredicate::WindowTitleContains(target)) = &check.predicate
             && native::focused(&check.after, target)
@@ -1337,6 +1611,15 @@ impl Work {
             match self.wait(self.verify.assess(self.ctx.clone(), check)).await {
                 Ok(verdict) => verdict,
                 Err(error) => {
+                    telemetry::record_pointer_accuracy(telemetry::PointerAccuracyRecord::new(
+                        grounding_method,
+                        &target_summary,
+                        target_sensitive,
+                        target_roi,
+                        Some(receipt.observation_id),
+                        telemetry::TargetHitOutcome::Unverified,
+                        None,
+                    ));
                     return Ok(ResultMsg::AppliedUnverified {
                         receipt,
                         reason: format!("Action executed. Verification failed: {error}"),
@@ -1344,6 +1627,31 @@ impl Work {
                 }
             }
         };
+        if grounded {
+            let outcome = match &verdict {
+                Verdict::Confirmed { .. } => telemetry::TargetHitOutcome::Hit,
+                Verdict::Uncertain { .. } => telemetry::TargetHitOutcome::Unverified,
+                _ => telemetry::TargetHitOutcome::Missed,
+            };
+            let pixel_error_px = self
+                .last_click
+                .lock()
+                .ok()
+                .and_then(|slot| {
+                    let meta = slot.as_ref()?;
+                    let roi = target_roi?;
+                    Some(telemetry::bounds_pixel_error(roi, meta.screen_point))
+                });
+            telemetry::record_pointer_accuracy(telemetry::PointerAccuracyRecord::new(
+                grounding_method,
+                &target_summary,
+                target_sensitive,
+                target_roi,
+                Some(observation_id),
+                outcome,
+                pixel_error_px,
+            ));
+        }
         Ok(ResultMsg::Verified(Evidence {
             observation_id,
             verdict,
@@ -1412,6 +1720,20 @@ where
         }
     }
     after
+}
+
+/// Normalize natural model-emitted semantic launch phrasing (e.g.
+/// `"Launch Google Chrome"` with target `"Google Chrome"`) to `"launch_app"`.
+fn canonical_semantic_intent(intent: &str, target: &str) -> String {
+    let lower = intent.trim().to_ascii_lowercase();
+    if lower.starts_with("launch ")
+        && !target.trim().is_empty()
+        && !target.trim().starts_with("http://")
+        && !target.trim().starts_with("https://")
+    {
+        return "launch_app".into();
+    }
+    lower
 }
 
 #[cfg(test)]
@@ -1696,5 +2018,147 @@ mod tests {
         .await;
         assert_eq!(script.calls, 1);
         assert_eq!(result.observation_id, first_after.observation_id);
+    }
+
+    #[tokio::test]
+    async fn resolve_node_and_query_use_element_cache_and_ocr_fallback() {
+        use crate::desktop::{
+            FakeDesktop, SemanticSnapshot, WindowIdentity,
+            semantic::{ElementCache, FakeOcr, OcrError, SemanticCacheKey, SemanticNode},
+        };
+
+        let desktop = FakeDesktop::new();
+        let frame = desktop.observe(CaptureRequest::default()).await.unwrap();
+        let surface = desktop.binding().reference;
+        let window = WindowIdentity {
+            id: "1".into(),
+            app: Some("Fake".into()),
+            process_id: Some(42),
+            lifetime: None,
+        };
+        let sample = SemanticSnapshot {
+            binding: surface,
+            sampled_mono_us: 10,
+            topology_revision: 1,
+            window: window.clone(),
+            nodes: vec![
+                SemanticNode {
+                    id: 7,
+                    parent: None,
+                    role: "button".into(),
+                    protected: false,
+                    name: Some("Save".into()),
+                    bounds: Some(Rect {
+                        x: 100,
+                        y: 100,
+                        width: 80,
+                        height: 40,
+                    }),
+                },
+                SemanticNode {
+                    id: 8,
+                    parent: None,
+                    role: "edit".into(),
+                    protected: true,
+                    name: None,
+                    bounds: Some(Rect {
+                        x: 200,
+                        y: 100,
+                        width: 120,
+                        height: 30,
+                    }),
+                },
+            ],
+            truncated: false,
+        };
+        let key = SemanticCacheKey::from_parts(frame.observation_id, surface, &window, 1, 1);
+
+        let mut cache = ElementCache::new();
+        // Node cache hit and protected refusal.
+        let (pt, bounds) =
+            resolve_node_in_cache(&mut cache, key.clone(), surface, 1, &sample, 7, frame.bounds)
+                .unwrap();
+        assert_eq!(bounds.x, 100);
+        assert!(pt.x > 0.0 && pt.y > 0.0);
+        assert_eq!(
+            resolve_node_in_cache(&mut cache, key.clone(), surface, 1, &sample, 8, frame.bounds),
+            Err(RefusalCode::ProtectedEntry)
+        );
+
+        // Query hit via ElementCache.
+        let cached = resolve_query_in_cache_or_ocr(
+            &mut cache,
+            Some(key.clone()),
+            surface,
+            1,
+            Some(&sample),
+            &frame,
+            "save",
+            frame.bounds,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cached.2, telemetry::GroundingMethod::Query);
+
+        // Stale topology revision in cache is invalidated and refused.
+        let mut stale_cache = ElementCache::new();
+        stale_cache.store_bound(
+            SemanticCacheKey::from_parts(frame.observation_id, surface, &window, 99, 99),
+            Vec::new(),
+        );
+        assert_eq!(
+            resolve_node_in_cache(&mut stale_cache, key, surface, 1, &sample, 7, frame.bounds),
+            Err(RefusalCode::StaleContext)
+        );
+
+        // OCR fallback works when semantic cache misses and returns GroundingMethod::Ocr.
+        let ocr = FakeOcr::with_lines(vec![FakeOcr::line("Submit", 10, 20, 100, 40)]);
+        let mut empty_cache = ElementCache::new();
+        let ocr_hit = resolve_query_in_cache_or_ocr(
+            &mut empty_cache,
+            None,
+            surface,
+            1,
+            None,
+            &frame,
+            "submit",
+            frame.bounds,
+            Some(&ocr),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ocr_hit.2, telemetry::GroundingMethod::Ocr);
+
+        // Empty or failing OCR cleanly falls back to None without panicking.
+        let failing = FakeOcr::failing(OcrError::LanguageUnavailable("en-US".into()));
+        assert_eq!(
+            resolve_query_in_cache_or_ocr(
+                &mut empty_cache,
+                None,
+                surface,
+                1,
+                None,
+                &frame,
+                "submit",
+                frame.bounds,
+                Some(&failing),
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn canonical_semantic_intent_normalizes_model_launch_phrasing() {
+        assert_eq!(
+            canonical_semantic_intent("Launch Google Chrome", "Google Chrome"),
+            "launch_app"
+        );
+        assert_eq!(canonical_semantic_intent("launch_app", "chrome"), "launch_app");
+        assert_eq!(
+            canonical_semantic_intent("launch url", "https://example.com"),
+            "launch url"
+        );
+        assert_eq!(canonical_semantic_intent("open_url", "https://example.com"), "open_url");
     }
 }

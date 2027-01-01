@@ -125,6 +125,33 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError>;
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
+    /// Press the control at a point without moving the OS pointer.
+    /// `Ok(false)` means nothing was pressed and a normal click may follow.
+    fn background_click(
+        &self,
+        _x: i32,
+        _y: i32,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
+    /// Scroll the container at a point via UIA `ScrollPattern` without moving the OS pointer.
+    fn background_scroll(
+        &self,
+        _x: i32,
+        _y: i32,
+        _delta_y: i32,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
+    /// Set text on a non-password control at a point via UIA `ValuePattern`.
+    fn background_set_value(
+        &self,
+        _x: i32,
+        _y: i32,
+        _text: &str,
+    ) -> impl Future<Output = Result<bool, DesktopError>> + Send {
+        async { Ok(false) }
+    }
     fn button_at(
         &self,
         button: MouseButton,
@@ -482,6 +509,10 @@ impl<D: Driver> Action<'_, D> {
         }
     }
 
+    fn control_target(&self) -> Option<TargetBinding> {
+        EDGE.try_with(|(pin, _, _)| pin.clone()).ok()
+    }
+
     fn dispatched(&self) {
         let _ = EDGE.try_with(|(_, _, sent)| sent.store(true, Ordering::Relaxed));
     }
@@ -667,6 +698,36 @@ impl<D: Driver> Action<'_, D> {
                     return Err(DesktopError::InvalidInput("count=0".into()));
                 }
                 let target = target_pixel(*point)?;
+                if *button == MouseButton::Left && *count == 1 && self.control_target().is_some() {
+                    self.preflight().await?;
+                    match self.driver.background_click(target.0, target.1).await {
+                        Ok(false) => {}
+                        result => {
+                            // Pressed, or possibly pressed.
+                            self.dispatched();
+                            let outcome = if result.is_ok() {
+                                crate::models::motor::telemetry::TargetHitOutcome::Invoked
+                            } else {
+                                crate::models::motor::telemetry::TargetHitOutcome::Unknown
+                            };
+                            let err_px = if result.is_ok() { Some(0.0) } else { None };
+                            crate::models::motor::telemetry::record_pointer_accuracy(
+                                crate::models::motor::telemetry::PointerAccuracyRecord::new(
+                                    crate::models::motor::telemetry::GroundingMethod::Point,
+                                    &format!("bg_click:{},{}", target.0, target.1),
+                                    false,
+                                    None,
+                                    Some(id),
+                                    outcome,
+                                    err_px,
+                                ),
+                            );
+                            result?;
+                            let _ = MOTION.try_with(|send| send(target));
+                            return self.check();
+                        }
+                    }
+                }
                 self.glide_to(id, target, &monitors).await?;
                 tokio::task::yield_now().await;
                 let (hover, hold) = match self.pacing {
@@ -696,6 +757,25 @@ impl<D: Driver> Action<'_, D> {
                     self.set(Held::Button(*button), false)?;
                 }
                 self.driver.click_count(0);
+                let actual = self.driver.pointer().ok().flatten().map(|(x, y, ..)| (x, y));
+                let err_px =
+                    actual.map(|p| crate::models::motor::telemetry::pixel_error(target, p));
+                let outcome = match err_px {
+                    Some(px) if px <= 2.0 => crate::models::motor::telemetry::TargetHitOutcome::Hit,
+                    Some(_) => crate::models::motor::telemetry::TargetHitOutcome::Missed,
+                    None => crate::models::motor::telemetry::TargetHitOutcome::Unverified,
+                };
+                crate::models::motor::telemetry::record_pointer_accuracy(
+                    crate::models::motor::telemetry::PointerAccuracyRecord::new(
+                        crate::models::motor::telemetry::GroundingMethod::Point,
+                        &format!("click:{},{}", target.0, target.1),
+                        false,
+                        None,
+                        Some(id),
+                        outcome,
+                        err_px,
+                    ),
+                );
             }
             Primitive::Drag { from, to, button } => {
                 let from = target_pixel(*from)?;
@@ -708,6 +788,18 @@ impl<D: Driver> Action<'_, D> {
             }
             Primitive::Scroll { target, delta } => {
                 let target = target_pixel(*target)?;
+                if self.control_target().is_some() {
+                    self.preflight().await?;
+                    match self.driver.background_scroll(target.0, target.1, *delta).await {
+                        Ok(false) => {}
+                        result => {
+                            self.dispatched();
+                            result?;
+                            let _ = MOTION.try_with(|send| send(target));
+                            return self.check();
+                        }
+                    }
+                }
                 if !sampled {
                     self.glide_to(id, target, &monitors).await?;
                 }
@@ -745,6 +837,58 @@ impl<D: Driver> Action<'_, D> {
             }
             Primitive::Text(text) => {
                 self.preflight().await?;
+                if let Some(pin) = self.control_target()
+                    && let Some((x, y)) = pin.anchor
+                    && pin.evidence.foreground.is_some()
+                {
+                    let allow_set_value = match self.driver.text_entry_evidence().await {
+                        Ok(TextEntryEvidence::Protected) => {
+                            crate::models::motor::telemetry::record_pointer_accuracy(
+                                crate::models::motor::telemetry::PointerAccuracyRecord::new(
+                                    crate::models::motor::telemetry::GroundingMethod::Node,
+                                    "set_value",
+                                    true,
+                                    None,
+                                    Some(id),
+                                    crate::models::motor::telemetry::TargetHitOutcome::Refused,
+                                    None,
+                                ),
+                            );
+                            return Err(DesktopError::Preflight(
+                                crate::control::RefusalCode::ProtectedEntry,
+                            ));
+                        }
+                        Ok(TextEntryEvidence::Clear) => true,
+                        _ => false,
+                    };
+                    if allow_set_value {
+                        match self.driver.background_set_value(x, y, text).await {
+                            Ok(false) => {}
+                            result => {
+                                // Applied, or outcome unknown — never retry or fall back to typing.
+                                self.dispatched();
+                                let outcome = if result.is_ok() {
+                                    crate::models::motor::telemetry::TargetHitOutcome::Invoked
+                                } else {
+                                    crate::models::motor::telemetry::TargetHitOutcome::Unknown
+                                };
+                                crate::models::motor::telemetry::record_pointer_accuracy(
+                                    crate::models::motor::telemetry::PointerAccuracyRecord::new(
+                                        crate::models::motor::telemetry::GroundingMethod::Node,
+                                        "set_value",
+                                        true,
+                                        None,
+                                        Some(id),
+                                        outcome,
+                                        None,
+                                    ),
+                                );
+                                result?;
+                                return self.check();
+                            }
+                        }
+                    }
+                }
                 tokio::select! {
                     biased;
                     _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
@@ -1245,5 +1389,265 @@ mod tests {
                 ("button_at", MouseButton::Left, false, Some(to)),
             ]
         );
+    }
+
+    #[derive(Clone)]
+    struct RecordedBackground {
+        desktop: FakeDesktop,
+        entry: Arc<Mutex<TextEntryEvidence>>,
+        set_value_result: Arc<Mutex<Option<Result<bool, DesktopError>>>>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl RecordedBackground {
+        fn new(entry: TextEntryEvidence, set_value_result: Result<bool, DesktopError>) -> Self {
+            Self {
+                desktop: FakeDesktop::new(),
+                entry: Arc::new(Mutex::new(entry)),
+                set_value_result: Arc::new(Mutex::new(Some(set_value_result))),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Driver for RecordedBackground {
+        fn core(&self) -> &DesktopCore {
+            self.desktop.core()
+        }
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.desktop.monitors()
+        }
+        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+            self.desktop.capture(bounds)
+        }
+        fn preflight_target<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            Box::pin(std::future::ready(CheckResult::Matched))
+        }
+        fn active_window(
+            &self,
+            _: &[String],
+        ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+            let win = WindowInfo {
+                id: "1".into(),
+                title: "Editor".into(),
+                app: Some("editor".into()),
+                editable: Some(true),
+                bounds: Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                }),
+            };
+            let id = WindowIdentity::from(&win);
+            Ok(Some((win, id)))
+        }
+        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+            Ok(None)
+        }
+        fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
+            Ok(())
+        }
+        fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
+            Ok(())
+        }
+        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+            Ok(())
+        }
+        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
+            Ok(())
+        }
+        async fn background_click(&self, _: i32, _: i32) -> Result<bool, DesktopError> {
+            self.calls.lock().unwrap().push("background_click");
+            Ok(true)
+        }
+        async fn background_scroll(&self, _: i32, _: i32, _: i32) -> Result<bool, DesktopError> {
+            self.calls.lock().unwrap().push("background_scroll");
+            Ok(true)
+        }
+        async fn background_set_value(
+            &self,
+            _: i32,
+            _: i32,
+            _: &str,
+        ) -> Result<bool, DesktopError> {
+            self.calls.lock().unwrap().push("background_set_value");
+            self.set_value_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Ok(false))
+        }
+        async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+            Ok(self.entry.lock().unwrap().clone())
+        }
+        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+            self.calls.lock().unwrap().push("type_text");
+            Ok(())
+        }
+        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+        fn caps(&self) -> Capabilities {
+            self.desktop.caps()
+        }
+    }
+
+    fn pinned_target(frame: &Observation) -> TargetBinding {
+        let win = frame.active_window.as_ref().unwrap();
+        TargetBinding {
+            observation: ObservationRef {
+                surface_id: 1,
+                observation_id: frame.observation_id.try_into().unwrap(),
+            },
+            evidence: SurfaceEvidence {
+                binding: crate::surface::SurfaceBindingRef {
+                    surface_id: 1,
+                    binding_generation: 1,
+                },
+                topology_revision: 1,
+                layout_revision: 1,
+                source_revision: 0,
+                foreground: Some(WindowIdentity::from(win)),
+                geometry: None,
+                hit: None,
+            },
+            anchor: Some((100, 100)),
+        }
+    }
+
+    #[tokio::test]
+    async fn background_paths_are_skipped_without_control_pin() {
+        let driver = RecordedBackground::new(TextEntryEvidence::Clear, Ok(true));
+        let frame = driver.observe(CaptureRequest::default()).await.unwrap();
+        let point = NormPoint { x: 0.2, y: 0.2 };
+        driver
+            .apply(
+                frame.observation_id,
+                Primitive::Click {
+                    point,
+                    button: MouseButton::Left,
+                    count: 1,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        driver
+            .apply(
+                frame.observation_id,
+                Primitive::Scroll {
+                    target: point,
+                    delta: 1,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        driver
+            .apply(
+                frame.observation_id,
+                Primitive::Text("hi".into()),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let calls = driver.calls.lock().unwrap().clone();
+        assert_eq!(calls, vec!["type_text"]);
+    }
+
+    #[tokio::test]
+    async fn background_set_value_respects_invoked_not_supported_unknown_and_protected() {
+        // Invoked: sets dispatched and does not fall back to type_text.
+        let invoked = RecordedBackground::new(TextEntryEvidence::Clear, Ok(true));
+        let frame = invoked.observe(CaptureRequest::default()).await.unwrap();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        <dyn DesktopBackend>::with_target(
+            pinned_target(&frame),
+            Instant::now() + Duration::from_secs(5),
+            sent.clone(),
+            invoked.apply(
+                frame.observation_id,
+                Primitive::Text("hello".into()),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(sent.load(Ordering::Relaxed));
+        assert_eq!(
+            invoked.calls.lock().unwrap().clone(),
+            vec!["background_set_value"]
+        );
+
+        // NotSupported (Ok(false)): falls back cleanly to type_text.
+        let fallback = RecordedBackground::new(TextEntryEvidence::Clear, Ok(false));
+        let frame = fallback.observe(CaptureRequest::default()).await.unwrap();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        <dyn DesktopBackend>::with_target(
+            pinned_target(&frame),
+            Instant::now() + Duration::from_secs(5),
+            sent,
+            fallback.apply(
+                frame.observation_id,
+                Primitive::Text("hello".into()),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fallback.calls.lock().unwrap().clone(),
+            vec!["background_set_value", "type_text"]
+        );
+
+        // Unknown (Err): marks dispatched, propagates error, never retries or types.
+        let unknown = RecordedBackground::new(
+            TextEntryEvidence::Clear,
+            Err(DesktopError::Backend("unknown".into())),
+        );
+        let frame = unknown.observe(CaptureRequest::default()).await.unwrap();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = <dyn DesktopBackend>::with_target(
+            pinned_target(&frame),
+            Instant::now() + Duration::from_secs(5),
+            sent.clone(),
+            unknown.apply(
+                frame.observation_id,
+                Primitive::Text("hello".into()),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DesktopError::Backend(_)));
+        assert!(sent.load(Ordering::Relaxed));
+        assert_eq!(
+            unknown.calls.lock().unwrap().clone(),
+            vec!["background_set_value"]
+        );
+
+        // Protected: refuses immediately without calling background_set_value or type_text.
+        let protected = RecordedBackground::new(TextEntryEvidence::Protected, Ok(true));
+        let frame = protected.observe(CaptureRequest::default()).await.unwrap();
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = <dyn DesktopBackend>::with_target(
+            pinned_target(&frame),
+            Instant::now() + Duration::from_secs(5),
+            sent.clone(),
+            protected.apply(
+                frame.observation_id,
+                Primitive::Text("secret".into()),
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DesktopError::Preflight(crate::control::RefusalCode::ProtectedEntry)
+        ));
+        assert!(!sent.load(Ordering::Relaxed));
+        assert!(protected.calls.lock().unwrap().is_empty());
     }
 }

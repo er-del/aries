@@ -30,10 +30,10 @@ mod win32_impl {
         UI::{
             HiDpi::GetDpiForSystem,
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SW_HIDE,
-                SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow, SystemParametersInfoW,
-                ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
+                SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, ShowWindow,
+                SystemParametersInfoW, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     };
@@ -44,8 +44,8 @@ mod win32_impl {
             cursor_screen_origin, push_trail_point, render_aries_cursor, tick_trail,
         },
         hud_snapshot::{
-            ActionHighlight, AriesCursorSnapshot, action_highlight, aries_cursor, cursor_glide_ms,
-            cursor_motion_trails_enabled,
+            ActionHighlight, AriesCursorSnapshot, MAX_CURSOR_GLIDE_MS, action_highlight,
+            aries_cursor_for_overlay, cursor_glide_ms, cursor_motion_trails_enabled,
         },
     };
 
@@ -141,7 +141,7 @@ mod win32_impl {
                 SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE_VAL);
 
                 let mut visible = false;
-                let mut last_drawn: Option<(AriesCursorSnapshot, Option<ActionHighlight>, usize)> = None;
+                let mut last_drawn: Option<(AriesCursorSnapshot, Option<ActionHighlight>, usize, u8)> = None;
                 let mut current_pos: Option<(f32, f32)> = None;
                 let mut target_pos: Option<(i32, i32)> = None;
                 let mut glide_start: Option<(f32, f32, Instant)> = None;
@@ -150,12 +150,12 @@ mod win32_impl {
                 let dpi_scale = system_scale_factor();
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    match aries_cursor() {
+                    match aries_cursor_for_overlay() {
                         Some(raw_snap) => {
                             let now = Instant::now();
                             let animate = animations_enabled();
                             let glide_ms = if animate {
-                                cursor_glide_ms() as f32
+                                cursor_glide_ms().min(MAX_CURSOR_GLIDE_MS) as f32
                             } else {
                                 0.0
                             };
@@ -206,7 +206,11 @@ mod win32_impl {
                                 typing: raw_snap.typing,
                                 scale_factor: dpi_scale,
                             };
-                            let draw_key = (snap, hl, trail.len());
+                            // Always overlay Aries's cursor at full opacity directly on top of the
+                            // real Windows cursor (never hide or fade out when sharing it).
+                            let opacity: f32 = 1.0;
+                            let alpha_byte: u8 = 255;
+                            let draw_key = (snap, hl, trail.len(), alpha_byte);
                             if last_drawn != Some(draw_key)
                                 && let Some(pix) = render_aries_cursor(snap)
                             {
@@ -275,7 +279,10 @@ mod win32_impl {
                                     ox - min_x,
                                     oy - min_y,
                                     pix.as_ref(),
-                                    &PixmapPaint::default(),
+                                    &PixmapPaint {
+                                        opacity,
+                                        ..Default::default()
+                                    },
                                     Transform::identity(),
                                     None,
                                 );

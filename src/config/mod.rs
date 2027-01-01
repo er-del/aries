@@ -722,7 +722,7 @@ fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PROVIDER_KINDS: [&str; 15] = [
+pub const PROVIDER_KINDS: [&str; 17] = [
     "openai-compat",
     "openai-responses",
     "anthropic",
@@ -735,6 +735,8 @@ pub const PROVIDER_KINDS: [&str; 15] = [
     "systemone",
     "openai-decisions",
     "openai-transcribe",
+    "local-stt",
+    "gemini-stt",
     "openai-grounding",
     "vla-msgpack",
     "aggregate",

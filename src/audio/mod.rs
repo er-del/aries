@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 use crate::models::{PlaybackKey, PlaybackPrecision};
 
 #[cfg(target_os = "linux")]
+#[rustfmt::skip]
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxAudio;
@@ -16,11 +17,34 @@ pub use linux::LinuxAudio;
 mod native;
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 mod rate;
+pub mod meter;
+pub mod session;
 pub mod tap;
+pub mod turn_policy;
 
 mod mock;
+pub use meter::{AudioDiagnostics, AudioMeter, AudioMeterSnapshot, METER_BANDS};
 pub use mock::MockAudio;
+pub use session::{
+    VoiceSessionEffect, VoiceSessionEvent, VoiceSessionMachine, VoiceSessionState, VoiceStage,
+    VoiceStageTimeouts, log_voice_stage,
+};
 pub use tap::{AudioTap, AudioTapFrame, TAP_MIC_RATE_HZ, TAP_PLAYBACK_RATE_HZ, TapSource};
+pub use turn_policy::{
+    CommittedUtterance, SpeechTurnAction, SpeechTurnEvent, SpeechTurnState, TurnPolicy,
+    TurnPolicyConfig,
+};
+
+/// Redact secrets from an uncommitted preview transcript for UI display only.
+pub fn redact_preview_transcript(text: &str) -> String {
+    crate::privacy_shield::redact_secrets(text)
+}
+
+/// Redact secrets from a committed transcript and wrap it in an untrusted
+/// transcript provenance envelope before entering prompts or memory.
+pub fn wrap_committed_transcript(text: &str) -> crate::context::UntrustedText {
+    crate::context::UntrustedText::transcript_redacted(text)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +59,7 @@ pub enum VoiceDeviceState {
     },
 }
 
-const QUEUE_DEPTH: usize = 8;
+const QUEUE_DEPTH: usize = 32;
 const CAPTURE_SAMPLES: usize = 320;
 
 fn capture_stream(
@@ -119,6 +143,26 @@ pub trait AudioBackend: Send + Sync {
     fn is_playing(&self) -> bool;
     fn voice_device_state(&self) -> VoiceDeviceState {
         VoiceDeviceState::Healthy
+    }
+    /// Optional lock-free meter handle for 60 Hz UI waveform polling.
+    fn meter_handle(&self) -> Option<Arc<AudioMeter>> {
+        None
+    }
+    /// Current lock-free level snapshot (zeros if no meter is attached).
+    fn meter_snapshot(&self) -> AudioMeterSnapshot {
+        self.meter_handle()
+            .map_or_else(AudioMeterSnapshot::default, |meter| meter.snapshot())
+    }
+    /// Current capture endpoint diagnostics snapshot.
+    fn diagnostics(&self) -> AudioDiagnostics {
+        let state = self.voice_device_state();
+        match self.meter_handle() {
+            Some(meter) => meter.diagnostics(state),
+            None => AudioDiagnostics {
+                state,
+                ..Default::default()
+            },
+        }
     }
 }
 

@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
+#[rustfmt::skip]
 mod unix;
 #[cfg(windows)]
 mod windows;

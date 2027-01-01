@@ -1,9 +1,12 @@
 //! Retained HUD surface snapshot and capture exclusion state.
 //! Never affects `WDA_EXCLUDEFROMCAPTURE` or AI/MCP/review observations.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use tiny_skia::Pixmap;
@@ -61,6 +64,7 @@ struct State {
     snapshot: Option<Arc<HudSnapshot>>,
     full_mode: bool,
     aries_cursor: Option<AriesCursorSnapshot>,
+    last_cursor: Option<(AriesCursorSnapshot, Instant)>,
     highlight: Option<ActionHighlight>,
 }
 
@@ -69,6 +73,7 @@ static HUD: Mutex<State> = Mutex::new(State {
     snapshot: None,
     full_mode: false,
     aries_cursor: None,
+    last_cursor: None,
     highlight: None,
 });
 
@@ -85,9 +90,12 @@ pub fn cursor_motion_trails_enabled() -> bool {
     CURSOR_MOTION_TRAILS.load(Ordering::Acquire)
 }
 
-/// Set the cursor glide duration in milliseconds (0 = Instant, 60 = Fast, 120 = Smooth).
+/// Maximum allowed cursor glide duration in milliseconds.
+pub const MAX_CURSOR_GLIDE_MS: u64 = 150;
+
+/// Set the cursor glide duration in milliseconds (0 = Instant, 60 = Fast, 120 = Smooth, capped at 150).
 pub fn set_cursor_glide_ms(ms: u64) {
-    CURSOR_GLIDE_MS.store(ms.min(500), Ordering::Release);
+    CURSOR_GLIDE_MS.store(ms.min(MAX_CURSOR_GLIDE_MS), Ordering::Release);
 }
 
 /// Return the active cursor glide duration in milliseconds.
@@ -107,7 +115,29 @@ pub fn action_highlight() -> Option<ActionHighlight> {
 
 /// Publish or hide the Aries cursor drawn in the click-through overlay.
 pub fn set_aries_cursor(cursor: Option<AriesCursorSnapshot>) {
-    HUD.lock().unwrap().aries_cursor = cursor;
+    let mut hud = HUD.lock().unwrap();
+    if let Some(seen) = cursor.or(hud.aries_cursor) {
+        hud.last_cursor = Some((seen, Instant::now()));
+    }
+    hud.aries_cursor = cursor;
+}
+
+/// How long the drawn cursor stays on screen after an action hides it.
+const CURSOR_LINGER: Duration = Duration::from_millis(1500);
+
+/// Cursor to draw: the active one, or the last one for a short time after it
+/// was hidden, so quick actions stay visible and the next one can glide.
+pub fn aries_cursor_for_overlay() -> Option<AriesCursorSnapshot> {
+    let hud = HUD.lock().unwrap();
+    hud.aries_cursor.or_else(|| {
+        let (last, at) = hud.last_cursor?;
+        let age = at.elapsed();
+        (age < CURSOR_LINGER).then(|| AriesCursorSnapshot {
+            clicking: last.clicking && age < Duration::from_millis(100),
+            typing: false,
+            ..last
+        })
+    })
 }
 
 /// Return the active Aries cursor snapshot, if any.
@@ -152,4 +182,21 @@ pub fn clear() {
     let mut hud = HUD.lock().unwrap();
     hud.exclusion = None;
     hud.snapshot = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_glide_ms_is_clamped_to_150_ms() {
+        let prev = cursor_glide_ms();
+        set_cursor_glide_ms(500);
+        assert_eq!(cursor_glide_ms(), MAX_CURSOR_GLIDE_MS);
+        set_cursor_glide_ms(60);
+        assert_eq!(cursor_glide_ms(), 60);
+        set_cursor_glide_ms(0);
+        assert_eq!(cursor_glide_ms(), 0);
+        set_cursor_glide_ms(prev);
+    }
 }

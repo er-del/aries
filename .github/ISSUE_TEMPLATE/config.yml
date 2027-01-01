@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/er-del/aries/security/advisories/new
+    about: Do NOT open public issues for security vulnerabilities. Review SECURITY.md and report privately.
+  - name: Setup & Support Guide
+    url: https://github.com/er-del/aries/blob/master/SUPPORT.md
+    about: Troubleshooting, configuration help, and where to ask questions.
+  - name: Contributor Roadmap
+    url: https://github.com/er-del/aries/blob/master/docs/CONTRIBUTOR_ROADMAP.md
+    about: Browse Beginner, Intermediate, and Advanced tasks ready for contributors.

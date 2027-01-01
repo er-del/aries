@@ -399,9 +399,9 @@ fn models_registry_and_screenshot_disclosure_end_to_end() {
     assert!(reg.provider("nvidia_nim").is_some());
     assert!(reg.provider("ollama").is_some());
     assert!(reg.provider("lm_studio").is_some());
-    assert!(reg.provider("openai").is_some());
+    assert!(reg.provider("openai").is_none());
     assert!(reg.provider("anthropic").is_some());
-    assert!(reg.provider("deepseek").is_some());
+    assert!(reg.provider("deepseek").is_none());
 
     let dir = tempfile::tempdir().unwrap();
     let mut consent = ScreenshotConsent::load(dir.path().join("screenshot_consent.json"));

@@ -32,12 +32,10 @@ pub fn hosted_screenshots_allowed() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SetupStep {
     Welcome,
-    Provider,
-    ApiKey,
-    TestConnection,
-    DryRun,
-    ScreenshotConsent,
-    Hotkeys,
+    ConnectAi,
+    ProviderKeyModel,
+    Essentials,
+    Ready,
     Complete,
 }
 
@@ -122,11 +120,7 @@ impl SetupWizardController {
         self.progress.selected_provider = Some(id.into());
         self.selected_provider_is_local = is_local;
         self.connection_ok = false;
-        self.step = if is_local {
-            SetupStep::TestConnection
-        } else {
-            SetupStep::ApiKey
-        };
+        self.step = SetupStep::ProviderKeyModel;
     }
 
     pub fn skip(&mut self) {
@@ -142,7 +136,7 @@ impl SetupWizardController {
 
     pub fn set_screenshot_consent(&mut self, allow: bool) {
         self.progress.hosted_screenshot_consent = Some(allow);
-        self.step = SetupStep::Hotkeys;
+        self.step = SetupStep::Ready;
     }
 
     pub fn finish(&mut self) {
@@ -169,16 +163,16 @@ mod tests {
     fn setup_skip_and_resume_preserves_step_and_never_half_saves() {
         let mut s = SetupWizardController::default();
         s.pick_provider("gemini", false);
-        assert_eq!(s.step, SetupStep::ApiKey);
+        assert_eq!(s.step, SetupStep::ProviderKeyModel);
         s.skip();
-        assert_eq!(s.progress.skipped_at, Some(SetupStep::ApiKey));
+        assert_eq!(s.progress.skipped_at, Some(SetupStep::ProviderKeyModel));
         assert!(!s.progress.completed);
         s.resume();
-        assert_eq!(s.step, SetupStep::ApiKey);
+        assert_eq!(s.step, SetupStep::ProviderKeyModel);
 
         s.set_screenshot_consent(false);
         assert_eq!(s.progress.hosted_screenshot_consent, Some(false));
-        assert_eq!(s.step, SetupStep::Hotkeys);
+        assert_eq!(s.step, SetupStep::Ready);
         assert!(screenshot_decline_notice().contains("text-only"));
     }
 
@@ -220,13 +214,15 @@ mod tests {
         std::fs::create_dir_all(&out_dir).unwrap();
 
         for (slug, step, dark) in [
+            ("welcome_dark", 0, true),
+            ("connect_ai_dark", 1, true),
+            ("provider_key_model_dark", 2, true),
+            ("essentials_dark", 3, true),
+            ("ready_dark", 4, true),
             ("welcome_light", 0, false),
-            ("provider_light", 1, false),
-            ("dry_run_dark", 4, true),
-            ("consent_light", 5, false),
         ] {
-            let lw = 640u32;
-            let lh = 460u32;
+            let lw = 700u32;
+            let lh = 640u32;
             w.set_size(slint::PhysicalSize::new(lw, lh));
             w.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
                 scale_factor: 1.0,
@@ -234,8 +230,69 @@ mod tests {
             let ui = SetupWizardWindow::new().unwrap();
             ui.set_dark_mode(dark);
             ui.set_step_index(step);
+            ui.set_selected_provider_id("gemini".into());
             ui.set_selected_provider("Google Gemini".into());
-            ui.set_dry_run_action("Would click Notepad editor (0 inputs sent)".into());
+            ui.set_selected_model("gemini-3.5-flash-lite".into());
+            ui.set_selected_decider_name("Built-in Local (Offline)".into());
+            ui.set_providers(slint::ModelRc::new(slint::VecModel::from(vec![
+                crate::ui::SetupProviderRow {
+                    id: "gemini".into(),
+                    name: "Google Gemini".into(),
+                    default_model: "gemini-3.5-flash-lite".into(),
+                    is_local: false,
+                    recommended: true,
+                    free_tier: true,
+                    key_configured: false,
+                    detected: false,
+                    group: "recommended".into(),
+                    note: "Free tier available · Fast vision & planning".into(),
+                },
+                crate::ui::SetupProviderRow {
+                    id: "ollama".into(),
+                    name: "Ollama (local)".into(),
+                    default_model: "—".into(),
+                    is_local: true,
+                    recommended: false,
+                    free_tier: true,
+                    key_configured: false,
+                    detected: true,
+                    group: "local".into(),
+                    note: "Runs locally on this PC · Detected at 127.0.0.1:11434".into(),
+                },
+            ])));
+            ui.set_provider_models(slint::ModelRc::new(slint::VecModel::from(vec![
+                crate::ui::SetupModelRow {
+                    id: "gemini-3.5-flash-lite".into(),
+                    recommended: true,
+                    vision: true,
+                    free: true,
+                    note: "Measured default: fast & reliable".into(),
+                    selected: true,
+                },
+                crate::ui::SetupModelRow {
+                    id: "gemini-3.5-flash".into(),
+                    recommended: false,
+                    vision: true,
+                    free: true,
+                    note: "Stronger reasoning".into(),
+                    selected: false,
+                },
+            ])));
+            ui.set_decider_options(slint::ModelRc::new(slint::VecModel::from(vec![
+                crate::ui::SetupDeciderRow {
+                    id: "local".into(),
+                    name: "Built-in Local (Offline)".into(),
+                    badge: "Default".into(),
+                    selected: true,
+                },
+                crate::ui::SetupDeciderRow {
+                    id: "gemini_decision".into(),
+                    name: "Google Gemini Decision".into(),
+                    badge: "Free".into(),
+                    selected: false,
+                },
+            ])));
+            ui.set_dry_run_action("Would observe & plan for \"Notepad — Untitled\"".into());
             ui.set_dry_run_target("Notepad.exe — Untitled".into());
             ui.show().unwrap();
 

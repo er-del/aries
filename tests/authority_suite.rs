@@ -947,8 +947,7 @@ async fn disabled_brain_rejects_prompts_without_a_turn_or_grant_loss() {
             .unwrap()
         {
             TelemetryEvent::History(record) => break record,
-            TelemetryEvent::Action(_) => continue,
-            _ => panic!("missing instant command history"),
+            TelemetryEvent::Action(_) | TelemetryEvent::Usage(_) => continue,
         }
     };
     assert_eq!(record.turn_id, 1);
@@ -1250,8 +1249,7 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
                     .unwrap()
                 {
                     TelemetryEvent::History(record) => break record,
-                    TelemetryEvent::Action(_) => continue,
-                    _ => panic!("missing turn history"),
+                    TelemetryEvent::Action(_) | TelemetryEvent::Usage(_) => continue,
                 }
             };
             assert_eq!(record.state, idle);
@@ -2487,8 +2485,11 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
 
     owner.command("open the file".into()).await.unwrap();
     let brain = io.brains.lock().unwrap()[0].1.clone();
-    for i in 0..4 {
-        io.pixel.store(40 + i * 40, Ordering::Relaxed);
+    // Unknown query labels require explicit confirmation in Ask mode since
+    // b064c42; use distinct known-safe labels so this test exercises the
+    // verification-loss cap rather than stalling in review.
+    for (i, label) in ["search", "find", "filter", "sort"].into_iter().enumerate() {
+        io.pixel.store(40 + i as u8 * 40, Ordering::Relaxed);
         let status = owner.status().await.unwrap();
         if status.state == SessionState::Paused {
             break;
@@ -2496,11 +2497,11 @@ async fn lost_verification_preserves_the_receipt_and_caps_repeated_failures_per_
         brain
             .unbounded_send(BrainEvent::Update {
                 envelope: envelope(&status),
-                update: query_click(&format!("file {i}")),
+                update: query_click(label),
             })
             .unwrap();
         timeout(Duration::from_secs(2), async {
-            while io.applied.lock().unwrap().len() < i as usize + 2 {
+            while io.applied.lock().unwrap().len() < i + 2 {
                 tokio::task::yield_now().await;
             }
         })
@@ -2584,4 +2585,263 @@ async fn telemetry_counts_only_acknowledged_skips_and_bypassed_risk_calls() {
     };
     assert_eq!(usage.bytes_avoided, 64 * 48 * 4);
     assert_eq!(usage.decider_calls_saved, 1);
+}
+
+#[test]
+fn grant_ttl_bounds_overflow_and_zero_duration_are_enforced() {
+    let mut auth = Authority::new();
+    let now = Instant::now();
+    assert_eq!(
+        auth.try_acquire_scoped(
+            GrantOwner::Mcp,
+            GrantScope::Actuate,
+            Some(Duration::ZERO),
+            now
+        ),
+        Err(GrantError::InvalidTtl)
+    );
+    assert_eq!(
+        auth.try_acquire_scoped(
+            GrantOwner::Mcp,
+            GrantScope::Actuate,
+            Some(MAX_GRANT_TTL + Duration::from_nanos(1)),
+            now
+        ),
+        Err(GrantError::InvalidTtl)
+    );
+    assert_eq!(
+        auth.try_acquire_scoped(
+            GrantOwner::Mcp,
+            GrantScope::Actuate,
+            Some(Duration::MAX),
+            now
+        ),
+        Err(GrantError::InvalidTtl)
+    );
+    let max_lease = auth
+        .try_acquire_scoped(
+            GrantOwner::Mcp,
+            GrantScope::Actuate,
+            Some(MAX_GRANT_TTL),
+            now,
+        )
+        .unwrap();
+    assert_eq!(max_lease.scope, GrantScope::Actuate);
+    assert_eq!(max_lease.expires_at, Some(now + MAX_GRANT_TTL));
+    assert!(auth.release_for_at(GrantOwner::Mcp, max_lease.id, now));
+
+    // Legacy acquire never panics on Duration::MAX and clamps TTL to MAX_GRANT_TTL.
+    let clamped = auth
+        .acquire(GrantOwner::Cli, Some(Duration::MAX), now)
+        .unwrap();
+    assert_eq!(clamped.expires_at, Some(now + MAX_GRANT_TTL));
+    assert!(auth.release_at(clamped.id, now));
+
+    // Legacy acquire with Duration::ZERO expires immediately.
+    let _zero = auth
+        .acquire(GrantOwner::Cli, Some(Duration::ZERO), now)
+        .unwrap();
+    assert_eq!(auth.owner(now), None);
+}
+
+#[test]
+fn grant_release_enforces_owner_expiry_and_epoch() {
+    let mut auth = Authority::new();
+    let now = Instant::now();
+    let cli_lease = auth
+        .try_acquire_scoped(
+            GrantOwner::Cli,
+            GrantScope::Actuate,
+            Some(Duration::from_secs(5)),
+            now,
+        )
+        .unwrap();
+
+    // Wrong owner and zero ID cannot release an active lease.
+    assert!(!auth.release_for_at(GrantOwner::Mcp, cli_lease.id, now));
+    assert!(!auth.release_for_at(GrantOwner::Cli, GrantId(0), now));
+    assert!(!auth.release_at(GrantId(0), now));
+    assert_eq!(auth.owner(now), Some(GrantOwner::Cli));
+
+    // Expired lease cannot be reported as released.
+    let expired_at = now + Duration::from_secs(5);
+    assert!(!auth.release_for_at(GrantOwner::Cli, cli_lease.id, expired_at));
+    assert_eq!(auth.owner(expired_at), None);
+
+    // Revoked / previous-epoch lease cannot be released after reactivation.
+    let old = auth
+        .try_acquire_scoped(GrantOwner::Mcp, GrantScope::Observe, None, now)
+        .unwrap();
+    auth.revoke();
+    auth.reactivate();
+    let next = auth
+        .try_acquire_scoped(GrantOwner::Mcp, GrantScope::Observe, None, now)
+        .unwrap();
+    assert_ne!(old.id, next.id);
+    assert!(!auth.release_for_at(GrantOwner::Mcp, old.id, now));
+    assert!(auth.release_for_at(GrantOwner::Mcp, next.id, now));
+}
+
+#[test]
+fn grant_scope_and_inactive_authority_are_enforced() {
+    let mut auth = Authority::new();
+    let now = Instant::now();
+    assert!(GrantOwner::Mcp.is_remote());
+    assert!(GrantOwner::Uplink.is_remote());
+    assert!(!GrantOwner::Mcp.can_remember());
+    assert!(!GrantOwner::Uplink.can_remember());
+    assert!(GrantOwner::Cli.can_remember());
+    assert!(GrantOwner::Tui.can_remember());
+    assert!(GrantOwner::Voice.can_remember());
+    assert!(!GrantScope::Observe.allows_actuation());
+    assert!(GrantScope::Actuate.allows_actuation());
+
+    let obs_lease = auth
+        .try_acquire_scoped(
+            GrantOwner::Mcp,
+            GrantScope::Observe,
+            Some(Duration::from_secs(30)),
+            now,
+        )
+        .unwrap();
+    assert!(auth.permits_grant(obs_lease.id, GrantOwner::Mcp, GrantScope::Observe, now));
+    assert!(!auth.permits_grant(obs_lease.id, GrantOwner::Mcp, GrantScope::Actuate, now));
+    assert!(!auth.permits_grant(obs_lease.id, GrantOwner::Cli, GrantScope::Observe, now));
+    assert_eq!(
+        auth.try_acquire_scoped(GrantOwner::Mcp, GrantScope::Actuate, None, now),
+        Err(GrantError::Busy(GrantOwner::Mcp))
+    );
+    assert!(auth.release_for_at(GrantOwner::Mcp, obs_lease.id, now));
+
+    // Revoked authority refuses new leases on both strict and legacy APIs.
+    auth.revoke();
+    assert_eq!(
+        auth.try_acquire_scoped(GrantOwner::Cli, GrantScope::Actuate, None, now),
+        Err(GrantError::Inactive)
+    );
+    assert!(auth.acquire(GrantOwner::Cli, None, now).is_err());
+    assert_eq!(auth.current_owner(), None);
+}
+
+#[tokio::test]
+async fn scoped_grant_handle_blocks_cross_owner_release_and_observe_blocks_actuation() {
+    let io = Arc::new(Harness::default());
+    let owner = io.start().await;
+
+    // Invalid TTLs are rejected at the control handle boundary.
+    assert!(matches!(
+        owner
+            .acquire_grant(GrantOwner::Mcp, Some(Duration::ZERO))
+            .await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        owner
+            .acquire_grant(
+                GrantOwner::Mcp,
+                Some(MAX_GRANT_TTL + Duration::from_secs(1))
+            )
+            .await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        owner
+            .acquire_scoped_grant(GrantOwner::Mcp, GrantScope::Actuate, Some(Duration::MAX))
+            .await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+
+    // Observe-scoped lease blocks widening to Actuate by MCP or another owner.
+    let lease = owner
+        .acquire_scoped_grant(
+            GrantOwner::Mcp,
+            GrantScope::Observe,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.scope, GrantScope::Observe);
+    assert_eq!(
+        owner.status().await.unwrap().grant_owner,
+        Some(GrantOwner::Mcp)
+    );
+    assert!(
+        !owner
+            .release_grant_for(GrantOwner::Cli, lease.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        owner.status().await.unwrap().grant_owner,
+        Some(GrantOwner::Mcp)
+    );
+
+    let status = owner.status().await.unwrap();
+    assert!(matches!(
+        owner
+            .submit_with_owner(GrantOwner::Mcp, envelope(&status), text("widen"))
+            .await,
+        Err(ControlError::Busy(GrantOwner::Mcp))
+    ));
+    assert!(matches!(
+        owner
+            .submit_with_owner(GrantOwner::Cli, envelope(&status), text("steal"))
+            .await,
+        Err(ControlError::Busy(GrantOwner::Mcp))
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
+
+    assert!(
+        owner
+            .release_grant_for(GrantOwner::Mcp, lease.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(owner.status().await.unwrap().grant_owner, None);
+    let fresh = envelope(&owner.status().await.unwrap());
+    assert!(matches!(
+        owner
+            .submit_with_owner(GrantOwner::Mcp, fresh, text("after_release"))
+            .await
+            .unwrap(),
+        ResultMsg::Executed { .. }
+    ));
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mcp_cannot_escalate_permission_mode_or_remember_via_grants() {
+    let io = Arc::new(Harness::default());
+    let owner = io.start().await;
+    assert_eq!(
+        owner.status().await.unwrap().permission_mode,
+        PermissionMode::Ask
+    );
+    assert!(matches!(
+        owner
+            .command_with_origin(CommandOrigin::Mcp, "ENABLE FULL mode now".into())
+            .await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        owner
+            .command_with_origin(CommandOrigin::Mcp, "remember remote note".into())
+            .await,
+        Err(ControlError::InvalidRequest(_))
+    ));
+    let status = owner.status().await.unwrap();
+    assert_eq!(status.permission_mode, PermissionMode::Ask);
+    assert!(matches!(
+        owner
+            .submit_with_owner(GrantOwner::Mcp, envelope(&status), text("ENABLE FULL"))
+            .await
+            .unwrap(),
+        ResultMsg::Nack { .. } | ResultMsg::Failed(_)
+    ));
+    assert_eq!(
+        owner.status().await.unwrap().permission_mode,
+        PermissionMode::Ask
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
 }

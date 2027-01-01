@@ -1002,3 +1002,64 @@ async fn smart_turn_extends_only_below_threshold_and_falls_back_on_failure() {
         );
     }
 }
+
+#[tokio::test]
+async fn turn_policy_barge_in_flushes_mock_audio_and_rejects_speculative_speech() {
+    use aries::audio::{
+        AudioBackend, MockAudio, SpeechTurnAction, SpeechTurnEvent, SpeechTurnState, TurnPolicy,
+        wrap_committed_transcript,
+    };
+    use aries::context::UntrustedSource;
+
+    let audio = MockAudio::new();
+    audio.play_24k(vec![100, -100, 50]).await.unwrap();
+    assert!(audio.is_playing());
+
+    let mut policy = TurnPolicy::default();
+    policy.apply(SpeechTurnEvent::PlaybackStarted);
+
+    // User speaks during playback: barge-in flushes mock output and enters capture.
+    let actions = policy.apply(SpeechTurnEvent::SpeechStarted);
+    assert_eq!(policy.state(), SpeechTurnState::BargeIn);
+    if actions.contains(&SpeechTurnAction::FlushPlayback) {
+        audio.flush_playback().await.unwrap();
+    }
+    assert!(!audio.is_playing());
+    assert_eq!(audio.flush_count(), 1);
+
+    // Preview/partial speech never emits a committed utterance envelope.
+    let preview = policy.apply(SpeechTurnEvent::PreviewTranscript("stop and open".into()));
+    assert!(
+        preview
+            .iter()
+            .all(|action| !matches!(action, SpeechTurnAction::CommitUtterance(_)))
+    );
+
+    // Only a committed utterance emits an envelope tagged as UntrustedSource::Transcript.
+    let committed = policy.apply(SpeechTurnEvent::CommittedTranscript(
+        "open calculator".into(),
+    ));
+    let Some(SpeechTurnAction::CommitUtterance(item)) = committed
+        .iter()
+        .find(|action| matches!(action, SpeechTurnAction::CommitUtterance(_)))
+    else {
+        panic!("expected CommitUtterance, got {committed:?}");
+    };
+    assert_eq!(item.as_untrusted().source, UntrustedSource::Transcript);
+    assert_eq!(
+        item.as_untrusted(),
+        &wrap_committed_transcript("open calculator")
+    );
+
+    // Physical stop preempts even active listening.
+    policy.apply(SpeechTurnEvent::SpeechStarted);
+    let stop_actions = policy.apply(SpeechTurnEvent::PhysicalStop);
+    assert_eq!(policy.state(), SpeechTurnState::Stopped);
+    assert!(stop_actions.contains(&SpeechTurnAction::PhysicalStopPreempt));
+    assert!(
+        policy
+            .apply(SpeechTurnEvent::CommittedTranscript("late command".into()))
+            .is_empty()
+    );
+}
+

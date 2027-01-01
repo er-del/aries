@@ -1,0 +1,88 @@
+name: Release Artifact Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Builds and packages a portable Windows x64 ZIP + SHA-256 checksums and
+  # uploads them as workflow artifacts for maintainer inspection.
+  # Does NOT automatically publish a public GitHub Release.
+  package-windows-x64:
+    name: Build & Package Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC, >= 1.89)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run deterministic verification tests
+        run: |
+          cargo test --lib --no-fail-fast
+          cargo test --no-fail-fast `
+            --test phase4_permissions_suite `
+            --test phase6_mcp_improvements `
+            --test phase6_split_text_repro `
+            --test config_v04_suite `
+            --test routing_suite
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package portable ZIP & SHA-256 checksums
+        shell: pwsh
+        run: .\scripts\package-release.ps1 -OutDir dist
+
+      - name: Verify archive contents (no secrets or build noise)
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = Get-ChildItem dist\Aries-*-windows-x64.zip | Select-Object -First 1
+          if (-not $zip) { throw "Release ZIP not found in dist/" }
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+          try {
+            $entries = $archive.Entries | ForEach-Object { $_.FullName }
+            $entries | Write-Host
+            foreach ($forbidden in @('.env', '.key', '.pem', '.log', '.pdb')) {
+              if ($entries | Where-Object { $_ -like "*$forbidden" }) {
+                throw "Forbidden file found in release archive matching *$forbidden"
+              }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+      - name: Upload release artifacts (manual review before publishing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: aries-windows-x64
+          path: |
+            dist/Aries-*-windows-x64.zip
+            dist/Aries-*-windows-x64.zip.sha256
+            dist/aries.exe.sha256
+          if-no-files-found: error
+          retention-days: 30

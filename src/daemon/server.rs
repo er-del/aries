@@ -410,6 +410,8 @@ impl DaemonServer {
                 available_skins,
                 last_trace,
                 settings: s.settings,
+                active_session_title: None,
+                sessions: Vec::new(),
                 watch: s.watch,
             }));
         }
@@ -672,7 +674,9 @@ impl DaemonServer {
                 crate::overlay::hud_snapshot::set_full_mode_indicator(false);
                 patch.mode = Some(crate::control::ExecutionMode::Standard);
             }
-            ResetSession => return self.request(IpcRequest::ResetSession).await,
+            ResetSession | NewSession | SwitchSession(_) => {
+                return self.request(IpcRequest::ResetSession).await;
+            }
             ReplayHistory {
                 session_id,
                 timestamp_ms,
@@ -842,10 +846,11 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
     ui_args.push("ui".into());
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(exe)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new(exe)
             .args(&ui_args)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

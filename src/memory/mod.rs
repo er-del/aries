@@ -7,11 +7,15 @@
 //! 4. Model fallback (reusing DeskDive's `Brain` providers) -> verify -> save for next time
 
 pub mod resolver;
+pub mod session_journal;
 pub mod store;
 
 pub use resolver::{
     BrainModelLookup, ExecOutcome, FourTierResolver, MemoryBackend, ModelLookup, ModelProposal,
-    ResolutionResult, WindowContext,
+    ResolutionResult, WindowContext, format_transcript_prompt,
+};
+pub use session_journal::{
+    JournalAction, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_RECENT_ITEMS, SessionJournal, TurnSource,
 };
 pub use store::{
     AnchorCorner, FORMAT_VERSION, MEMORY_FILENAME, MemoryEntry, MemoryError, PATCH_MAD_THRESHOLD,

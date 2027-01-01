@@ -12,16 +12,32 @@ slint::include_modules!();
 
 pub mod action_timer;
 pub mod app;
+pub mod app_notes;
+pub mod bubble_win32;
+pub mod bubbles;
 pub mod confirm;
 pub mod cursor_win32;
 pub mod executor;
+pub mod heard_line;
+pub mod heartbeat;
+pub mod ink;
 pub mod keys_vm;
+pub mod launch_at_login;
 pub mod main_vm;
+pub mod mark;
 pub mod memory_vm;
+pub mod model_picker;
+pub mod quota_vm;
 pub mod render;
+pub mod reply_card;
+pub mod schedule;
+pub mod sessions;
 pub mod setup;
 pub mod state;
+pub mod status_bar;
+pub mod stt_models;
 pub mod surface_win32;
+pub mod update_ui;
 
 /// Visual form of the floating Aries surface (`Orb -> Pill -> Panel`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,9 +70,10 @@ pub struct RecentRequestItem {
     pub zero_calls: bool,
 }
 
-/// Default configurable global hotkeys.
-pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Ctrl+Alt+Space";
-pub const DEFAULT_STOP_HOTKEY: &str = "Ctrl+Alt+S";
+/// Default configurable global hotkeys (all simple two-key combinations).
+pub const DEFAULT_COMMAND_BAR_HOTKEY: &str = "Alt+A";
+pub const DEFAULT_STOP_HOTKEY: &str = "Alt+S";
+pub const DEFAULT_MIC_HOTKEY: &str = "Alt+Space";
 
 /// Who attempted to fill or submit the command bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,8 +99,11 @@ pub fn is_own_hotkey_chord(chord: &str, command_bar_hotkey: &str, stop_hotkey: &
     }
     norm == normalize_chord(command_bar_hotkey)
         || norm == normalize_chord(stop_hotkey)
-        || norm == "ctrl+alt+s"
-        || norm == "ctrl+alt+space"
+        || norm == "a+alt"
+        || norm == "alt+s"
+        || norm == "alt+space"
+        || norm == "alt+ctrl+s"
+        || norm == "alt+ctrl+space"
 }
 
 fn normalize_chord(chord: &str) -> String {
@@ -122,6 +142,11 @@ pub struct CommandBarViewModel {
     pub dark_mode: bool,
     pub high_contrast: bool,
     pub reduce_motion: bool,
+    pub mic_state: state::MicState,
+    pub voice_level: f32,
+    pub wave_bands: [f32; 16],
+    pub heard_sure: String,
+    pub heard_unsure: String,
 }
 
 impl Default for CommandBarViewModel {
@@ -137,6 +162,11 @@ impl Default for CommandBarViewModel {
             dark_mode: false,
             high_contrast: false,
             reduce_motion: false,
+            mic_state: state::MicState::Off,
+            voice_level: 0.0,
+            wave_bands: [0.0; 16],
+            heard_sure: String::new(),
+            heard_unsure: String::new(),
         }
     }
 }
@@ -165,6 +195,22 @@ impl CommandBarViewModel {
         window.set_model_is_local(self.model_is_local);
         window.set_full_mode_active(self.full_mode_active);
         window.set_stop_hotkey(self.stop_hotkey.as_str().into());
+        window.set_mic_state(match self.mic_state {
+            state::MicState::Off => MicState::Off,
+            state::MicState::Listening => MicState::Listening,
+            state::MicState::Transcribing => MicState::Transcribing,
+            state::MicState::Thinking => MicState::Thinking,
+            state::MicState::Asking => MicState::Asking,
+            state::MicState::Speaking => MicState::Speaking,
+            state::MicState::Done => MicState::Done,
+            state::MicState::Error => MicState::Error,
+        });
+        window.set_voice_level(self.voice_level.clamp(0.0, 1.0));
+        window.set_wave_bands(slint::ModelRc::new(slint::VecModel::from(
+            self.wave_bands.to_vec(),
+        )));
+        window.set_heard_sure(self.heard_sure.as_str().into());
+        window.set_heard_unsure(self.heard_unsure.as_str().into());
     }
 }
 
@@ -185,6 +231,21 @@ mod tests {
 
     #[test]
     fn own_hotkey_detection_blocks_variants_and_reordering() {
+        assert!(is_own_hotkey_chord(
+            "Alt+A",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
+            "space+alt",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
+        assert!(is_own_hotkey_chord(
+            "s+alt",
+            DEFAULT_COMMAND_BAR_HOTKEY,
+            DEFAULT_STOP_HOTKEY
+        ));
         assert!(is_own_hotkey_chord(
             "Alt+Ctrl+Space",
             DEFAULT_COMMAND_BAR_HOTKEY,
@@ -209,8 +270,8 @@ mod tests {
 
     #[test]
     fn hotkey_conflict_message_is_plain_english() {
-        let msg = explain_hotkey_conflict("Ctrl+Alt+Space");
-        assert!(msg.contains("Ctrl+Alt+Space"));
+        let msg = explain_hotkey_conflict("Alt+A");
+        assert!(msg.contains("Alt+A"));
         assert!(msg.contains("Settings"));
     }
 

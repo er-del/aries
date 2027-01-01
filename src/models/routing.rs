@@ -163,7 +163,14 @@ impl ProfileConfig {
         }
         Some(match self.adapter.as_str() {
             "deepseek-chat" => "DEEPSEEK_API_KEY",
-            "gemini-live" | "gemini-http" => "GEMINI_API_KEY",
+            "gemini-live"
+            | "gemini-http"
+            | "gemini-decision"
+            | "gemini-decisions"
+            | "gemini-stt"
+            | "gemini-transcribe"
+            | "gemini-transcription" => "GEMINI_API_KEY",
+            "jev" | "typesafe" => "TYPESAFE_API_KEY",
             "qwen-omni-realtime" => "DASHSCOPE_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
             "cerebras" => "CEREBRAS_API_KEY",
@@ -202,7 +209,14 @@ impl ProfileConfig {
                 }
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
-                "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-http"
+                | "gemini-stt"
+                | "gemini-transcribe"
+                | "gemini-transcription" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-decision" | "gemini-decisions" => {
+                    Some("https://generativelanguage.googleapis.com/v1beta")
+                }
+                "jev" | "typesafe" => Some("https://api.typesafe.ai/v1"),
                 "openai-compat"
                 | "openai-responses"
                 | "openai-decisions"
@@ -314,6 +328,74 @@ pub async fn endpoint_reachable(url: &Url) -> bool {
         .await,
         Ok(Ok(_))
     )
+}
+
+fn speech_unreachable_error(endpoint: &str) -> ModelError {
+    if speech::is_loopback_endpoint(endpoint) {
+        ModelError::Unavailable(format!(
+            "Local speech server is not reachable at {endpoint}. Start a local speech-to-text server on that address, set ARIES_LOCAL_STT_URL to a running loopback server, or turn off 'Voice stays on this PC'."
+        ))
+    } else {
+        ModelError::Unavailable(format!(
+            "Speech endpoint is not reachable at {endpoint}. Check your network connection or choose another model."
+        ))
+    }
+}
+
+fn active_speech_endpoint(app: &crate::config::AppConfig) -> Result<Option<String>, ModelError> {
+    let plan = super::RoutePlan::resolve(app, &super::Catalog::builtin())?;
+    let SpeechPlan::Remote(route) = plan.speech else {
+        return Ok(None);
+    };
+    if route.protocol == WireProtocol::LocalSherpa {
+        return Ok(None);
+    }
+    Ok(Some(route.endpoint.0))
+}
+
+/// Check that the active speech route accepts TCP connections before speech is bound.
+/// Disabled/passthrough speech needs no check. Errors name the unreachable endpoint
+/// and the remedy without exposing credentials.
+pub async fn preflight_speech_endpoint(app: &crate::config::AppConfig) -> Result<(), ModelError> {
+    let Some(raw) = active_speech_endpoint(app)? else {
+        return Ok(());
+    };
+    let url = Url::parse(&raw)
+        .map_err(|_| ModelError::Config(format!("Invalid speech endpoint: {raw}")))?;
+    if endpoint_reachable(&url).await {
+        Ok(())
+    } else {
+        Err(speech_unreachable_error(&raw))
+    }
+}
+
+/// Fail fast for loopback speech endpoints when only a synchronous check is available.
+/// Hosted endpoints are checked by [`preflight_speech_endpoint`] before UI binding.
+pub fn preflight_local_speech_endpoint(app: &crate::config::AppConfig) -> Result<(), ModelError> {
+    let Some(raw) = active_speech_endpoint(app)? else {
+        return Ok(());
+    };
+    if !speech::is_loopback_endpoint(&raw) {
+        return Ok(());
+    }
+    let url = Url::parse(&raw)
+        .map_err(|_| ModelError::Config(format!("Invalid speech endpoint: {raw}")))?;
+    let addrs = url
+        .socket_addrs(|| {
+            Some(match url.scheme() {
+                "https" => 443,
+                _ => 80,
+            })
+        })
+        .map_err(|_| speech_unreachable_error(&raw))?;
+    let reachable = addrs
+        .iter()
+        .any(|addr| std::net::TcpStream::connect_timeout(addr, Duration::from_millis(500)).is_ok());
+    if reachable {
+        Ok(())
+    } else {
+        Err(speech_unreachable_error(&raw))
+    }
 }
 
 fn resolve_key(name: &str, profile: &ProfileConfig) -> Result<Option<SecretValue>, ModelError> {
@@ -538,6 +620,11 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
     )
 }
 
+/// Build an explicit no-model bundle with brain and speech disabled.
+pub fn disabled_models() -> Result<ModelBundle, ModelError> {
+    build_models(&RoutingConfig::default())
+}
+
 pub fn build_models_for_app(
     app: &crate::config::AppConfig,
     store: &dyn crate::config::CredentialsStore,
@@ -727,7 +814,14 @@ fn assemble_bundle(
     visual_verification: bool,
     blocks: bool,
 ) -> Result<ModelBundle, ModelError> {
-    let speech_profile = speech_route.for_role("openai-transcribe")?;
+    let speech_profile = if matches!(
+        speech_route.profile.adapter.as_str(),
+        "local-stt" | "sherpa-local" | "sherpa-onnx"
+    ) {
+        speech_route.for_role("local-stt")?
+    } else {
+        speech_route.for_role("openai-transcribe")?
+    };
     let brain_profile = brain_route.for_role("openai-compat")?;
     let motor_profile = motor_route.for_role("openai-grounding")?;
     let motor_mode = match motor_profile.adapter.as_str() {
@@ -806,6 +900,16 @@ fn assemble_bundle(
             motor_mode,
             blocks,
         )?,
+        Some(WireProtocol::ChatGptSiwc) => {
+            let model = brain_profile
+                .model_id()
+                .ok_or_else(|| ModelError::Config("ChatGPT SIWC requires a model".into()))?;
+            let base_url = brain_profile
+                .endpoint_url()
+                .unwrap_or(brain::siwc_responses::DEFAULT_API_BASE_URL)
+                .to_string();
+            Arc::new(brain::siwc_responses::SiwcBrain::production(base_url, model))
+        }
         _ if brain_profile.adapter == "disabled" => brain::build(&brain_profile, None)?,
         _ if billing
             .route()
@@ -854,6 +958,317 @@ fn assemble_bundle(
     })
 }
 
+/// A single configured [`Brain`] participating in deterministic failover.
+#[derive(Clone)]
+pub struct FailoverCandidate {
+    pub target: super::resilience::FailoverTarget,
+    pub brain: Arc<dyn Brain>,
+}
+
+struct ProbeGuard {
+    health: Arc<super::resilience::ProviderHealthTracker>,
+    provider: Option<String>,
+}
+
+impl ProbeGuard {
+    fn new(health: Arc<super::resilience::ProviderHealthTracker>, provider: String) -> Self {
+        Self {
+            health,
+            provider: Some(provider),
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.provider = None;
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(provider) = self.provider.take() {
+            self.health.release_probe(&provider);
+        }
+    }
+}
+
+/// Deterministic multi-provider [`Brain`] wrapper with explicit health/cooldown
+/// accounting, privacy boundary enforcement, redacted errors/logs, and strict
+/// no-replay protection after any desktop action step is emitted or reported.
+pub struct FailoverBrain {
+    candidates: Vec<FailoverCandidate>,
+    chain: super::resilience::FailoverChain,
+    health: Arc<super::resilience::ProviderHealthTracker>,
+}
+
+impl FailoverBrain {
+    pub fn new(
+        candidates: Vec<FailoverCandidate>,
+        health: Arc<super::resilience::ProviderHealthTracker>,
+        allow_local_to_cloud_failover: bool,
+    ) -> Result<Self, ModelError> {
+        if candidates.is_empty() {
+            return Err(ModelError::Config(
+                "FailoverBrain requires at least one candidate provider".into(),
+            ));
+        }
+        let targets = candidates.iter().map(|c| c.target.clone()).collect();
+        let chain = super::resilience::FailoverChain::new(targets)
+            .with_local_to_cloud_consent(allow_local_to_cloud_failover);
+        Ok(Self {
+            candidates,
+            chain,
+            health,
+        })
+    }
+
+    pub fn health(&self) -> Arc<super::resilience::ProviderHealthTracker> {
+        self.health.clone()
+    }
+}
+
+impl Brain for FailoverBrain {
+    fn check_memory_reload(&self) -> Result<(), ModelError> {
+        for cand in &self.candidates {
+            cand.brain.check_memory_reload()?;
+        }
+        Ok(())
+    }
+
+    fn supports_pointing(&self) -> bool {
+        self.candidates
+            .iter()
+            .any(|c| c.brain.supports_pointing())
+    }
+
+    fn turn_timeout(&self) -> Option<Duration> {
+        self.candidates
+            .first()
+            .and_then(|c| c.brain.turn_timeout())
+    }
+
+    fn retire_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        let brains: Vec<_> = self.candidates.iter().map(|c| c.brain.clone()).collect();
+        Box::pin(async move {
+            for brain in brains {
+                brain.retire_session(session_id).await;
+            }
+        })
+    }
+
+    fn usage(&self) -> brain::Usage {
+        let mut total = brain::Usage::default();
+        for cand in &self.candidates {
+            let u = cand.brain.usage();
+            total.input_tokens = total.input_tokens.saturating_add(u.input_tokens);
+            total.text_input_tokens = total.text_input_tokens.saturating_add(u.text_input_tokens);
+            total.image_input_tokens = total
+                .image_input_tokens
+                .saturating_add(u.image_input_tokens);
+            total.audio_input_tokens = total
+                .audio_input_tokens
+                .saturating_add(u.audio_input_tokens);
+            total.cached_input_tokens = total
+                .cached_input_tokens
+                .saturating_add(u.cached_input_tokens);
+            total.cached_text_input_tokens = total
+                .cached_text_input_tokens
+                .saturating_add(u.cached_text_input_tokens);
+            total.cached_image_input_tokens = total
+                .cached_image_input_tokens
+                .saturating_add(u.cached_image_input_tokens);
+            total.cached_audio_input_tokens = total
+                .cached_audio_input_tokens
+                .saturating_add(u.cached_audio_input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(u.output_tokens);
+            total.text_output_tokens = total
+                .text_output_tokens
+                .saturating_add(u.text_output_tokens);
+            total.audio_output_tokens = total
+                .audio_output_tokens
+                .saturating_add(u.audio_output_tokens);
+            total.retries = total.retries.saturating_add(u.retries);
+            total.images_sent = total.images_sent.saturating_add(u.images_sent);
+            total.frames_skipped = total.frames_skipped.saturating_add(u.frames_skipped);
+            total.rotations = total.rotations.saturating_add(u.rotations);
+        }
+        total
+    }
+
+    fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+        use super::resilience::{
+            ActionReplayGuard, classify_model_error, redact_error_summary, redact_model_error,
+        };
+        use futures::StreamExt;
+        use std::time::Instant as StdInstant;
+
+        let candidates = self.candidates.clone();
+        let chain = self.chain.clone();
+        let health = self.health.clone();
+
+        brain::transport::output(ctx.clone(), move |events| async move {
+            const MAX_BUFFERED_INPUTS: usize = 64;
+            let now = StdInstant::now();
+            let ordered = chain.eligible_targets_at(&health, now)?;
+            let mut order: Vec<FailoverCandidate> = ordered
+                .into_iter()
+                .filter_map(|t| candidates.iter().find(|c| c.target.name == t.name).cloned())
+                .collect();
+            if order.is_empty() {
+                return Err(ModelError::Unavailable(
+                    "All configured providers are currently in cooldown".into(),
+                ));
+            }
+
+            let replay_guard = ActionReplayGuard::new();
+            let mut buffered: Vec<BrainInput> = Vec::new();
+            let mut emitted_output = false;
+            let mut input_done = false;
+            let mut input = Box::pin(input);
+            let mut previous_target: Option<super::resilience::FailoverTarget> = None;
+            let mut last_err: Option<ModelError> = None;
+
+            for cand in order.drain(..) {
+                if ctx.cancellation_token.is_cancelled() {
+                    return Err(ModelError::Cancelled);
+                }
+                if let Some(prev) = &previous_target {
+                    chain.check_transition(prev, &cand.target)?;
+                }
+                let claim_now = StdInstant::now();
+                if !health.try_claim_at(&cand.target.name, claim_now) {
+                    continue;
+                }
+                let mut probe = ProbeGuard::new(health.clone(), cand.target.name.clone());
+
+                let (tx, rx) = tokio::sync::mpsc::channel::<BrainInput>(MAX_BUFFERED_INPUTS);
+                for item in &buffered {
+                    if tx.try_send(item.clone()).is_err() {
+                        break;
+                    }
+                }
+                let mut tx_opt = if input_done {
+                    drop(tx);
+                    None
+                } else {
+                    Some(tx)
+                };
+                let cand_input = futures::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|item| (item, rx))
+                })
+                .boxed();
+                let mut stream = cand.brain.open(ctx.clone(), cand_input);
+                let mut finished_turn = false;
+                let failed: ModelError;
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_item = input.next(), if tx_opt.is_some() => {
+                            match maybe_item {
+                                Some(item) => {
+                                    if matches!(item, BrainInput::ToolResult { .. }) {
+                                        replay_guard.mark_action_submitted();
+                                    }
+                                    if !replay_guard.has_submitted_action()
+                                        && !emitted_output
+                                        && buffered.len() < MAX_BUFFERED_INPUTS
+                                    {
+                                        buffered.push(item.clone());
+                                    }
+                                    if let Some(sender) = tx_opt.as_ref()
+                                        && sender.send(item).await.is_err()
+                                    {
+                                        tx_opt = None;
+                                    }
+                                }
+                                None => {
+                                    input_done = true;
+                                    tx_opt = None;
+                                }
+                            }
+                        }
+                        maybe_ev = stream.next() => {
+                            match maybe_ev {
+                                Some(Ok(ev)) => {
+                                    match &ev {
+                                        BrainEvent::Update { .. } => {
+                                            replay_guard.mark_action_submitted();
+                                            emitted_output = true;
+                                            buffered.clear();
+                                        }
+                                        BrainEvent::TextDelta(_) | BrainEvent::Audio(_) => {
+                                            emitted_output = true;
+                                        }
+                                        BrainEvent::Finished => {
+                                            finished_turn = true;
+                                            health.record_success_at(&cand.target.name, StdInstant::now());
+                                            probe.defuse();
+                                            buffered.clear();
+                                            emitted_output = false;
+                                        }
+                                        _ => {}
+                                    }
+                                    events.emit(ev).await?;
+                                }
+                                Some(Err(err)) => {
+                                    failed = redact_model_error(err);
+                                    break;
+                                }
+                                None => {
+                                    if finished_turn {
+                                        return Ok(());
+                                    }
+                                    health.record_success_at(&cand.target.name, StdInstant::now());
+                                    probe.defuse();
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let err = failed;
+                let kind = classify_model_error(&err);
+                if !matches!(err, ModelError::Cancelled) {
+                    let summary = redact_error_summary(&err.to_string());
+                    let snap = health.record_failure_at(
+                        &cand.target.name,
+                        kind,
+                        None,
+                        &summary,
+                        StdInstant::now(),
+                    );
+                    probe.defuse();
+                    tracing::warn!(
+                        target: "aries::models::failover",
+                        provider = %cand.target.name,
+                        failure_kind = ?kind,
+                        health_state = ?snap.state,
+                        cooldown_ms = snap.cooldown_remaining.map(|d| d.as_millis() as u64),
+                        error_summary = %summary,
+                        "brain_provider_failed"
+                    );
+                }
+                let can_retry = !ctx.cancellation_token.is_cancelled()
+                    && !replay_guard.has_submitted_action()
+                    && !emitted_output
+                    && kind.is_failover_eligible();
+                if !can_retry {
+                    return Err(err);
+                }
+                previous_target = Some(cand.target);
+                last_err = Some(err);
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                ModelError::Unavailable(
+                    "All configured providers are currently unavailable".into(),
+                )
+            }))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,5 +1279,51 @@ mod tests {
         selected.key = Some(SecretValue::new("hidden"));
         assert_eq!(selected.key(), Some("hidden"));
         assert_eq!(format!("{:?}", selected.key), "Some([REDACTED])");
+    }
+
+    fn speech_config(endpoint: &str) -> crate::config::AppConfig {
+        crate::config::AppConfig::from_toml_str(&format!(
+            r#"
+            version = 1
+            [routing]
+            speech = "local_stt"
+            [providers.local_stt]
+            kind = "openai-stt"
+            model = "whisper-1"
+            endpoint = "{endpoint}"
+            "#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn preflight_speech_endpoint_rejects_unreachable_loopback_and_accepts_listening_one() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = dead.local_addr().unwrap();
+        drop(dead);
+        let endpoint = format!("http://{addr}/v1");
+        let err = preflight_speech_endpoint(&speech_config(&endpoint))
+            .await
+            .unwrap_err();
+        let ModelError::Unavailable(msg) = err else {
+            panic!("expected Unavailable speech preflight error");
+        };
+        assert!(msg.contains(&endpoint), "{msg}");
+        assert!(msg.contains("ARIES_LOCAL_STT_URL"), "{msg}");
+        assert!(msg.contains("Voice stays on this PC"), "{msg}");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        preflight_speech_endpoint(&speech_config(&format!("http://{addr}/v1")))
+            .await
+            .unwrap();
+        accept.abort();
+
+        // Disabled speech needs no preflight.
+        let disabled = crate::config::AppConfig::from_toml_str("version = 1").unwrap();
+        preflight_speech_endpoint(&disabled).await.unwrap();
     }
 }

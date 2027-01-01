@@ -229,6 +229,11 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
     fn cancel(&self, _id: &str) -> Option<Value> {
         None
     }
+    /// A server-issued handle that reopens this conversation after a lost socket.
+    fn resume_handle(&self) -> Option<String> {
+        None
+    }
+    fn resume(&mut self, _handle: String) {}
 }
 
 struct Connection {
@@ -552,6 +557,12 @@ pub(in crate::models) fn instruction_parts(
     lines.push(
         "When browsing websites, if a benign cookie banner, consent prompt, or newsletter pop-up blocks the page, visually move the cursor and click its Dismiss/Close/Reject/Essential-only button (never accept downloads, payments, sign-ins, or deceptive ads) before continuing.".to_owned(),
     );
+    lines.push(
+        "Batch consecutive safe steps when the outcome is predictable (for example launch an app and type, or click a field and type) instead of waiting for another turn between them. Never batch risky, destructive, or password steps.".to_owned(),
+    );
+    lines.push(
+        "Plan -> act -> check -> replan: after any action, check the result on screen before continuing. If a step returns applied_unverified (such as open_url) or fails, do not blindly repeat the identical action — check the screen, replan with a different approach, or ask one short clarifying question.".to_owned(),
+    );
     for (kind, text) in prefix.anchors.entries() {
         lines.push(format!("{kind:?}: {text}"));
     }
@@ -640,13 +651,17 @@ impl Live {
         brain: bool,
         prefix: &EpochSnapshot,
         retry: bool,
+        resume: Option<String>,
     ) -> Result<Connection, ModelError> {
         self.billing.reserve()?;
         let mut socket = self
             .transport
             .connect_metered("", retry, Some(&self.usage))
             .await?;
-        let wire = (self.wire)();
+        let mut wire = (self.wire)();
+        if let Some(handle) = resume {
+            wire.resume(handle);
+        }
         let route = self.billing.route();
         let tools = brain.then(|| {
             if self.tools == Some(false) || route.is_some_and(|r| !r.capabilities.structured_tools)
@@ -774,7 +789,7 @@ impl Live {
                 prefix
             }
         };
-        let mut connection = self.connect(brain, &prefix, true).await?;
+        let mut connection = self.connect(brain, &prefix, true, None).await?;
         let mut session = self.session(&connection, SessionMemory::from_summary(&prefix.summary));
         if tracked {
             session.start(&destination, EpochId(1)).await?;
@@ -910,7 +925,7 @@ impl Live {
                     let new = {
                         let setup = tokio::time::timeout(
                             Duration::from_secs(8),
-                            self.connect(true, &replacement, false),
+                            self.connect(true, &replacement, false, None),
                         );
                         tokio::pin!(setup);
                         loop {
@@ -1050,6 +1065,23 @@ impl Live {
                 }
                 incoming = receive(&mut connection.socket) => {
                     let can_answer = open || session.visual.is_some() || !session.deferred_tools.is_empty();
+                    // A lost socket with a resume handle continues the same conversation.
+                    // Each handle is used once, so a dead server cannot cause a loop.
+                    if open
+                        && matches!(incoming, Ok(None) | Err(ModelError::Transport(_)))
+                        && let Some(handle) = connection.wire.resume_handle()
+                    {
+                        let mut next = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            self.connect(brain, &prefix, false, Some(handle)),
+                        )
+                        .await
+                        .map_err(|_| ModelError::DeadlineExceeded)??;
+                        next.after_screen = connection.after_screen.take();
+                        connection = next;
+                        session.resumed();
+                        continue;
+                    }
                     match session.handle_incoming(&ctx, &destination, &mut connection, incoming?, can_answer).await? {
                         None => return Ok(()),
                         Some(true) => ready_frame = None,
@@ -1205,6 +1237,8 @@ struct Session {
     seq: u64,
     pending: HashMap<String, (String, TurnAuthority)>,
     seen_calls: VecDeque<String>,
+    // Ids issued before a resume. A replay of one must not act twice.
+    replayed_calls: HashSet<String>,
     motor: MotorMode,
     turns_ended: u64,
     malformed_calls: usize,

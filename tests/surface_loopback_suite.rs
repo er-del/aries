@@ -401,6 +401,7 @@ fn assert_gap(events: &[aries::session_events::SessionEvent], after: u64) {
 
 async fn gate_04_takeover_with_gap_and_pause_bracket(path: Path) {
     let rig = Rig::native(path, app(ExecutionMode::Standard)).await;
+    rig.owner.set_interrupt_prefs(false, true).await.unwrap();
     let client = rig.register().await.client_scope;
     let cursor = overflow(&rig, client).await;
     let origin = rig.begin(client, 1).await;
@@ -1487,6 +1488,7 @@ async fn gate_17_mcp_confirmation_unavailable_contract(path: Path) {
 
 async fn gate_18_stalled_subscriber_isolation(path: Path) {
     let rig = Rig::native(path, app(ExecutionMode::Standard)).await;
+    rig.owner.set_interrupt_prefs(false, true).await.unwrap();
     let reader = rig.register().await.client_scope;
     let client = rig.register().await.client_scope;
     let cursor = overflow(&rig, reader).await;
@@ -2584,6 +2586,7 @@ async fn release_during_snapshot(
         Some(provider.clone()),
     )
     .await;
+    rig.owner.set_interrupt_prefs(false, true).await.unwrap();
     let client = rig.register().await.client_scope;
     rig.begin(client, 1).await;
     let view = rig.observe(client).await;

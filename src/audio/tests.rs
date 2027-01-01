@@ -324,3 +324,36 @@ fn native_playback_maps_each_24k_sample_to_two_48k_frames() {
     }
     assert_eq!(samples, [-1.0, -1.0, 0.0, 0.0, 0.75, 0.75]);
 }
+
+#[test]
+fn converter_ignores_zero_sample_rates_without_panicking() {
+    let mut zero_in = super::rate::Converter::new(0, 16_000);
+    let mut out = Vec::new();
+    zero_in.push(0.5, |s| out.push(s));
+    assert!(out.is_empty());
+    let mut zero_out = super::rate::Converter::new(48_000, 0);
+    zero_out.push(0.5, |s| out.push(s));
+    assert!(out.is_empty());
+}
+
+#[tokio::test]
+async fn mock_audio_updates_meter_and_diagnostics_on_capture() {
+    let audio = MockAudio::new();
+    let meter = audio.meter_handle().expect("mock meter handle");
+    assert!(!meter.snapshot().active);
+    let mut capture = audio.capture_16k();
+    audio.push_capture(vec![16_384; 320]).unwrap();
+    let _ = capture.next().await.unwrap().unwrap();
+    let snap = audio.meter_snapshot();
+    assert!(snap.active);
+    assert!(snap.rms > 0.45);
+    let diag = audio.diagnostics();
+    assert_eq!(diag.device_name.as_deref(), Some("MockAudio"));
+    assert_eq!(diag.sample_rate_hz, TAP_MIC_RATE_HZ);
+    assert_eq!(diag.channels, 1);
+    assert_eq!(diag.frames_captured, 1);
+    assert_eq!(diag.dropped_frames, 0);
+    drop(capture);
+    assert!(audio.push_capture(vec![100; 320]).is_err());
+    assert_eq!(audio.diagnostics().dropped_frames, 1);
+}

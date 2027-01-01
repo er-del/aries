@@ -517,6 +517,7 @@ async fn trusted_scroll_expires_with_the_displayed_review_and_never_moves_decisi
         presentation: HudPresentation::Trusted(TrustedPresentation::DesktopReview {
             prompt,
             preview: None,
+            ask_action: crate::control::AskAction::default(),
         }),
         ..Default::default()
     };

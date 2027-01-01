@@ -42,6 +42,8 @@ fn stream_rejected(message: &str) -> bool {
 pub(super) struct Transcriber {
     billing: Billing,
     local: bool,
+    gemini: bool,
+    endpoint: String,
     timeout_secs: Option<u64>,
     transport: Transport,
     model: String,
@@ -67,13 +69,145 @@ impl Transcriber {
         Ok(Self {
             billing,
             timeout_secs: profile.timeout_secs,
+            endpoint: endpoint.to_owned(),
             local: url::Url::parse(endpoint)
                 .ok()
                 .is_some_and(|url| super::loopback(&url)),
+            gemini: false,
             transport,
             streaming: Arc::new(AtomicBool::new(model != "whisper-1")),
             model,
         })
+    }
+
+    pub fn new_gemini(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+        billing: Billing,
+    ) -> Result<Self, ModelError> {
+        let base = profile.endpoint_url()?;
+        let model = profile
+            .model_id()
+            .unwrap_or_else(|| "gemini-3.5-flash-lite".into());
+        let url = crate::models::brain::gemini_http::endpoint(base, &model);
+        let transport = Transport::new(&url, key, "x-goog-api-key")?.with_http_headers(&billing);
+        if transport.websocket() {
+            return Err(ModelError::Config(
+                "Transcription requires an HTTP endpoint".into(),
+            ));
+        }
+        Ok(Self {
+            billing,
+            timeout_secs: profile.timeout_secs,
+            endpoint: base.to_owned(),
+            local: false,
+            gemini: true,
+            transport,
+            streaming: Arc::new(AtomicBool::new(false)),
+            model,
+        })
+    }
+
+    async fn transcribe_gemini(
+        &self,
+        ctx: &Ctx,
+        pcm: Pcm,
+        can_upload: impl Fn() -> bool,
+    ) -> Result<String, ModelError> {
+        use base64::Engine as _;
+        let wav = encode_wav(&pcm);
+        let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let language_hint = super::transcription_language(&self.billing)
+            .map(|l| format!(" Language hint: {l}."))
+            .unwrap_or_default();
+        let prompt = format!(
+            "Transcribe the speech verbatim. Return only the spoken words, with no quotes or extra commentary. If there is no clear speech, return an empty string.{language_hint}"
+        );
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "text": prompt },
+                    { "inlineData": { "mimeType": "audio/wav", "data": audio_b64 } }
+                ]
+            }]
+        });
+        let request = self.transport.post("").json(&body);
+        let admitted = AtomicBool::new(false);
+        let mut attempt = std::pin::pin!(BoundedWire::start(
+            ctx,
+            &self.billing,
+            self.timeout_secs,
+            Reports::Cumulative(None),
+            || {
+                admitted.store(true, Ordering::Relaxed);
+                request
+            },
+        ));
+        let mut records = std::future::poll_fn(|cx| {
+            if !admitted.load(Ordering::Relaxed) && !can_upload() {
+                return std::task::Poll::Ready(Err(ModelError::Cancelled));
+            }
+            attempt.as_mut().poll(cx).map_err(|e| e.error)
+        })
+        .await?;
+        let mut text = String::new();
+        while let Some(record) = records.next().await.map_err(|e| e.error)? {
+            if let Some(parts) = record
+                .pointer("/candidates/0/content/parts")
+                .and_then(serde_json::Value::as_array)
+            {
+                for part in parts {
+                    if part["thought"] != true
+                        && let Some(chunk) = part["text"].as_str()
+                    {
+                        text.push_str(chunk);
+                    }
+                }
+            }
+        }
+        let cleaned = text.trim().to_string();
+        super::log_voice_debug(
+            "stt_final",
+            &format!(
+                "gemini model={} chars={} text={:?}",
+                self.model,
+                cleaned.chars().count(),
+                cleaned
+            ),
+        );
+        Ok(cleaned)
+    }
+
+    fn local_server_unreachable(&self, error: &ModelError) -> ModelError {
+        let detail = match error {
+            ModelError::Io { os_error, message } if *os_error != 0 => {
+                format!("{message} (OS error {os_error})")
+            }
+            ModelError::Io { message, .. } => (*message).to_string(),
+            ModelError::Transport(message) => message.clone(),
+            other => other.to_string(),
+        };
+        ModelError::Unavailable(format!(
+            "Local speech server is not reachable at {}: {detail}. Start it, or turn off 'Voice stays on this PC'.",
+            self.endpoint
+        ))
+    }
+
+    fn map_local_send_error(&self, error: ModelError) -> ModelError {
+        if !self.local {
+            return error;
+        }
+        match &error {
+            ModelError::Io {
+                message: "HTTP request failed",
+                ..
+            } => self.local_server_unreachable(&error),
+            ModelError::Transport(message) if message == "HTTP request failed" => {
+                self.local_server_unreachable(&error)
+            }
+            _ => error,
+        }
     }
 
     async fn transcribe(
@@ -84,6 +218,9 @@ impl Transcriber {
         controlled: bool,
         can_upload: impl Fn() -> bool,
     ) -> Result<String, ModelError> {
+        if self.gemini {
+            return self.transcribe_gemini(ctx, pcm, can_upload).await;
+        }
         let try_stream = self.streaming.load(Ordering::Relaxed);
         let language = super::transcription_language(&self.billing);
         let send = async |stream| {
@@ -118,17 +255,19 @@ impl Transcriber {
             })
             .await
         };
-        let (mut records, retried_without_streaming) = match send(try_stream).await {
-            Ok(records) => (records, false),
-            Err(ModelError::Http {
-                status: 400 | 422 | 501,
-                ..
-            }) if try_stream => (send(false).await?, true),
-            Err(ModelError::Transport(ref msg)) if try_stream && stream_rejected(msg) => {
-                (send(false).await?, true)
-            }
-            Err(error) => return Err(error),
-        };
+        let map_error = |error| self.map_local_send_error(error);
+        let (mut records, retried_without_streaming) =
+            match send(try_stream).await.map_err(map_error) {
+                Ok(records) => (records, false),
+                Err(ModelError::Http {
+                    status: 400 | 422 | 501,
+                    ..
+                }) if try_stream => (send(false).await.map_err(map_error)?, true),
+                Err(ModelError::Transport(ref msg)) if try_stream && stream_rejected(msg) => {
+                    (send(false).await.map_err(map_error)?, true)
+                }
+                Err(error) => return Err(error),
+            };
         let mut text = String::new();
         let mut due = None;
         let mut dirty = false;
@@ -172,16 +311,28 @@ impl Transcriber {
                     }
                 }
                 Some("transcript.text.done") | None => {
-                    let final_text = record["text"].as_str().ok_or_else(invalid_response)?;
-                    if retried_without_streaming {
-                        self.streaming.store(false, Ordering::Relaxed);
+                    if let Some(final_text) = record["text"].as_str() {
+                        super::log_voice_debug(
+                            "stt_final",
+                            &format!(
+                                "local={} model={} chars={} text={:?}",
+                                self.local,
+                                self.model,
+                                final_text.chars().count(),
+                                final_text
+                            ),
+                        );
+                        if retried_without_streaming {
+                            self.streaming.store(false, Ordering::Relaxed);
+                        }
+                        if let Some(events) = previews
+                            && dirty
+                        {
+                            events.emit(SpeechEvent::Partial(preview(&text))).await?;
+                        }
+                        return Ok(final_text.into());
                     }
-                    if let Some(events) = previews
-                        && dirty
-                    {
-                        events.emit(SpeechEvent::Partial(preview(&text))).await?;
-                    }
-                    return Ok(final_text.into());
+                    return Err(invalid_response());
                 }
                 _ => {}
             }
@@ -376,6 +527,14 @@ fn segments(
                 }
                 voiced = pending;
                 gate.samples.extend(gate.pre_roll.drain(..));
+                super::log_voice_debug(
+                    "vad_onset",
+                    &format!(
+                        "rms={level:.1} floor={:.1} pre_roll_samples={}",
+                        gate.floor,
+                        gate.samples.len()
+                    ),
+                );
                 if voiced >= minimum {
                     emit(Segment::Start).await?;
                 }
@@ -582,6 +741,15 @@ impl Transcriber {
                             append_segment(&mut prefix, &done);
                         } else if !discard && !samples.is_empty() {
                             let show_preview = finish && prefix.is_empty();
+                            super::log_voice_debug(
+                                "stt_upload",
+                                &format!(
+                                    "local={} model={} samples={} finish={finish}",
+                                    client.local,
+                                    client.model,
+                                    samples.len()
+                                ),
+                            );
                             let upload = active
                                 .take()
                                 .unwrap_or_else(|| request(samples, show_preview, epoch));
@@ -593,13 +761,23 @@ impl Transcriber {
                                 Err(ModelError::DeadlineExceeded) if controlled => {
                                     // A missing segment invalidates the whole command.
                                     // Keep draining the same mic through its next pause.
+                                    super::log_voice_debug(
+                                        "stt_timeout",
+                                        "speech upload timed out; dropping incomplete utterance",
+                                    );
                                     tracing::warn!(
                                         "Speech upload timed out, dropping incomplete utterance"
                                     );
                                     prefix.clear();
                                     discard = true;
                                 }
-                                Err(error) => return Err(error),
+                                Err(error) => {
+                                    super::log_voice_debug(
+                                        "stt_error",
+                                        &format!("local={} model={} err={error}", client.local, client.model),
+                                    );
+                                    return Err(error);
+                                }
                             }
                         }
                         if finish {
@@ -644,7 +822,15 @@ fn multipart(
         .bytes(),
     );
 
+    bytes.extend(encode_wav(pcm));
+    bytes.extend(format!("\r\n--{boundary}--\r\n").bytes());
+    bytes
+}
+
+/// Encode 16 kHz mono signed 16-bit little-endian PCM into a RIFF/WAVE buffer.
+pub(super) fn encode_wav(pcm: &[i16]) -> Vec<u8> {
     let size = (pcm.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + size as usize);
     bytes.extend(b"RIFF");
     bytes.extend((36 + size).to_le_bytes());
     bytes.extend(b"WAVEfmt ");
@@ -658,13 +844,75 @@ fn multipart(
     bytes.extend(b"data");
     bytes.extend(size.to_le_bytes());
     bytes.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
-    bytes.extend(format!("\r\n--{boundary}--\r\n").bytes());
     bytes
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stream_rejected;
+    use super::*;
+
+    fn transcriber(endpoint: &str) -> Transcriber {
+        let profile = ProfileConfig {
+            adapter: "openai-stt".into(),
+            endpoint: Some(endpoint.into()),
+            model: Some("whisper-1".into()),
+            ..Default::default()
+        };
+        Transcriber::new(&profile, None, Billing::default()).unwrap()
+    }
+
+    #[test]
+    fn local_send_errors_keep_kind_and_name_the_unreachable_endpoint() {
+        let local = transcriber("http://127.0.0.1:8080/v1");
+        assert!(local.local);
+
+        let mapped = local.map_local_send_error(ModelError::Io {
+            os_error: 10061,
+            message: "HTTP request failed",
+        });
+        let ModelError::Unavailable(msg) = mapped else {
+            panic!("expected Unavailable local speech error");
+        };
+        assert!(
+            msg.contains("not reachable at http://127.0.0.1:8080/v1"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("10061") && msg.contains("HTTP request failed"),
+            "{msg}"
+        );
+        assert!(msg.contains("Voice stays on this PC"), "{msg}");
+
+        let transport =
+            local.map_local_send_error(ModelError::Transport("HTTP request failed".into()));
+        assert!(
+            matches!(transport, ModelError::Unavailable(ref m) if m.contains("not reachable")),
+            "{transport:?}"
+        );
+
+        // Specific failures keep their kind/message instead of becoming "unreachable".
+        let http =
+            local.map_local_send_error(ModelError::Transport("HTTP 400 (bad request)".into()));
+        assert!(
+            matches!(http, ModelError::Transport(ref m) if m == "HTTP 400 (bad request)"),
+            "{http:?}"
+        );
+        let denied = local.map_local_send_error(ModelError::Http {
+            status: 401,
+            message: "denied".into(),
+        });
+        assert!(matches!(denied, ModelError::Http { status: 401, .. }));
+
+        // Hosted endpoints pass send errors through untouched.
+        let remote = transcriber("https://api.openai.com/v1");
+        assert!(!remote.local);
+        let passthrough =
+            remote.map_local_send_error(ModelError::Transport("HTTP request failed".into()));
+        assert!(
+            matches!(passthrough, ModelError::Transport(ref m) if m == "HTTP request failed"),
+            "{passthrough:?}"
+        );
+    }
 
     #[test]
     fn retry_only_recognized_http_statuses_with_or_without_details() {

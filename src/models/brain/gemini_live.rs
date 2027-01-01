@@ -25,6 +25,19 @@ use crate::{
 const API_PATH: &str =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
+/// Speech cancels the running action before its meaning is known, so the model
+/// decides what happens to the task. It also holds the queue of later requests.
+const INTERRUPTION_RULES: &str = "When the user speaks while a task is unfinished, \
+the running action is cancelled and may have partly happened. Decide what they meant. \
+If they correct, change or cancel the task (for example \"wait, don't send to her\"), \
+follow that and never resume the old version. \
+If they ask for something unrelated, say briefly that it is queued, finish the current \
+task first, then do the new request. Keep queued requests in the order given. \
+If the speech is unclear or not meant for you, do not act on it and continue the task. \
+If you cannot tell a correction from a new request, or the task sends, deletes or buys \
+something and you are unsure the user wants it to continue, ask before acting. \
+Before continuing, check the current screen and never repeat a step that already happened.";
+
 pub(in crate::models) fn endpoint(base: &str) -> Result<Url, ModelError> {
     let mut url = super::transport::parse_endpoint(base)?;
     if !matches!(url.scheme(), "ws" | "wss") {
@@ -46,18 +59,42 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
     ))
 }
 
+/// Default Gemini Live automatic activity detection silence threshold.
+pub const DEFAULT_SILENCE_DURATION_MS: u64 = 600;
+
+/// Optional override env var passed by `aries ui` from user settings/profile.
+pub const SILENCE_DURATION_ENV: &str = "ARIES_SILENCE_DURATION_MS";
+
+/// Clamp end-of-speech silence tuning to a safe interactive window (100..=5000 ms).
+pub fn clamp_silence_duration_ms(ms: u64) -> u64 {
+    ms.clamp(100, 5_000)
+}
+
+fn configured_silence_duration_ms() -> u64 {
+    std::env::var(SILENCE_DURATION_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(clamp_silence_duration_ms)
+        .unwrap_or(DEFAULT_SILENCE_DURATION_MS)
+}
+
 #[derive(Clone)]
 struct GeminiLive {
     model: String,
     stable_prefix: bool,
     media_resolution: Option<&'static str>,
+    silence_duration_ms: u64,
+    /// Handle to resume with at setup, and the newest one the server issued.
+    resume: Option<String>,
+    handle: Option<String>,
 }
 
-/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
+/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`.
+/// Default to `MEDIA_RESOLUTION_HIGH` so small desktop controls, icons, and text stay sharp.
 fn media_resolution(detail: &str) -> Option<&'static str> {
     match detail {
         "low" => Some("MEDIA_RESOLUTION_LOW"),
-        "high" => Some("MEDIA_RESOLUTION_HIGH"),
+        "high" | "auto" | "original" | "" => Some("MEDIA_RESOLUTION_HIGH"),
         _ => None,
     }
 }
@@ -71,12 +108,32 @@ impl GeminiLive {
     ) -> Value {
         let mut setup = json!({
             "model":self.model, "generationConfig":self.generation_config(),
-            "inputAudioTranscription":{}, "outputAudioTranscription":{}
+            "inputAudioTranscription":{}, "outputAudioTranscription":{},
+            "realtimeInputConfig":{"automaticActivityDetection":{"silenceDurationMs":self.silence_duration_ms}},
+            "contextWindowCompression":{"slidingWindow":{}},
+            "sessionResumption":{}
         });
-        let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
+        if let Some(handle) = &self.resume {
+            setup["sessionResumption"]["handle"] = json!(handle);
+        }
+        let mut parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
             .into_iter()
             .map(|text| json!({"text":text}))
             .collect();
+        // Only a session that can act has a task to interrupt. Fold these rules
+        // into the first instruction part so the stable prefix stays one part
+        // and never shifts across rotations.
+        if tools.as_ref().is_some_and(|list| !list.is_empty()) {
+            let rules = format!(
+                "{INTERRUPTION_RULES}\nAim clicks carefully at the exact visual center of the target control using normalized [0,1] coordinates (x from left edge 0.0 to right edge 1.0, y from top edge 0.0 to bottom edge 1.0). Autonomous workflow: (1) start with the single most useful action immediately; (2) prefer OS keyboard shortcuts (Ctrl+L address bar, Ctrl+T new tab, Alt+Tab switch app, Ctrl+C/V, Tab, Enter) over hunting tiny icons; (3) after opening an app, loading a page, or opening a dialog, end the turn so you get a fresh screenshot before acting again; (4) verify from the fresh screenshot that the intended element reacted — if a click missed slightly or a step failed, shift coordinates or try a different route instead of repeating the same step; (5) dismiss harmless cookie/consent pop-ups cleanly; (6) finish with a brief plain summary only once the goal is visibly complete, or clearly state what is blocking you."
+            );
+            if let Some(first) = parts.first_mut() {
+                let base = first["text"].as_str().unwrap_or_default().to_owned();
+                first["text"] = json!(format!("{base}\n{rules}"));
+            } else {
+                parts.push(json!({"text": rules}));
+            }
+        }
         if !parts.is_empty() {
             setup["systemInstruction"] = json!({"parts":parts});
         }
@@ -123,6 +180,9 @@ impl Live {
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
             media_resolution: media_resolution(&vision.image_detail),
+            silence_duration_ms: configured_silence_duration_ms(),
+            resume: None,
+            handle: None,
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -171,6 +231,14 @@ impl InteractiveWire for GeminiLive {
         AudioPolicy::Continuous
     }
 
+    fn resume_handle(&self) -> Option<String> {
+        self.handle.clone()
+    }
+
+    fn resume(&mut self, handle: String) {
+        self.resume = Some(handle);
+    }
+
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
             Outbound::Text(text) => json!({"realtimeInput":{"text":text}}),
@@ -207,6 +275,11 @@ impl InteractiveWire for GeminiLive {
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
         let mut events = Vec::new();
+        if let Some(update) = value.get("sessionResumptionUpdate") {
+            self.handle = (update["resumable"] == true)
+                .then(|| update["newHandle"].as_str().map(str::to_owned))
+                .flatten();
+        }
         if value.get("goAway").is_some() {
             events.push(Event::Rotate);
         }
@@ -333,6 +406,9 @@ mod tests {
             model: "models/live".into(),
             stable_prefix: false,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
         };
         let prefix = EpochSnapshot {
             execution_mode: ExecutionMode::Guide,
@@ -351,6 +427,25 @@ mod tests {
         );
         assert!(speech.get("systemInstruction").is_none());
         assert!(brain.get("tools").is_none() && speech.get("tools").is_none());
+    }
+
+    #[test]
+    fn only_an_acting_session_gets_the_interruption_rules() {
+        let wire = GeminiLive {
+            model: "models/live".into(),
+            stable_prefix: false,
+            media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
+        };
+        let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
+        let acting = wire.request(&prefix, Some(vec![json!({"name":"click"})]), None);
+        assert!(acting.to_string().contains("never resume the old version"));
+        for tools in [None, Some(Vec::new())] {
+            let setup = wire.request(&prefix, tools, None);
+            assert!(!setup.to_string().contains("never resume the old version"));
+        }
     }
 
     #[test]
@@ -458,6 +553,9 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
         };
         let events = wire
             .decode(
@@ -489,6 +587,9 @@ mod tests {
             model: "models/gemini-live-1".into(),
             stable_prefix: true,
             media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
         };
         let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
         let instructions = |setup: &Value| {
@@ -524,11 +625,14 @@ mod tests {
     }
 
     #[test]
-    fn vision_detail_sets_media_resolution_only_when_low_or_high() {
+    fn vision_detail_defaults_to_high_and_honors_low() {
         let wire = |detail: &str| GeminiLive {
             model: "models/gemini-live-1".into(),
             stable_prefix: false,
             media_resolution: media_resolution(detail),
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
         };
         assert_eq!(
             wire("high").generation_config(),
@@ -541,9 +645,42 @@ mod tests {
         for detail in ["auto", "original"] {
             assert_eq!(
                 wire(detail).generation_config(),
-                json!({"responseModalities":["AUDIO"]}),
+                json!({"responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH"}),
                 "{detail}"
             );
         }
+    }
+
+    #[test]
+    fn silence_duration_defaults_to_600ms_and_is_configurable_and_clamped() {
+        assert_eq!(DEFAULT_SILENCE_DURATION_MS, 600);
+        assert_eq!(clamp_silence_duration_ms(50), 100);
+        assert_eq!(clamp_silence_duration_ms(850), 850);
+        assert_eq!(clamp_silence_duration_ms(9_999), 5_000);
+
+        let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
+        let default_wire = GeminiLive {
+            model: "models/gemini-live-1".into(),
+            stable_prefix: false,
+            media_resolution: None,
+            silence_duration_ms: DEFAULT_SILENCE_DURATION_MS,
+            resume: None,
+            handle: None,
+        };
+        assert_eq!(
+            default_wire.request(&prefix, None, None)["realtimeInputConfig"]
+                ["automaticActivityDetection"]["silenceDurationMs"],
+            600
+        );
+
+        let tuned_wire = GeminiLive {
+            silence_duration_ms: clamp_silence_duration_ms(900),
+            ..default_wire
+        };
+        assert_eq!(
+            tuned_wire.request(&prefix, None, None)["realtimeInputConfig"]
+                ["automaticActivityDetection"]["silenceDurationMs"],
+            900
+        );
     }
 }

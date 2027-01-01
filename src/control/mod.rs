@@ -9,7 +9,8 @@ use tokio::{
     time::Instant,
 };
 
-pub mod block;
+pub mod autonomy;
+mod block;
 mod canvas;
 pub mod claim;
 mod execution;
@@ -23,6 +24,7 @@ mod owner;
 pub mod permission;
 pub mod physical_gate;
 pub mod policy;
+pub mod turn_prep;
 pub mod validation;
 mod work;
 
@@ -41,14 +43,17 @@ pub use lineage::*;
 pub(crate) use owner::authority::EpochRef;
 pub use owner::{
     admission::AdmissionDecision,
-    authority::{Authority, ExecutionEpoch, GrantId, GrantLease, GrantOwner, ProposalOrigin},
+    authority::{
+        Authority, ExecutionEpoch, GrantError, GrantId, GrantLease, GrantOwner, GrantScope,
+        MAX_GRANT_TTL, ProposalOrigin,
+    },
     review::{ReviewApproval, ReviewOrigin},
     session::ProvisionalOrigin,
 };
 pub use policy::{PolicyDecision, PolicyReason};
 pub use permission::{
-    ActionSource, FULL_MODE_CONFIRM_PHRASE, FullModeToken, GateDecision, HardBlockReason,
-    PermissionMode, RiskCategory,
+    ActionSource, AskAction, FULL_MODE_CONFIRM_PHRASE, FullModeToken, GateDecision,
+    HardBlockReason, PermissionMode, RiskCategory,
 };
 pub use validation::ControlValidation;
 
@@ -906,7 +911,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             max_session_micro_usd: settings.max_session_micro_usd,
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
-            review_timeout: Duration::from_secs(10),
+            review_timeout: Duration::from_secs(30),
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
@@ -1019,6 +1024,7 @@ enum Control {
     SetMotionTrail(bool, Reply<()>),
     SetInterruptPrefs(bool, bool, Reply<()>),
     SetMuted(bool, Reply<()>),
+    ReplaceModels(Box<ModelBundle>, Reply<()>),
     ReloadMemory(Reply<()>),
     Stop(Reply<()>),
     Interrupt(Envelope, Update, Reply<Submission>),
@@ -1031,7 +1037,14 @@ enum Control {
         Option<std::time::Duration>,
         Reply<Result<GrantLease, GrantOwner>>,
     ),
+    AcquireScopedGrant(
+        GrantOwner,
+        GrantScope,
+        Option<std::time::Duration>,
+        Reply<Result<GrantLease, GrantError>>,
+    ),
     ReleaseGrant(GrantId, Option<Reply<()>>),
+    ReleaseGrantFor(GrantOwner, GrantId, Reply<bool>),
 }
 
 enum Request {
@@ -1065,7 +1078,7 @@ pub struct ControlRuntime {
 pub struct ControlHandle {
     #[allow(dead_code)]
     pub(crate) interrupt_on_external_input: bool,
-    brain_disabled: bool,
+    brain_disabled: Arc<std::sync::atomic::AtomicBool>,
     controls: mpsc::Sender<Control>,
     requests: mpsc::Sender<Request>,
     outcomes: broadcast::Sender<ReviewOutcome>,
@@ -1140,8 +1153,18 @@ impl ControlHandle {
         let inputs = desktop.events();
         let hud = overlay.events();
         let interrupt_on_external_input = config.interrupt_on_external_input;
-        let brain_disabled = crate::models::brain::is_disabled(&models.brain);
-        let mut owner = owner::Owner::new(config, desktop, overlay, audio, models, runtime);
+        let brain_disabled = Arc::new(std::sync::atomic::AtomicBool::new(
+            crate::models::brain::is_disabled(&models.brain),
+        ));
+        let mut owner = owner::Owner::new(
+            config,
+            desktop,
+            overlay,
+            audio,
+            models,
+            runtime,
+            brain_disabled.clone(),
+        );
         let outcomes = owner.outcomes.clone();
         owner.listen();
         owner.present().await?;
@@ -1318,8 +1341,29 @@ impl ControlHandle {
         ask(&self.controls, |tx| Control::AcquireGrant(owner, ttl, tx)).await
     }
 
+    pub async fn acquire_scoped_grant(
+        &self,
+        owner: GrantOwner,
+        scope: GrantScope,
+        ttl: Option<std::time::Duration>,
+    ) -> Result<Result<GrantLease, GrantError>, ControlError> {
+        ask(&self.controls, |tx| {
+            Control::AcquireScopedGrant(owner, scope, ttl, tx)
+        })
+        .await
+    }
+
     pub async fn release_grant(&self, id: GrantId) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::ReleaseGrant(id, Some(tx))).await
+    }
+
+    /// Releases the active grant only if `id` is live and belongs to `owner`.
+    pub async fn release_grant_for(
+        &self,
+        owner: GrantOwner,
+        id: GrantId,
+    ) -> Result<bool, ControlError> {
+        ask(&self.controls, |tx| Control::ReleaseGrantFor(owner, id, tx)).await
     }
 
     pub fn try_release_grant(&self, id: GrantId) {
@@ -1412,6 +1456,19 @@ impl ControlHandle {
 
     pub async fn set_muted(&self, muted: bool) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::SetMuted(muted, tx)).await
+    }
+
+    /// Atomically replace the active [`ModelBundle`] (or install a disabled bundle)
+    /// while safely cancelling/settling any in-flight turn, speech stream, or review.
+    pub async fn replace_models(&self, models: ModelBundle) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| {
+            Control::ReplaceModels(Box::new(models), tx)
+        })
+        .await
+    }
+
+    pub fn is_brain_disabled(&self) -> bool {
+        self.brain_disabled.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub async fn reload_memory(&self) -> Result<(), ControlError> {

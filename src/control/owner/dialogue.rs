@@ -2,7 +2,7 @@
 //! a local confirmer can receive the final outcome of a reviewed action.
 use futures::{FutureExt, stream};
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::Poll,
 };
 use tokio::sync::Notify;
@@ -662,7 +662,7 @@ impl ControlHandle {
     /// Preflight attached prompts before borrowing execution authority. The
     /// owner still checks origin, live focus and permissions for local commands.
     pub(crate) fn can_route_prompt(&self, origin: CommandOrigin, text: &str) -> bool {
-        !self.brain_disabled
+        !self.brain_disabled.load(Ordering::Acquire)
             || (origin.can_remember() && RememberIntent::parse(text).is_some())
             || (origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
             || instant::parse(text).is_some()
@@ -741,7 +741,7 @@ impl<'a> RememberIntent<'a> {
     }
 }
 
-fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
+pub(super) fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
     if !config.wake_enabled {
         return Some(text);
     }
@@ -771,6 +771,7 @@ pub(super) struct Microphone {
     stop: mpsc::Receiver<Result<SpeechEvent, ModelError>>,
     pub events: Output<SpeechEvent>,
     onset: SpeechOnset,
+    capture_error: Arc<AtomicBool>,
     _cancel: tokio_util::sync::DropGuard,
 }
 
@@ -800,6 +801,7 @@ impl Microphone {
 }
 
 mod turn;
+pub(super) use turn::ReplanGuard;
 
 /// Measure 10 ms windows across capture packets. Trigger after 100 ms of
 /// voiced speech, allowing up to 100 ms between syllables, and keep the

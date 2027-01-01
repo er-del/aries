@@ -20,6 +20,7 @@ pub mod motor;
 pub mod registry;
 pub mod resilience;
 pub mod routing;
+pub mod siwc_auth;
 pub mod speech;
 pub mod stream_exec;
 pub mod verify;
@@ -42,6 +43,11 @@ pub use decider::{
 pub use exchange::{
     ExchangeRef, FrameDelivery, FrameRecipient, FrameView, LifecycleAck, LifecycleCapabilities,
     LifecycleOperation, PendingVisualContinuation, ResponseBinding,
+};
+pub use resilience::{
+    ActionReplayGuard, FailoverChain, FailoverOutcome, FailureKind, HealthPolicy,
+    ProviderHealthSnapshot, ProviderHealthState, ProviderHealthTracker, classify_model_error,
+    redact_error_summary,
 };
 pub use voice_output::VoiceOutput;
 
