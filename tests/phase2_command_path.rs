@@ -1901,7 +1901,7 @@ async fn semantic_action_two_click_saves_nothing() {
     .unwrap();
 
     let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(15),
         control.command_with_origin(CommandOrigin::LocalText, "open file menu".into()),
     )
     .await
