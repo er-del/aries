@@ -90,7 +90,7 @@ flowchart TD
     Verify --> Log["Append Redacted ActionLogRecord"]
 ```
 
-- **Mode switching lock (in-memory only):** Aries **always starts in `Ask` mode**. Any stored permission-mode record in Windows Credential Manager is ignored and deleted. `FullModeToken` can only be issued from the local Aries UI after a one-time warning with physical-input attestation (or interactive TTY in CLI) and sets `Full` mode **in memory only** for the current process run. CLI flags, config files, screen text, models, and MCP cannot switch to Full mode.
+- **Mode switching lock (in-memory only):** Aries starts in `Ask` mode and ignores legacy permission-mode records. The local confirmation path can set `Full` mode in memory for the current process. CLI flags, config files, screen text, models, and MCP cannot restore Full mode.
 - **Scoped execution grants:** `GrantScope::{Observe, Actuate}` and `MAX_GRANT_TTL` (15 minutes) in `src/control/owner/authority.rs` scope lease ownership. `Observe` cannot authorize desktop actuation, and no grant scope can elevate permission mode to `Full`.
 - **The mandatory floor cannot be waived:** risky categories, unknown click labels, and protected or unknown focus always require review, and no model decider or MCP client can lower that.
 - **Approval binding:** Every Ask-mode approval binds `app`, `window_title`, `window_id`, `process_id`, `element_id`, and `payload_hash` (FNV-1a hash; no plaintext stored). Any change cancels approval.

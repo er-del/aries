@@ -79,6 +79,23 @@ Aries compiles `slint`, `tiny-skia`, `cosmic-text`, `tokio`, `reqwest`, and `rin
 
 Use `cargo check` and targeted `cargo test` runs during development; build `--release` for benchmarks, live desktop checks, and full verification. When `CARGO_TARGET_DIR` is redirected, run `& "$env:CARGO_TARGET_DIR\release\aries.exe"`.
 
+### Incremental validation
+
+From PowerShell 7, with Git, Cargo, rustc, rustfmt and Clippy installed:
+
+```powershell
+& .\scripts\validate.ps1
+& .\scripts\validate.ps1 -Check fmt,clippy
+& .\scripts\validate.ps1 -Check test,build -Force
+& .\scripts\validate.ps1 -SelfCheck
+```
+
+The default sequence is `fmt,clippy,test,build`. It checks formatting, runs Clippy with warnings denied, runs tests with `--no-fail-fast`, and builds the release binary. The script uses two Cargo jobs for Clippy, tests and build. On machines under memory pressure, use `-TestJobs 1` to serialize test compilation. It uses `rtk` for non-format checks when available and falls back to Cargo if the wrapper cannot be identified.
+
+Successful checks may be reused from `%LOCALAPPDATA%\Aries\validation-cache`. Output shows `REUSED (previous success; fingerprint matches)` for a reused result and `PASS (stored)` for a newly stored success. A failed check stops the sequence and later checks show `NOT RUN`; the script exits nonzero. A successful run may report `PASS (inputs changed or unknown; not stored)` when reuse is unsafe. Unknown ignored inputs can also disable caching.
+
+The cache records the Git revision and hashes relevant file contents, tool versions, selected environment values and Cargo configuration. Committing unchanged contents does not invalidate a result. Records are local hints. Use `-Force` to run checks again when external inputs may have changed. `-SelfCheck` exercises key construction in memory without running Cargo or writing cache records. CI runs its own checks; a cached result does not verify live desktop behavior.
+
 ---
 
 ## Running Aries

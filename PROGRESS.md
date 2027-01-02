@@ -1061,3 +1061,12 @@ Environment for every command: `CARGO_TARGET_DIR=D:\Lenovo\Documents\aries-clean
 - Full gate `cargo test --no-fail-fast -j 3` -> **exit 0**: 70 test targets, **2060 passed / 0 failed / 11 ignored** (log `C:\Users\Lenovo\AppData\Local\Temp\opencode\fulltest-final.log`).
 - `cargo build --release -j 3` -> **exit 0** (8m 29s; `D:\Lenovo\Documents\aries-clean-release-build\target\release\aries.exe`).
 - Nothing was committed; all sweep changes remain uncommitted on top of the dirty worktree at `b064c42`.
+
+## Open source maintenance — 2027-01-02
+
+- Corrected process-local permission mode, confirmation admission and cancellation, and voice configuration error propagation. Added regression coverage; native physical input binding and interactive Windows checks still require maintainer review.
+- Updated Windows CI, dependency auditing and caching, installer version handling, contributor documentation and the local validation cache. Automated screenshot encoding no longer writes files in the confirmation test.
+- Verified the proposed files in an isolated checkout at base `796862c3bc26907b1577443634def089dbd1f00b`. Input fingerprint: `4818c0969b378677b295e4b08e2de661461acaae939d4a92f9abebc57c36792a`.
+- PASS: `cargo fmt --all -- --check`; `cargo clippy --all-targets -j 2 -- -D warnings`; `cargo test --no-fail-fast -j 1` (2,053 passed, 11 ignored); `cargo build --release -j 2`. The validation wrapper used `rtk` for the last three commands. A repeat run REUSED all four results after matching fingerprints. The earlier two-job test run was interrupted under memory pressure and was not cached.
+- `cargo audit` passed after targeted lockfile updates, with transitive maintenance warnings remaining. No live desktop, provider, voice or capture checks were run.
+- Next: review the PR and complete manual Windows QA. Reference behavior was not copied; no reference code or assets were used.
