@@ -156,18 +156,9 @@ Default global hotkeys (`src/ui/mod.rs`, `src/ui/app.rs` `RegisterHotKey`, `src/
 
 ## Testing Guide
 
-### Current Verification Status (2026-12-31)
+### Current Verification Status
 
-- Phases 0–5 automated verification complete (direct `cargo.exe`, `-j 3`, `CARGO_TARGET_DIR=D:\Lenovo\Documents\aries-clean-release-build\target`, `rtk` bypassed).
-- **Phase 0 baseline** ([analysis/baseline-2026-12-30.md](analysis/baseline-2026-12-30.md)): `1,821 passed / 25 failed / 12 ignored` (40 targets, 1 quarantined hang: `decision_wire_suite::m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank`).
-- **Phase 5 verified results** (Step 11a combined with post-fix Step 13b after `src/privacy_shield.rs:246-249` fix):
-  - `cargo fmt --all -- --check`: exit `1` (`12.34s`, 126 files pre-existing backlog; `tests/fault_matrix_suite.rs` clean).
-  - `cargo clippy --all-targets -j 3 -- -D warnings`: exit `0` (`94.38s`, **0 warnings**).
-  - `cargo test --lib -j 3` (Step 13b): exit `0` (`115.54s`, **`852p / 0f / 5i`**).
-  - `cargo test --test fault_matrix_suite -j 3`: exit `0` (`13.42s`, **`11p / 0f / 0i`**); `ui_boundary_suite`: exit `0` (`22.82s`, **`10p / 0f / 0i`**); `injection_suite` (Step 13c): exit `0` (`82.65s`, **`12p / 0f / 0i`**); `compound_stress_suite`: exit `0` (`67.18s`, **`6p / 0f / 1i`**); `control_suite`: exit `101` (`48.52s`, **`208p / 2f / 0i`**).
-  - `cargo test --no-fail-fast -j 3` (Step 11a): exit `101` (`664.00s`, `1,942p / 17f / 12i`, 44 targets, 0 hangs); combined with Step 13b (`852p / 0f / 5i`): **`1,943 passed / 16 failed / 12 ignored`** (`0` lib failures, `0` hangs). Notable baseline wins: `surface_loopback_suite` `6f -> 0f`, `control_suite` `4f -> 2f`, `models_brain_suite` `3f -> 2f`. Remaining 16 failures are pre-existing baseline failures across 7 integration suites (`authority_suite` 2f, `brains_v04_suite` 2f, `control_suite` 2f, `decision_wire_suite` 1f + 1i quarantined hang, `issue1_gemini_suite` 6f, `models_brain_suite` 2f, `realtime_suite` 1f).
-  - `cargo build --release -j 3` (Step 13d): exit `0` (`735.67s`, `release\aries.exe` = **`40,942,592` bytes**).
-- Full per-suite breakdown and Manual/Gated checklist: [QA.md](QA.md).
+See [QA.md for the dated Windows CI results](QA.md#windows-ci-2027-01-02), including the tested commit, exact commands, and test totals. The [historical Phase 5 local run](QA.md#historical-phase-5-local-run-2026-12-31) records the earlier formatting backlog and failures. See [the manual checklist](QA.md#3-manual--gated-live-desktop--provider-checks) for checks that still need a live run.
 
 ### Automated / CI-Safe Tests (`FakeDesktop`)
 

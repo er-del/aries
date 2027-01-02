@@ -1,7 +1,7 @@
 # Aries — Feature Inventory & QA Report
 
 > [!IMPORTANT]
-> **Status (Phase 0–5 automated verification complete, 2026-12-31):** `clippy --all-targets -- -D warnings` passed (**0 warnings**), `cargo build --release` passed (`40,942,592` bytes), and combined Phase 5 test totals are **`1,943 passed / 16 failed / 12 ignored`** across 44 targets (**`0` lib failures, `0` hangs**; down from Phase 0 baseline `1,821 passed / 25 failed / 12 ignored` in [analysis/baseline-2026-12-30.md](analysis/baseline-2026-12-30.md)). All 16 remaining failures are pre-existing baseline integration-suite failures across 7 suites (plus 1 quarantined hang: `decision_wire_suite::m1_singleton_candidates_use_typed_score_and_resolved_target_skips_rerank`). Live desktop results from 2026-12-26 are archived in Section 4 below and are **historical only**.
+> **Automated status (2027-01-02):** The Windows CI run on master passed formatting, Clippy, tests, and the release build. See [the run and test totals](#windows-ci-2027-01-02). The [manual checklist](#3-manual--gated-live-desktop--provider-checks) still needs live verification.
 
 ---
 
@@ -16,9 +16,22 @@
 
 ## 2. Automated Verification (`FakeDesktop` — No Real Desktop Input)
 
-All suites below use `FakeDesktop` and local fixtures only (no API keys, no real mouse or keyboard input). Run with `$env:CARGO_TARGET_DIR` pointing at the shared build cache (see [DEVELOPMENT.md](DEVELOPMENT.md)).
+### Windows CI (2027-01-02)
 
-| Suite / Check | Exact Command | Exit | Wall (s) | Current Status |
+[Windows CI run 53282719135](https://github.com/er-del/aries/actions/runs/53282719135) passed on master at `f9e8f4d82dd93889d2e38b668354252c8171a9f1`. The run used headless Windows fixtures without provider credentials or real desktop input.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Formatting | `cargo fmt --all -- --check` | Passed |
+| Clippy | `cargo clippy --locked --all-targets -- -D warnings` | Passed |
+| Automated tests | `cargo test --locked --no-fail-fast` | 2,053 passed, 0 failed, 11 ignored |
+| Release build | `cargo build --locked --release` | Passed |
+
+### Historical Phase 5 local run (2026-12-31)
+
+This snapshot records the earlier local runs, including the formatting backlog and test failures that preceded the maintenance update.
+
+| Suite / Check | Exact Command | Exit | Wall (s) | Result in this run |
 | --- | --- | ---: | ---: | --- |
 | Format | `cargo fmt --all -- --check` | `1` | `12.34` | Pre-existing backlog across 126 files (`tests/fault_matrix_suite.rs` clean) |
 | Clippy (post-fix) | `cargo clippy --all-targets -j 3 -- -D warnings` | `0` | `94.38` | **PASS** — 0 warnings *(initial run: exit `0`, `112.68s`; rerun after fault-matrix fix: `5.81s`)* |
@@ -35,7 +48,7 @@ All suites below use `FakeDesktop` and local fixtures only (no API keys, no real
 
 ### Phase 5 vs. Phase 0 Baseline Comparison & Remaining 16 Failures
 
-- **Phase 0 baseline ([analysis/baseline-2026-12-30.md](analysis/baseline-2026-12-30.md)):** `1,821 passed / 25 failed / 12 ignored` (40 targets, 0 hangs after quarantining 1 test).
+- **Phase 0 baseline ([Phase 0 progress log](../PROGRESS.md#phase-0--rewritten-prompts--baseline-2026-12-30)):** `1,821 passed / 25 failed / 12 ignored` (40 targets, 0 hangs after quarantining 1 test).
 - **Phase 5 combined (Step 11a + Step 13b):** **`1,943 passed / 16 failed / 12 ignored`** (44 targets, `0` lib failures, `0` hangs).
   - Fixed vs. baseline: `surface_loopback_suite` (`6f -> 0f`), `control_suite` (`4f -> 2f`), `models_brain_suite` (`3f -> 2f`; `websocket_provider_close_code_is_reported_without_private_reason` now PASS).
   - Regression caught and fixed in Phase 5: `privacy_shield::tests::redacts_inline_kv_secrets_and_preserves_benign_prose` (`src/privacy_shield.rs:863`, fixed at `:246-249`).

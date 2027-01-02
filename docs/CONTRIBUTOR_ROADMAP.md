@@ -1,6 +1,6 @@
 # Contributor Roadmap
 
-Every item below corresponds to a real open gap, pending verification item, or documented follow-up in [PROGRESS.md](../PROGRESS.md), [docs/QA.md](QA.md), [docs/RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md), or the current source tree.
+See [QA.md](QA.md) for the dated CI results and pending live checks, [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for release verification, and [PROGRESS.md](../PROGRESS.md) for project history.
 
 > **Security notice:** Items marked **🔒 Security review required** touch permission gates, privacy redaction, credential handling, MCP confirmation, or input injection and require explicit maintainer review before merging.
 
@@ -40,12 +40,8 @@ Every item below corresponds to a real open gap, pending verification item, or d
 
 ## Intermediate
 
-### 5. Reconcile legacy takeover & double-Esc integration tests with Phase 5.4
-- **Description:** Update or triage the known legacy test failures documented in `PROGRESS.md` (*Known Failing / Hanging Tests*): tests expecting old auto-pause or double-Esc defaults in `issue1_gemini_suite`, `logging_suite`, `mcp_suite`, `reset_session_suite`, `safety_v04_suite`, and `surface_loopback_suite`, plus `authority_suite` (2 missing history assertions) and `control_suite::wake_filters_pcm_and_background_before_provisional_and_committed_commands`.
-- **Why it matters:** Returning the full `cargo test --no-fail-fast` suite to green lets CI run every `FakeDesktop` suite automatically instead of a subset.
-- **Relevant files:** `tests/issue1_gemini_suite.rs`, `tests/logging_suite.rs`, `tests/mcp_suite.rs`, `tests/reset_session_suite.rs`, `tests/safety_v04_suite.rs`, `tests/surface_loopback_suite.rs`, `tests/authority_suite.rs`, `tests/control_suite.rs`.
-- **Expected outcome:** Separate focused PRs aligning stale assertions with current Phase 5.4 single-Esc / opt-in pause behavior (or fixing real bugs discovered!).
-- **Difficulty:** Intermediate · **Dependencies:** None (runs on `FakeDesktop`) · **Testing:** Run the specific modified test suite(s) and paste exact pass/fail counts.
+### 5. Legacy takeover and double-Esc test status
+- The earlier failures were tracked in the [Phase 5 snapshot](QA.md#historical-phase-5-local-run-2026-12-31). The [2027-01-02 Windows CI run](QA.md#windows-ci-2027-01-02) passed the automated suite. Live hotkey and takeover behavior still needs verification through the [manual QA checklist](QA.md#3-manual--gated-live-desktop--provider-checks).
 
 ### 6. Wire redacted diagnostics export into Settings → About *(🔒 Security review required)*
 - **Description:** Connect the existing `src/diagnostics_export.rs` bundle builder to an **Export redacted diagnostics** button in Settings → About, writing a user-selected JSON file after confirming secret redaction.
@@ -61,30 +57,24 @@ Every item below corresponds to a real open gap, pending verification item, or d
 - **Expected outcome:** Crisp badge widths, consistent copy, visible `"Built with Slint"` notice, and updated screenshots.
 - **Difficulty:** Intermediate · **Dependencies:** None · **Testing:** `cargo test --lib -j 2 -- ui::` + before/after screenshots (light & dark).
 
-### 8. Clean up legacy `x11/` leftovers & `cargo fmt` baseline
-- **Description:** Audit uncompiled `src/desktop/x11/` files inherited from DeskDive and outdated Linux/macOS CLI doc comments (e.g., `"MacBook Pro"` notch note in `src/cli/mod.rs`), propose safe cleanup/gating, and establish a clean `cargo fmt --all` baseline once in-flight branches settle.
-- **Why it matters:** Reduces confusion for contributors browsing `src/` and unblocks strict `cargo fmt --all -- --check` in CI.
+### 8. Review legacy X11 sources
+- **Description:** Audit the uncompiled `src/desktop/x11/` files and stale platform references in the CLI. Windows CI already enforces `cargo fmt --all -- --check`.
 - **Relevant files:** `src/desktop/x11/`, `src/desktop/mod.rs`, `src/cli/mod.rs`.
-- **Expected outcome:** Maintainer-approved cleanup PR with zero regressions on Windows builds.
-- **Difficulty:** Intermediate · **Dependencies:** Coordinate timing with maintainer to avoid merge conflicts with active uncommitted branch work · **Testing:** `cargo check -j 2`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`.
+- **Testing:** `cargo check -j 2`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all -- --check`.
 
 ---
 
 ## Advanced
 
-### 9. Wire `ElementCache` & `verify_by_event` into live `WarmUiaClient` / `settle_repaint`
-- **Description:** Integrate the already unit-tested `ElementCache` and `verify_by_event` helpers into the live UI Automation worker structure-changed events and `settle_repaint` verification loop.
-- **Why it matters:** Cuts redundant UIA tree walks and speeds up post-action verification on complex Windows apps.
-- **Relevant files:** `src/desktop/semantic/cache.rs`, `src/desktop/semantic/uia.rs`, `src/memory/resolver.rs`.
-- **Expected outcome:** Measurable reduction in repeat UIA latency with safe cache invalidation on structure/window changes.
-- **Difficulty:** Advanced · **Dependencies:** Issue discussion on cache invalidation semantics · **Testing:** Unit tests + `phase2_command_path` + optional benchmark numbers in `BENCHMARKS.md`.
+### 9. Connect UI Automation events to post-action verification
+- **Landed:** [Revision-bound `ElementCache` lookups](../src/control/work.rs) are used when resolving semantic nodes and queries.
+- **Remaining:** Connect a live UI Automation event source to `verify_with_optional_event`. The current call in [`Work`](../src/control/work.rs) passes `None` and uses the existing verification path.
+- **Testing:** Cover event confirmation and fallback without a usable event.
 
-### 10. Inline `ReplanGuard` enforcement & dynamic `RoutingProfiles` switching
-- **Description:** Wire `ReplanGuard::check_before_action` / `note_screen_check` ahead of every tool dispatch inside `Owner` and connect `RoutingProfiles` (`planner_profile` / `fast_profile`) to dynamic per-turn model switching in the live session runner.
-- **Why it matters:** Prevents blind repeated actions after unverified steps and saves tokens/latency by routing simple turns to fast models.
-- **Relevant files:** `src/control/owner.rs`, `src/control/autonomy.rs`, `src/models/registry.rs`, `src/interactive.rs`.
-- **Expected outcome:** Verified inline guard checks and measurable fast-vs-planner routing tests.
-- **Difficulty:** Advanced · **Dependencies:** Confirm interaction with existing `LoopTracker` in `src/control/owner.rs` · **Testing:** Unit & `FakeDesktop` `control_suite` / `routing_suite` tests.
+### 10. Use routing profiles for per-turn model selection
+- **Landed:** [`Owner`](../src/control/owner.rs) calls the replan guard before admitting guarded actions and records outcomes.
+- **Remaining:** Use the [`planner_profile` and `fast_profile` registry accessors](../src/models/registry.rs) for per-turn model selection in the live session runner.
+- **Testing:** Add targeted routing tests showing which profile each supported turn selects.
 
 ### 11. Expand permission-gate & `privacy_shield` regression suite *(🔒 Security review required)*
 - **Description:** Add adversarial `FakeDesktop` regression tests covering split-payload escalation attempts across `desktop_act`, `consult_host_agent`, and `run_command`; Unicode homoglyph/invisible-mark stripping; `privacy_shield` redaction edge cases; and `confirm_pipe` fail-closed handling.
@@ -93,9 +83,7 @@ Every item below corresponds to a real open gap, pending verification item, or d
 - **Expected outcome:** New deterministic tests (plus any hardened edge cases approved by maintainer).
 - **Difficulty:** Advanced · **Dependencies:** None (never post exploitable live issues publicly — use `SECURITY.md` for real vulnerabilities) · **Testing:** `cargo test --test phase4_permissions_suite --test phase6_split_text_repro -j 2` and `cargo test --lib -j 2 -- privacy_shield::`.
 
-### 12. Wire live `bubble_win32.rs` overlay loop & `ValuePattern` background text entry
-- **Description:** Complete the native Win32 `WS_EX_NOACTIVATE` layered bubble overlay loop (with `cosmic-text` compositing) and wire unit-tested `background_set_value` (`ValuePattern`) into `Primitive::Text` with safe fallback to mouse/keyboard when unsupported.
-- **Why it matters:** Keeps user focus undisturbed during confirmations/status bubbles and lets Aries fill compatible fields cleanly in the background.
-- **Relevant files:** `src/ui/bubble_win32.rs`, `src/ui/app.rs`, `src/desktop/win32/input.rs`, `src/desktop/semantic/uia.rs`.
-- **Expected outcome:** Focus-preserving bubbles and safe `ValuePattern` text entry with password-field refusal strictly preserved.
-- **Difficulty:** Advanced · **Dependencies:** Design discussion with maintainer on replacing modal `ConfirmPromptWindow` path (security review required!) · **Testing:** Unit tests + manual Windows 11 desktop verification across Notepad, Explorer, and Chrome.
+### 12. Wire the native bubble overlay into the live UI
+- **Landed:** [The text action path](../src/desktop/driver.rs) already attempts UI Automation `ValuePattern` entry through the Win32 backend.
+- **Remaining:** Connect the [bubble renderer](../src/ui/bubble_win32.rs) to a live non-activating Win32 overlay. Discuss the confirmation flow with the maintainer before changing it.
+- **Testing:** Run the automated UI tests and verify focus and confirmation behavior on a Windows desktop.

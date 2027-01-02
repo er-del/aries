@@ -1,5 +1,7 @@
 # Progress
 
+See [QA.md](docs/QA.md#windows-ci-2027-01-02) for the 2027-01-02 Windows CI results and [the contributor roadmap](docs/CONTRIBUTOR_ROADMAP.md) for remaining work.
+
 Older Phase 1 & Phase 2 detail lives in [docs/history.md](docs/history.md).
 
 > **Formatting note:** Only dates, timestamps, and commit hashes originally recorded in the project log are shown below; phases without a recorded date list their phase/commit tag as originally noted.
@@ -955,6 +957,8 @@ WM_CLOSE reopen note (Phase 5 Live QA): raw external ShowWindow after WM_CLOSE l
 
 ## Phase 5 — Fault-Matrix Proof, Docs Truth Pass & Dead-Path Cleanup (`2026-12-31`)
 
+This section records the 2026-12-31 local snapshot. See [the Windows CI results](docs/QA.md#windows-ci-2027-01-02) for the later automated run.
+
 ### Done (Tasks 5.1–5.4; `ui/*.slint` frozen; no git commit)
 - **Task 5.1 — Fault-matrix integration suite ([tests/fault_matrix_suite.rs](tests/fault_matrix_suite.rs)):**
   - Added deterministic `FakeDesktop`-only integration suite (`11p / 0f / 0i`, `rustfmt --edition 2024 --check` clean) covering gate refusals across risk categories and hard blocks (Ask & Full), stale observation/topology/foreground/bounds refusal, fresh-frame-after-physical-input refusal, hold release on cancel/error/timeout, UI boundary runtime enforcement, prompt/UIA/OCR/transcript/memory injection blocking, `LoopTracker`/`ReplanGuard` stop, `AppliedUnverified` no-retry, viewport/evicted observation binding, and Windows UIA Job Object cleanup. Explicitly notes deferred Phase 3 items (Win32 background-input restoration & clipboard-preserving paste) are out of scope.
@@ -1070,4 +1074,4 @@ Environment for every command: `CARGO_TARGET_DIR=D:\Lenovo\Documents\aries-clean
 - PASS: `cargo fmt --all -- --check`; `cargo clippy --all-targets -j 2 -- -D warnings`; `cargo test --no-fail-fast -j 1` (2,053 passed, 11 ignored); `cargo build --release -j 2`. The validation wrapper used `rtk` for the last three commands. A repeat run REUSED all four results after matching fingerprints. The earlier two-job test run was interrupted under memory pressure and was not cached.
 - `cargo audit` passed after targeted lockfile updates, with transitive maintenance warnings remaining. No live desktop, provider, voice or capture checks were run.
 - Next: review the PR and complete manual Windows QA. Reference behavior was not copied; no reference code or assets were used.
-- Follow-up for PR CI: GitHub stable Rust 1.101 flagged two pre-existing Clippy suggestions in `src/bench.rs` and `src/models/wire/turn.rs`; local Rust 1.100 did not. Applied the mechanical `then_some` and direct `Vec::as_chunks_mut` forms in an isolated worktree. PASS: fmt, Clippy (`rtk cargo clippy --all-targets -j 2 -- -D warnings`), full tests (`rtk cargo test --no-fail-fast -j 1`: 2,053 passed, 11 ignored). Follow-up fingerprint: `28a67a4bb49a685b75257c812972c9bb954fb73e0b16a95629399e6541b15c04`. The maintainer worktree's matching unstaged edits were left untouched. The newer GitHub toolchain rerun is still required.
+- Follow-up for PR CI: GitHub stable Rust 1.101 flagged two pre-existing Clippy suggestions in `src/bench.rs` and `src/models/wire/turn.rs`; local Rust 1.100 did not. Applied the mechanical `then_some` and direct `Vec::as_chunks_mut` forms in an isolated worktree. PASS: fmt, Clippy (`rtk cargo clippy --all-targets -j 2 -- -D warnings`), full tests (`rtk cargo test --no-fail-fast -j 1`: 2,053 passed, 11 ignored). Follow-up fingerprint: `28a67a4bb49a685b75257c812972c9bb954fb73e0b16a95629399e6541b15c04`. The maintainer worktree's matching unstaged edits were left untouched. The newer GitHub toolchain passed on master in [Windows CI run 53282719135](https://github.com/er-del/aries/actions/runs/53282719135) at `f9e8f4d82dd93889d2e38b668354252c8171a9f1`.
