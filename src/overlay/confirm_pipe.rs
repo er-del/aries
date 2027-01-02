@@ -31,9 +31,16 @@ pub const MCP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(any(windows, test))]
 const MAX_CONFIRM_LINE: usize = 64 * 1024;
 
-/// Maximum number of confirmation requests handled concurrently by the pipe server.
+/// Maximum number of pipe connections handled concurrently.
 #[cfg(windows)]
 const MAX_CONCURRENT_CONFIRMATIONS: usize = 16;
+
+/// The desktop adapter has one confirmation slot. Never replace an unresolved
+/// MCP presentation with another request.
+#[cfg(any(windows, test))]
+fn presentation_slot() -> tokio::sync::Semaphore {
+    tokio::sync::Semaphore::new(1)
+}
 
 /// Read a single UTF-8 line bounded to `max_bytes`. Returns `Ok(None)` on clean EOF.
 #[cfg(any(windows, test))]
@@ -314,6 +321,23 @@ impl ConfirmPipeReply {
     }
 }
 
+fn confirmation_event(
+    reply: &ConfirmPipeReply,
+    review_id: u64,
+    presentation_id: u64,
+) -> OverlayEvent {
+    if reply.is_verified_allow(review_id, presentation_id) {
+        OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id,
+            presentation_id,
+            verified_origin: true,
+        })
+    } else {
+        // CancelClicked carries a review ID, not a presentation ID.
+        OverlayEvent::CancelClicked(review_id)
+    }
+}
+
 /// Send one confirmation request to the local `aries ui` confirmation pipe.
 /// Returns a denied reply on any error, timeout, or missing app (fail-closed).
 #[cfg(windows)]
@@ -456,6 +480,7 @@ pub fn spawn_confirm_pipe_server_with_cancel<F>(
             rt.block_on(async move {
                 use tokio::io::AsyncWriteExt;
                 let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONFIRMATIONS));
+                let presentation = Arc::new(presentation_slot());
                 let mut first = true;
                 loop {
                     if cancel.is_cancelled() {
@@ -486,6 +511,7 @@ pub fn spawn_confirm_pipe_server_with_cancel<F>(
                     };
                     let handler = Arc::clone(&handler);
                     let cancel_task = cancel.clone();
+                    let presentation = Arc::clone(&presentation);
                     tokio::spawn(async move {
                         let _permit = permit;
                         let (read_half, mut write_half) = tokio::io::split(server);
@@ -502,25 +528,44 @@ pub fn spawn_confirm_pipe_server_with_cancel<F>(
                         };
                         let rid = req.review_id;
                         let pid = req.presentation_id;
+                        let Ok(_presentation) = presentation.try_acquire_owned() else {
+                            let reply =
+                                ConfirmPipeReply::deny(rid, pid, "Confirmation already active");
+                            if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+                                bytes.push(b'\n');
+                                let _ = write_half.write_all(&bytes).await;
+                                let _ = write_half.flush().await;
+                            }
+                            return;
+                        };
                         let wait = Duration::from_millis(req.timeout_ms.clamp(1_000, 60_000));
-                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let (tx, mut rx) = tokio::sync::oneshot::channel();
                         handler(req, tx);
-                        let reply = tokio::select! {
+                        let (reply, drain) = tokio::select! {
                             biased;
                             _ = cancel_task.cancelled() => {
-                                ConfirmPipeReply::deny(rid, pid, "Confirmation server shutting down")
+                                (ConfirmPipeReply::deny(rid, pid, "Confirmation server shutting down"), false)
                             }
-                            res = tokio::time::timeout(wait, rx) => match res {
-                                Ok(Ok(r)) if r.is_verified_allow(rid, pid) => r,
-                                Ok(Ok(r)) => ConfirmPipeReply::deny(rid, pid, r.reason),
-                                Ok(Err(_)) => ConfirmPipeReply::deny(rid, pid, "Confirmation closed"),
-                                Err(_) => ConfirmPipeReply::deny(rid, pid, "Confirmation timed out"),
+                            res = tokio::time::timeout(wait, &mut rx) => match res {
+                                Ok(Ok(r)) if r.is_verified_allow(rid, pid) => (r, false),
+                                Ok(Ok(r)) => (ConfirmPipeReply::deny(rid, pid, r.reason), false),
+                                Ok(Err(_)) => (ConfirmPipeReply::deny(rid, pid, "Confirmation closed"), false),
+                                Err(_) => (ConfirmPipeReply::deny(rid, pid, "Confirmation timed out"), true),
                             }
                         };
                         if let Ok(mut bytes) = serde_json::to_vec(&reply) {
                             bytes.push(b'\n');
                             let _ = write_half.write_all(&bytes).await;
                             let _ = write_half.flush().await;
+                        }
+                        // A timed out receiver does not remove the UI's sender.
+                        // Keep admission closed until that presentation is resolved
+                        // or dropped; a late reply can never authorize this request.
+                        if drain {
+                            tokio::select! {
+                                _ = cancel_task.cancelled() => {}
+                                _ = &mut rx => {}
+                            }
                         }
                     });
                 }
@@ -636,15 +681,7 @@ impl Overlay for McpConfirmOverlay {
             if !still_active {
                 return;
             }
-            let event = if reply.is_verified_allow(review_id, presentation_id) {
-                OverlayEvent::ConfirmClicked(ReviewActivation {
-                    review_id,
-                    presentation_id,
-                    verified_origin: true,
-                })
-            } else {
-                OverlayEvent::CancelClicked(presentation_id)
-            };
+            let event = confirmation_event(&reply, review_id, presentation_id);
             let _ = tx.send(Ok(event));
         });
         Box::pin(async { Ok(()) })
@@ -694,6 +731,116 @@ impl Overlay for McpConfirmOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_pipe_presentation_can_be_admitted_at_a_time() {
+        let slot = Arc::new(presentation_slot());
+        let permit = Arc::clone(&slot).try_acquire_owned().unwrap();
+        assert!(Arc::clone(&slot).try_acquire_owned().is_err());
+        drop(permit);
+        assert!(slot.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn denial_cancels_the_review_not_the_presentation() {
+        let reply = ConfirmPipeReply::deny(7, 42, "denied");
+        assert!(matches!(
+            confirmation_event(&reply, 7, 42),
+            OverlayEvent::CancelClicked(7)
+        ));
+    }
+
+    #[test]
+    fn mismatched_or_unverified_replies_cannot_confirm() {
+        let reply = ConfirmPipeReply {
+            review_id: 7,
+            presentation_id: 42,
+            allow: true,
+            verified_physical: true,
+            reason: "approved".into(),
+        };
+        assert!(matches!(
+            confirmation_event(&reply, 7, 43),
+            OverlayEvent::CancelClicked(7)
+        ));
+        let unverified = ConfirmPipeReply {
+            verified_physical: false,
+            ..reply
+        };
+        assert!(matches!(
+            confirmation_event(&unverified, 7, 42),
+            OverlayEvent::CancelClicked(7)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn overlapping_pipe_request_is_denied_without_replacing_first() {
+        let endpoint = PathBuf::from(format!(
+            r"\\.\pipe\aries-confirm-overlap-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        spawn_confirm_pipe_server_with_cancel(
+            endpoint.clone(),
+            cancel.clone(),
+            move |req, reply| {
+                let _ = tx.send((req, reply));
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !confirm_pipe_reachable(&endpoint) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let request = ConfirmPipeRequest {
+            review_id: 1,
+            presentation_id: 10,
+            client_name: "first".into(),
+            action_summary: "Review action".into(),
+            target_app: "App".into(),
+            target_window: "Window".into(),
+            category: "review".into(),
+            ask_action: AskAction::default(),
+            sensitive: false,
+            timeout_ms: 5_000,
+        };
+        let first_endpoint = endpoint.clone();
+        let first_request = request.clone();
+        let first = tokio::spawn(async move {
+            request_confirmation_at(first_endpoint, first_request, Duration::from_secs(5)).await
+        });
+        let (shown, reply) = tokio::time::timeout(Duration::from_secs(3), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shown.review_id, 1);
+        let second = request_confirmation_at(
+            endpoint,
+            ConfirmPipeRequest {
+                review_id: 2,
+                presentation_id: 20,
+                ..request
+            },
+            Duration::from_secs(3),
+        )
+        .await;
+        assert!(!second.allow);
+        assert_eq!(second.reason, "Confirmation already active");
+        assert!(requests.try_recv().is_err());
+        let _ = reply.send(ConfirmPipeReply {
+            review_id: 1,
+            presentation_id: 10,
+            allow: true,
+            verified_physical: true,
+            reason: "approved".into(),
+        });
+        assert!(first.await.unwrap().is_verified_allow(1, 10));
+        cancel.cancel();
+    }
 
     #[test]
     fn verified_allow_requires_matching_ids_and_physical_flag() {

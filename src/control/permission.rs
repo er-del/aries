@@ -11,9 +11,7 @@ use crate::desktop::{TextEntryEvidence, WindowIdentity};
 /// Exact typed confirmation required to enable Full mode locally.
 pub const FULL_MODE_CONFIRM_PHRASE: &str = "ENABLE FULL";
 
-/// Windows Credential Manager target used to persist local-only Full mode consent.
-/// Stored outside config files so editing `config.toml` or any file in
-/// `%LOCALAPPDATA%\Aries` cannot enable Full mode.
+/// Legacy Credential Manager target. Its contents are never used for authorization.
 pub const FULL_MODE_CRED_TARGET: &str = "aries/permission_mode";
 
 /// User-facing permission mode. Always defaults to [`PermissionMode::Ask`].
@@ -165,8 +163,8 @@ pub enum GateDecision {
 }
 
 /// Unforgeable proof that the permission gate authorized a mode switch to Full.
-/// Can only be constructed by [`authorize_full_from_typed_confirmation`] (or
-/// [`load_full_mode_token`] reading the local CredMan consent record).
+/// Constructed by the local confirmation paths and consumed by the in-process
+/// control host. It is never serialized or restored from storage.
 #[derive(Debug)]
 pub struct FullModeToken {
     _private: (),
@@ -283,50 +281,31 @@ fn discard_typeahead() -> Result<(), String> {
 static IN_MEMORY_FULL_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Ignore and delete any stored Full-mode value on startup, keeping permission
-/// mode strictly in memory and always starting in [`PermissionMode::Ask`].
+/// Reset the process-local mode to Ask. Legacy stored values are ignored.
 pub fn clear_stored_mode_on_startup() {
     IN_MEMORY_FULL_MODE.store(false, std::sync::atomic::Ordering::Release);
-    if std::env::var_os("ARIES_DISABLE_CREDMAN").is_none_or(|v| v != "1") {
-        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
-    }
 }
 
-/// Return the current permission mode. Checks in-memory state first, then
-/// falls back to the sealed local Windows Credential Manager record
-/// (`aries/permission_mode`) so user-confirmed Autopilot survives restarts.
-/// Config files, models, MCP, and screen text can never set this value.
+/// Return the process-local permission mode. A new process always starts in Ask;
+/// stored credentials, configuration and external text are never consulted.
 pub fn load_authorized_mode() -> PermissionMode {
     if IN_MEMORY_FULL_MODE.load(std::sync::atomic::Ordering::Acquire) {
-        return PermissionMode::Full;
+        PermissionMode::Full
+    } else {
+        PermissionMode::Ask
     }
-    if !crate::config::credman::credman_disabled()
-        && let Ok(Some(val)) = crate::config::credman::read_raw(FULL_MODE_CRED_TARGET)
-        && val.trim().eq_ignore_ascii_case("full")
-    {
-        IN_MEMORY_FULL_MODE.store(true, std::sync::atomic::Ordering::Release);
-        return PermissionMode::Full;
-    }
-    PermissionMode::Ask
 }
 
-/// Enable Full mode (Autopilot) in memory and persist the local-only consent in
-/// Windows Credential Manager (requires an unforgeable [`FullModeToken`]).
+/// Enable Full for this process only, using local consent from a [`FullModeToken`].
+/// The name and result type are retained for the existing UI call site.
 pub fn store_full_mode_consent(_token: &FullModeToken) -> Result<(), ModeSwitchError> {
-    if !crate::config::credman::credman_disabled() {
-        crate::config::credman::write_raw(FULL_MODE_CRED_TARGET, "full")
-            .map_err(|e| ModeSwitchError::StorageFailed(e.to_string()))?;
-    }
     IN_MEMORY_FULL_MODE.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
 }
 
-/// Return Aries to Ask mode in memory and delete any stored Full-mode record.
+/// Return the process-local mode to Ask. No stored value is read or written.
 pub fn store_ask_mode() -> Result<(), ModeSwitchError> {
     IN_MEMORY_FULL_MODE.store(false, std::sync::atomic::Ordering::Release);
-    if !crate::config::credman::credman_disabled() {
-        let _ = crate::config::credman::delete_raw(FULL_MODE_CRED_TARGET);
-    }
     Ok(())
 }
 
@@ -1424,16 +1403,26 @@ mod tests {
     use crate::desktop::MouseButton;
 
     #[test]
-    fn phase3_in_memory_full_mode_and_expanded_risk_rules() {
-        let _guard = std::env::var_os("ARIES_DISABLE_CREDMAN");
+    fn full_consent_is_process_local_and_reset_to_ask() {
         clear_stored_mode_on_startup();
         assert_eq!(load_authorized_mode(), PermissionMode::Ask);
-        let tok = FullModeToken { _private: () };
-        store_full_mode_consent(&tok).unwrap();
-        assert_eq!(load_authorized_mode(), PermissionMode::Full);
-        clear_stored_mode_on_startup();
+        assert!(authorize_full_mode_from_ui(false, true).is_err());
+        assert!(authorize_full_mode_from_ui(true, false).is_err());
         assert_eq!(load_authorized_mode(), PermissionMode::Ask);
 
+        let tok = authorize_full_mode_from_ui(true, true).unwrap();
+        store_full_mode_consent(&tok).unwrap();
+        assert_eq!(load_authorized_mode(), PermissionMode::Full);
+        store_ask_mode().unwrap();
+        assert_eq!(load_authorized_mode(), PermissionMode::Ask);
+
+        store_full_mode_consent(&tok).unwrap();
+        clear_stored_mode_on_startup();
+        assert_eq!(load_authorized_mode(), PermissionMode::Ask);
+    }
+
+    #[test]
+    fn phase3_in_memory_full_mode_and_expanded_risk_rules() {
         // Send/submit chord, Win+R Run dialog, unnamed/icon-only click, other languages
         let ctrl_enter = Update::Ready(Action::Key {
             chord: vec!["ctrl".into(), "enter".into()],

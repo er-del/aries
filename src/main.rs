@@ -1491,6 +1491,7 @@ async fn launch_ui_runtime(
             )
             .unwrap_or_else(|err| {
                 tracing::warn!(target: "aries::cli", error = %err, provider = pid, "ui_selection_config_invalid");
+                startup_voice_notice = Some(err.to_string());
                 let mut disabled = app.clone();
                 disabled.routing.brain = "disabled".into();
                 if !has_local_stt_route(&disabled) {
@@ -1505,9 +1506,9 @@ async fn launch_ui_runtime(
             ui_app.privacy = app.privacy.clone();
             if let Err(err) = aries::models::routing::preflight_speech_endpoint(&ui_app).await {
                 tracing::warn!(target: "aries::cli", error = %err, "ui_speech_preflight_failed");
-                startup_voice_notice = Some(err.to_string());
+                startup_voice_notice.get_or_insert_with(|| err.to_string());
                 ui_app.routing.speech = "disabled".into();
-            } else {
+            } else if startup_voice_notice.is_none() {
                 startup_voice_notice =
                     aries::ui::app::speech_route_notice(&ui_app, saved_prefs.voice_stays_local);
             }

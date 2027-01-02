@@ -1036,20 +1036,8 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Control::SetPermissionModeAsk(reply) => {
-                self.config.permission_mode = PermissionMode::Ask;
-                self.status.permission_mode = PermissionMode::Ask;
-                self.loop_tracker.reset_for_command();
-                self.replan_guard = Default::default();
-                crate::overlay::hud_snapshot::set_full_mode_indicator(false);
-                self.log_event(
-                    ActionSource::Operator,
-                    "permission_mode",
-                    "ask",
-                    crate::telemetry::ActionOutcome::ModeChanged,
-                    Some("Switched to Ask mode"),
-                );
-                self.refresh_local_panel();
-                let _ = reply.send(Ok(()));
+                let result = self.set_ask_mode().await;
+                let _ = reply.send(result);
             }
             Control::SetPermissionModeFull(_token, reply) => {
                 self.config.permission_mode = PermissionMode::Full;
@@ -1280,8 +1268,9 @@ impl Owner {
                 let _ = self.interrupt(Terminated).await;
             }
             SwitchToAsk => {
-                self.config.permission_mode = PermissionMode::Ask;
-                crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+                if let Err(error) = self.set_ask_mode().await {
+                    self.report_error(error);
+                }
             }
             ToggleMute => {
                 let next_muted = !self.muted;
@@ -1728,6 +1717,37 @@ impl Owner {
                 },
             ));
         }
+    }
+
+    async fn set_ask_mode(&mut self) -> Result<(), ControlError> {
+        let downgrade = self.config.permission_mode == PermissionMode::Full;
+        self.config.permission_mode = PermissionMode::Ask;
+        self.status.permission_mode = PermissionMode::Ask;
+        self.loop_tracker.reset_for_command();
+        self.replan_guard = Default::default();
+        crate::overlay::hud_snapshot::set_full_mode_indicator(false);
+
+        // Work captures the mode when it is created. Retire that work before
+        // acknowledging a downgrade so it cannot continue with Full authority.
+        let active = self.job.is_some()
+            || self.turn.is_some()
+            || self.pending.is_some()
+            || self.holding.is_some()
+            || self.remote.inflight.is_some();
+        let result = if downgrade && active {
+            self.pause_for(PauseCause::Operator).await
+        } else {
+            Ok(())
+        };
+        self.log_event(
+            ActionSource::Operator,
+            "permission_mode",
+            "ask",
+            crate::telemetry::ActionOutcome::ModeChanged,
+            Some("Switched to Ask mode"),
+        );
+        self.refresh_local_panel();
+        result
     }
 
     fn work(&self) -> Work {
