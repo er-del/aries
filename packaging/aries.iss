@@ -1,6 +1,13 @@
 ; Per-user Inno Setup installer for Aries (NO administrator rights required)
 #define MyAppName "Aries"
-#define MyAppVersion "0.1.0"
+#ifndef AriesExe
+  #define AriesExe AddBackslash(SourcePath) + "..\target\release\aries.exe"
+#endif
+; Read the version from the binary built by Cargo's build script.
+#define MyAppVersion GetVersionNumbersString(AriesExe)
+#if MyAppVersion == ""
+  #error Could not read Aries version from the release executable
+#endif
 #define MyAppPublisher "Aries Contributors"
 #define MyAppExeName "aries.exe"
 
@@ -21,7 +28,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Files]
-Source: "..\target\release\aries.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AriesExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion

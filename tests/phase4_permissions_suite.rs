@@ -94,6 +94,7 @@ struct TrackingDesktop {
     releases: Arc<Mutex<usize>>,
     entry: Arc<Mutex<TextEntryEvidence>>,
     apply_delay: Arc<Mutex<Duration>>,
+    apply_started: Arc<tokio::sync::Notify>,
 }
 
 impl TrackingDesktop {
@@ -103,6 +104,7 @@ impl TrackingDesktop {
             releases: Arc::new(Mutex::new(0)),
             entry: Arc::new(Mutex::new(TextEntryEvidence::Clear)),
             apply_delay: Arc::new(Mutex::new(Duration::ZERO)),
+            apply_started: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -193,7 +195,9 @@ impl DesktopBackend for TrackingDesktop {
     ) -> BoxFuture<'_, Result<aries::desktop::Receipt, aries::desktop::DesktopError>> {
         let delay = *self.apply_delay.lock().unwrap();
         let inner = self.inner.clone();
+        let started = self.apply_started.clone();
         Box::pin(async move {
+            started.notify_one();
             if !delay.is_zero() {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
@@ -539,6 +543,50 @@ async fn plain_enter_uses_ask_action_for_chat_and_search() {
         SessionState::Reviewing
     );
     handle.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn switching_to_ask_cancels_full_work_but_ask_to_ask_does_not() {
+    for full in [false, true] {
+        let (handle, inner, desktop, _overlay, _sink) = start_with_mode(full).await;
+        desktop.set_apply_delay(Duration::from_secs(60));
+        handle.observe(Default::default()).await.unwrap();
+        let env = env_for(&handle).await;
+        let worker = handle.clone();
+        let task = tokio::spawn(async move {
+            worker
+                .submit(env, Update::Ready(Action::Text("hello world".into())))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), desktop.apply_started.notified())
+            .await
+            .expect("action did not reach the fake desktop");
+        let before = handle.status().await.unwrap();
+        let releases = desktop.release_count();
+        tokio::time::timeout(Duration::from_secs(5), handle.set_permission_mode_ask())
+            .await
+            .expect("mode switch did not finish")
+            .unwrap();
+        let after = handle.status().await.unwrap();
+        assert_eq!(after.permission_mode, PermissionMode::Ask);
+        assert!(inner.recorded().is_empty());
+        if full {
+            assert_eq!(after.state, SessionState::Paused);
+            assert!(desktop.release_count() > releases);
+            let _ = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("cancelled submission did not settle")
+                .unwrap();
+        } else {
+            assert_eq!(after.generation_id, before.generation_id);
+            assert_eq!(after.state, before.state);
+            assert!(!task.is_finished());
+            handle.stop().await.unwrap();
+            let _ = task.await;
+            continue;
+        }
+        handle.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]

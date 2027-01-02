@@ -71,7 +71,7 @@ sequenceDiagram
 ## MCP Confirmation Pipe (Ask Mode)
 
 When `aries ui` is running, standalone `aries mcp` connects to its per-user named pipe (`\\.\pipe\aries-confirm-<sid>`):
-- Opens `ConfirmPromptWindow` showing `MCP: <client_name>` and the exact action (focus starts on **Deny**).
+- Opens the local confirmation surface with the action summary and risk. The client name is not currently displayed on the card.
 - **Only** a real physical click/keypress attested by `control::physical_gate` returns `allow: true, verified_physical: true`.
 - Timeout (30 s), Esc, Deny, synthetic input, or no running Aries app denies (fail-closed).
 

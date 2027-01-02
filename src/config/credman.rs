@@ -300,14 +300,6 @@ pub(crate) fn write_raw(target: &str, value: &str) -> Result<(), ModelError> {
     cred_write(target, value)
 }
 
-/// Delete a raw generic credential from Windows Credential Manager.
-pub(crate) fn delete_raw(target: &str) -> Result<(), ModelError> {
-    if credman_disabled() {
-        return Ok(());
-    }
-    cred_delete(target)
-}
-
 fn cred_delete(target: &str) -> Result<(), ModelError> {
     use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, GetLastError};
     use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};

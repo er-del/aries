@@ -361,7 +361,7 @@ mod tests {
                 },
             },
         };
-        use std::{cell::RefCell, path::PathBuf, rc::Rc};
+        use std::{cell::RefCell, io::Cursor, rc::Rc};
 
         thread_local! {
             static W: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
@@ -381,12 +381,6 @@ mod tests {
             *s.borrow_mut() = Some(w.clone());
             w
         });
-
-        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("docs")
-            .join("screenshots")
-            .join("confirm");
-        std::fs::create_dir_all(&out_dir).unwrap();
 
         for (name, dark, pw_refused) in [
             ("confirm_light", false, false),
@@ -431,9 +425,12 @@ mod tests {
             for p in pixels {
                 rgba.extend_from_slice(&[p.red, p.green, p.blue, 255]);
             }
-            let path = out_dir.join(format!("{name}.png"));
-            image::save_buffer(&path, &rgba, lw, lh, image::ColorType::Rgba8).unwrap();
-            assert!(path.exists());
+            let pixels = image::RgbaImage::from_raw(lw, lh, rgba).unwrap();
+            let mut png = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(pixels)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            assert!(!png.get_ref().is_empty(), "{name}");
         }
     }
 }

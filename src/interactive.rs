@@ -7,7 +7,7 @@ use aries::{
     host::{Host, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
     overlay::{
-        OverlayEvent, ReviewActivation,
+        OverlayEvent,
         bridge::{
             BridgeCommand, BridgeEvent, BridgeOverlay, emit_event, emit_task_done_once,
             is_pipe_broken, parse_command_line,
@@ -18,6 +18,11 @@ use aries::{
 use tokio::sync::mpsc;
 
 use super::Error;
+
+fn bridge_confirmation_event(review_id: u64) -> OverlayEvent {
+    // Serialized input cannot attest to a physical interaction.
+    OverlayEvent::CancelClicked(review_id)
+}
 
 // A pending Tokio stdin read can keep runtime shutdown waiting for Enter
 // after Stop or double-Escape. The console reader owns no session resources.
@@ -273,19 +278,9 @@ pub async fn run_with_bridge(
                     match cmd {
                         BridgeCommand::ConfirmResponse {
                             review_id,
-                            presentation_id,
-                            allow,
-                            verified_physical,
+                            ..
                         } => {
-                            if allow && verified_physical {
-                                b.push_event(OverlayEvent::ConfirmClicked(ReviewActivation {
-                                    review_id,
-                                    presentation_id,
-                                    verified_origin: true,
-                                }));
-                            } else {
-                                b.push_event(OverlayEvent::CancelClicked(presentation_id));
-                            }
+                            b.push_event(bridge_confirmation_event(review_id));
                         }
                         BridgeCommand::Stop => {
                             manually_paused = false;
@@ -369,27 +364,14 @@ pub async fn run_with_bridge(
                             });
                         }
                         BridgeCommand::SetExecutionMode { mode, full_mode } => {
-                            // Mode semantics:
-                            // - "guide" (Guided): drawing tools / on-screen markers only; no clicks/types/open/close.
-                            // - "dry-run" / "preview" / "background" (Preview): Standard + Ask (~80-90% safe actions without asking).
-                            // - "drive" / "autopilot" (Autopilot): Standard + Full (~95% without asking; critical blocks still enforced).
                             let exec_mode = match mode.as_str() {
                                 "guide" | "guided" => aries::control::ExecutionMode::Guide,
                                 _ => aries::control::ExecutionMode::Standard,
                             };
                             let _ = control.set_execution_mode(exec_mode).await;
-                            if full_mode && exec_mode == aries::control::ExecutionMode::Standard {
-                                if let Ok(token) =
-                                    aries::control::permission::authorize_full_mode_from_ui(
-                                        true, true,
-                                    )
-                                {
-                                    let _ = control.set_permission_mode_full(token).await;
-                                }
-                            } else {
-                                let _ = aries::control::permission::store_ask_mode();
-                                let _ = control.set_permission_mode_ask().await;
-                            }
+                            // The bridge cannot authorize Full mode from a JSON flag.
+                            let _ = full_mode;
+                            let _ = control.set_permission_mode_ask().await;
                         }
                         BridgeCommand::Quit => {
                             if !reply_buf.trim().is_empty() {
@@ -537,5 +519,18 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             }
         }
         show_attached(host).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_confirmation_cancels_the_presentation() {
+        assert!(matches!(
+            bridge_confirmation_event(42),
+            OverlayEvent::CancelClicked(42)
+        ));
     }
 }

@@ -809,6 +809,12 @@ pub struct UiVoiceBuild {
     pub speech_notice: Option<String>,
 }
 
+async fn preflight_voice_start(
+    config: Result<crate::config::AppConfig, crate::models::ModelError>,
+) -> Result<(), crate::models::ModelError> {
+    crate::models::routing::preflight_speech_endpoint(&config?).await
+}
+
 /// Bind a UI `(provider_id, model_id)` selection with local-first speech routing.
 /// Fails fast when a loopback local STT endpoint is not reachable.
 pub fn build_models_for_ui_selection_with_voice(
@@ -2673,6 +2679,8 @@ pub fn launch_desktop_ui(
         >,
     );
     struct PendingAction {
+        ticket: Arc<()>,
+        rendered: bool,
         command_text: String,
         target_hwnd: Option<isize>,
         target_title: String,
@@ -2682,6 +2690,50 @@ pub fn launch_desktop_ui(
         confirm_token: Option<crate::host::PhysicalConfirmToken>,
         mcp_reply: Option<McpReplySlot>,
         timer_attested: bool,
+    }
+    impl PendingAction {
+        fn admit(slot: &Mutex<Option<Self>>, pending: Self) -> Result<Arc<()>, Box<Self>> {
+            let mut slot = slot.lock().unwrap();
+            if slot.is_some() {
+                return Err(Box::new(pending));
+            }
+            let ticket = Arc::clone(&pending.ticket);
+            *slot = Some(pending);
+            Ok(ticket)
+        }
+
+        // Hold the slot while updating the surface so a different request cannot
+        // be admitted between the identity check and the update.
+        fn render(slot: &Mutex<Option<Self>>, ticket: &Arc<()>, draw: impl FnOnce() -> bool) {
+            let mut slot = slot.lock().unwrap();
+            if let Some(pending) = slot.as_mut()
+                && Arc::ptr_eq(&pending.ticket, ticket)
+            {
+                pending.rendered = draw();
+            }
+        }
+
+        fn if_idle(slot: &Mutex<Option<Self>>, update: impl FnOnce()) {
+            let slot = slot.lock().unwrap();
+            if slot.is_none() {
+                update();
+            }
+        }
+
+        fn reject(self, cancel: impl FnOnce(u64)) {
+            if let Some((rid, pid, tx)) = self.mcp_reply
+                && let Some(tx) = tx.lock().unwrap().take()
+            {
+                let _ = tx.send(crate::overlay::confirm_pipe::ConfirmPipeReply::deny(
+                    rid,
+                    pid,
+                    "Confirmation unavailable",
+                ));
+            }
+            if let Some((rid, _)) = self.overlay_review {
+                cancel(rid);
+            }
+        }
     }
     let active_confirm: Arc<Mutex<Option<PendingAction>>> = Arc::new(Mutex::new(None));
     #[cfg(windows)]
@@ -2717,7 +2769,9 @@ pub fn launch_desktop_ui(
                 );
                 let ask_action = req.ask_action;
                 let tx_slot = Arc::new(Mutex::new(Some(tx)));
-                *ac_mcp.lock().unwrap() = Some(PendingAction {
+                let pending = PendingAction {
+                    ticket: Arc::new(()),
+                    rendered: false,
                     command_text: String::new(),
                     target_hwnd: None,
                     target_title: req.target_window.clone(),
@@ -2727,7 +2781,14 @@ pub fn launch_desktop_ui(
                     confirm_token: None,
                     mcp_reply: Some((req.review_id, req.presentation_id, tx_slot)),
                     timer_attested: false,
-                });
+                };
+                let ticket = match PendingAction::admit(&ac_mcp, pending) {
+                    Ok(ticket) => ticket,
+                    Err(pending) => {
+                        pending.reject(|_| {});
+                        return;
+                    }
+                };
                 let (title, reason) = format_confirm_card(
                     &ctrl.action_summary,
                     ctrl.category.label(),
@@ -2737,24 +2798,30 @@ pub fn launch_desktop_ui(
                 let pw_refused = ctrl.password_refused;
                 let ss_c = ss_mcp.clone();
                 let conf_c = confirm_weak.clone();
+                let ac_c = ac_mcp.clone();
                 let timer_enabled =
                     matches!(ask_action, crate::control::AskAction::WaitTwoSeconds(_));
                 let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(c) = conf_c.upgrade() {
-                        c.set_action_timer_enabled(timer_enabled);
-                        if timer_enabled {
-                            c.set_action_timer_ms(2_000);
+                    PendingAction::render(&ac_c, &ticket, || {
+                        if let Some(c) = conf_c.upgrade() {
+                            c.set_action_timer_enabled(timer_enabled);
+                            if timer_enabled {
+                                c.set_action_timer_ms(2_000);
+                            }
                         }
-                    }
-                    if let Some(s) = ss_c.lock().unwrap().as_ref() {
-                        s.set_confirm(Some(SurfaceConfirm {
-                            title,
-                            reason,
-                            password_refused: pw_refused,
-                            remaining_seconds: rem,
-                        }));
-                        s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
-                    }
+                        if let Some(s) = ss_c.lock().unwrap().as_ref() {
+                            s.set_confirm(Some(SurfaceConfirm {
+                                title,
+                                reason,
+                                password_refused: pw_refused,
+                                remaining_seconds: rem,
+                            }));
+                            s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 });
             },
         );
@@ -2868,6 +2935,7 @@ pub fn launch_desktop_ui(
     // status transitions, waiting-for-user cues, cursor overlay updates, and replies.
     if let Some(mut ui_rx) = overlay_bridge.take_receiver() {
         let ac_ov = active_confirm.clone();
+        let cancel_ov = overlay_bridge.clone();
         let ui_ov = ui.as_weak();
         let mp_ov = manual_paused.clone();
         let at_ov = active_task.clone();
@@ -2923,7 +2991,9 @@ pub fn launch_desktop_ui(
                         let pw_refused = ctrl.password_refused;
                         let timer_enabled =
                             matches!(ask_action, crate::control::AskAction::WaitTwoSeconds(_));
-                        *ac_ov.lock().unwrap() = Some(PendingAction {
+                        let pending = PendingAction {
+                            ticket: Arc::new(()),
+                            rendered: false,
                             command_text: String::new(),
                             target_hwnd: None,
                             target_title: target_window,
@@ -2933,30 +3003,42 @@ pub fn launch_desktop_ui(
                             confirm_token: None,
                             mcp_reply: None,
                             timer_attested: false,
-                        });
+                        };
+                        let ticket = match PendingAction::admit(&ac_ov, pending) {
+                            Ok(ticket) => ticket,
+                            Err(pending) => {
+                                pending.reject(|rid| cancel_ov.cancel_review(rid));
+                                continue;
+                            }
+                        };
                         at_ov.store(true, Ordering::Release);
                         #[cfg(windows)]
                         let s_c = surf_ov.clone();
                         let conf_c = conf_ov.clone();
+                        let ac_c = ac_ov.clone();
                         let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(c) = conf_c.upgrade() {
-                                c.set_action_timer_enabled(timer_enabled);
-                                if timer_enabled {
-                                    c.set_action_timer_ms(2_000);
+                            PendingAction::render(&ac_c, &ticket, || {
+                                if let Some(c) = conf_c.upgrade() {
+                                    c.set_action_timer_enabled(timer_enabled);
+                                    if timer_enabled {
+                                        c.set_action_timer_ms(2_000);
+                                    }
                                 }
-                            }
-                            #[cfg(windows)]
-                            if let Some(ref s) = s_c {
-                                s.set_confirm(Some(SurfaceConfirm {
-                                    title,
-                                    reason,
-                                    password_refused: pw_refused,
-                                    remaining_seconds: rem,
-                                }));
-                                s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
-                            }
-                            #[cfg(not(windows))]
-                            let _ = (title, reason, pw_refused, rem);
+                                #[cfg(windows)]
+                                if let Some(ref s) = s_c {
+                                    s.set_confirm(Some(SurfaceConfirm {
+                                        title,
+                                        reason,
+                                        password_refused: pw_refused,
+                                        remaining_seconds: rem,
+                                    }));
+                                    s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
+                                    return true;
+                                }
+                                #[cfg(not(windows))]
+                                let _ = (title, reason, pw_refused, rem);
+                                false
+                            });
                         });
                     }
                     UiOverlayEvent::ConfirmClear { presentation_id } => {
@@ -2978,19 +3060,20 @@ pub fn launch_desktop_ui(
                                 )
                             };
                             let conf_c = conf_ov.clone();
-                            let _ = slint::invoke_from_event_loop(move || {
-                                if let Some(c) = conf_c.upgrade() {
-                                    c.set_action_timer_enabled(timer_enabled);
-                                    c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
-                                }
-                            });
+                            let ac_c = ac_ov.clone();
                             #[cfg(windows)]
                             let s_c = surf_ov.clone();
                             let _ = slint::invoke_from_event_loop(move || {
-                                #[cfg(windows)]
-                                if let Some(ref s) = s_c {
-                                    s.set_confirm(None);
-                                }
+                                PendingAction::if_idle(&ac_c, || {
+                                    if let Some(c) = conf_c.upgrade() {
+                                        c.set_action_timer_enabled(timer_enabled);
+                                        c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
+                                    }
+                                    #[cfg(windows)]
+                                    if let Some(ref s) = s_c {
+                                        s.set_confirm(None);
+                                    }
+                                });
                             });
                         }
                     }
@@ -3408,23 +3491,28 @@ pub fn launch_desktop_ui(
                 ActionOutcome::Stopped,
                 Some("Stopped by user".into()),
             );
-            #[cfg(windows)]
-            if let Some(ref s) = surf_h {
-                s.set_confirm(None);
-                s.set_reply(None);
-                s.set_status(
-                    SurfaceState::Stopped,
-                    "Stopped",
-                    "Cancelled immediately. Held keys released.",
-                );
-            }
+            PendingAction::if_idle(&ac_stop, || {
+                #[cfg(windows)]
+                if let Some(ref s) = surf_h {
+                    s.set_confirm(None);
+                    s.set_reply(None);
+                    s.set_status(
+                        SurfaceState::Stopped,
+                        "Stopped",
+                        "Cancelled immediately. Held keys released.",
+                    );
+                }
+            });
             let w = ui_w.clone();
             let cw = conf_stop.clone();
+            let ac_close = ac_stop.clone();
             let ref_fn = refresh.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(c) = cw.upgrade() {
-                    let _ = c.hide();
-                }
+                PendingAction::if_idle(&ac_close, || {
+                    if let Some(c) = cw.upgrade() {
+                        let _ = c.hide();
+                    }
+                });
                 if let Some(ui) = w.upgrade() {
                     ui.set_status_label("Stopped".into());
                     ui.set_mic_on(false);
@@ -3570,10 +3658,9 @@ pub fn launch_desktop_ui(
             super::executor::set_manual_paused(false);
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
-            if let Some(pending) = ac_s.lock().unwrap().take()
-                && let Some((rid, _)) = pending.overlay_review
-            {
-                ov_s.cancel_review(rid);
+            let pending = ac_s.lock().unwrap().take();
+            if let Some(pending) = pending {
+                pending.reject(|rid| ov_s.cancel_review(rid));
             }
             let h = h_s.clone();
             rt_s.spawn(async move {
@@ -3584,14 +3671,16 @@ pub fn launch_desktop_ui(
                 Some(crate::control::SessionState::Ready),
                 &ss.lock().unwrap(),
             ));
-            #[cfg(windows)]
-            if let Some(ref s) = surf_s {
-                s.set_confirm(None);
-                s.set_reply(None);
-                s.set_mic_state(super::state::MicState::Off);
-                s.set_session_label(title.clone());
-                s.set_status(SurfaceState::Idle, "Ready", "");
-            }
+            PendingAction::if_idle(&ac_s, || {
+                #[cfg(windows)]
+                if let Some(ref s) = surf_s {
+                    s.set_confirm(None);
+                    s.set_reply(None);
+                    s.set_mic_state(super::state::MicState::Off);
+                    s.set_session_label(title.clone());
+                    s.set_status(SurfaceState::Idle, "Ready", "");
+                }
+            });
             let w = ui_s.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(u) = w.upgrade() {
@@ -3635,20 +3724,30 @@ pub fn launch_desktop_ui(
                             &cat,
                             pending.controller.password_refused,
                         );
-                        Ok(SurfaceConfirm {
-                            title,
-                            reason,
-                            password_refused: pending.controller.password_refused,
-                            remaining_seconds: pending.controller.remaining_seconds,
-                        })
+                        Ok((
+                            Arc::clone(&pending.ticket),
+                            pending.rendered,
+                            SurfaceConfirm {
+                                title,
+                                reason,
+                                password_refused: pending.controller.password_refused,
+                                remaining_seconds: pending.controller.remaining_seconds,
+                            },
+                        ))
                     }
                 };
                 match update {
-                    Ok(card) => {
-                        if let Some(ref s) = surf_t {
-                            s.set_confirm(Some(card));
-                        }
+                    Ok((ticket, true, card)) => {
+                        PendingAction::render(&ac_t, &ticket, || {
+                            if let Some(ref s) = surf_t {
+                                s.set_confirm(Some(card));
+                                true
+                            } else {
+                                false
+                            }
+                        });
                     }
+                    Ok((_, false, _)) => {}
                     Err(expired) => {
                         if let Some((rid, pid, tx_slot)) = expired.mcp_reply
                             && let Some(tx) = tx_slot.lock().unwrap().take()
@@ -3662,14 +3761,16 @@ pub fn launch_desktop_ui(
                         if let Some((rid, _pid)) = expired.overlay_review {
                             ov_t.cancel_review(rid);
                         }
-                        if let Some(ref s) = surf_t {
-                            s.set_confirm(None);
-                            s.set_status(
-                                SurfaceState::Stopped,
-                                "Denied",
-                                "Confirmation timed out.",
-                            );
-                        }
+                        PendingAction::if_idle(&ac_t, || {
+                            if let Some(ref s) = surf_t {
+                                s.set_confirm(None);
+                                s.set_status(
+                                    SurfaceState::Stopped,
+                                    "Denied",
+                                    "Confirmation timed out.",
+                                );
+                            }
+                        });
                     }
                 }
             },
@@ -3709,6 +3810,9 @@ pub fn launch_desktop_ui(
                 }
                 return;
             }
+            if ac.lock().unwrap().is_some() {
+                return;
+            }
             let req_meta = router_d.lock().unwrap().begin_request();
             let req_gen = req_meta.as_ref().map(|(g, _, _)| *g);
             let my_generation = gen_d.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3729,10 +3833,12 @@ pub fn launch_desktop_ui(
             let ss_bg = ss_d.clone();
             let sp_bg = sp_d.clone();
             let ref_bg = refresh.clone();
-            if let Some(ref s) = surf_h {
-                s.set_confirm(None);
-                s.set_reply(None);
-            }
+            PendingAction::if_idle(&ac, || {
+                if let Some(ref s) = surf_h {
+                    s.set_confirm(None);
+                    s.set_reply(None);
+                }
+            });
             sr_d.lock().unwrap().reset();
             tsf.store(false, Ordering::Release);
             at.store(true, Ordering::Release);
@@ -3844,6 +3950,9 @@ pub fn launch_desktop_ui(
                             target_window,
                             target_hwnd,
                         } => {
+                            if gen_bg.load(Ordering::Acquire) != my_generation {
+                                return;
+                            }
                             let target = TargetFingerprint {
                                 app: target_app,
                                 window_title: target_window.clone(),
@@ -3868,7 +3977,9 @@ pub fn launch_desktop_ui(
                             );
                             let rem = ctrl.remaining_seconds;
                             let pw_refused = ctrl.password_refused;
-                            *ac_bg.lock().unwrap() = Some(PendingAction {
+                            let pending = PendingAction {
+                                ticket: Arc::new(()),
+                                rendered: false,
                                 command_text,
                                 target_hwnd,
                                 target_title: target_window,
@@ -3878,17 +3989,25 @@ pub fn launch_desktop_ui(
                                 confirm_token: None,
                                 mcp_reply: None,
                                 timer_attested: false,
-                            });
+                            };
+                            let Ok(ticket) = PendingAction::admit(&ac_bg, pending) else {
+                                return;
+                            };
                             let _ = &c_bg;
-                            if let Some(ref s) = s_bg {
-                                s.set_confirm(Some(SurfaceConfirm {
-                                    title,
-                                    reason,
-                                    password_refused: pw_refused,
-                                    remaining_seconds: rem,
-                                }));
-                                s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
-                            }
+                            PendingAction::render(&ac_bg, &ticket, || {
+                                if let Some(ref s) = s_bg {
+                                    s.set_confirm(Some(SurfaceConfirm {
+                                        title,
+                                        reason,
+                                        password_refused: pw_refused,
+                                        remaining_seconds: rem,
+                                    }));
+                                    s.set_status(SurfaceState::WaitingConfirmation, "Ask", "");
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
                         }
                     }
                     ref_bg();
@@ -4028,6 +4147,9 @@ pub fn launch_desktop_ui(
             let outcome = {
                 let mut slot = ac.lock().unwrap();
                 if let Some(pending) = slot.as_mut() {
+                    if !pending.rendered {
+                        return;
+                    }
                     let current = pending.controller.target.clone();
                     let mut probe = pending.controller.clone();
                     match probe.try_allow_once_with_physical_gate(&current) {
@@ -4106,11 +4228,15 @@ pub fn launch_desktop_ui(
             HideOnly,
             Notice(String),
         }
-        let action = {
+        let (action, ticket) = {
             let mut slot = ac.lock().unwrap();
             let Some(pending) = slot.as_mut() else {
                 return;
             };
+            if !pending.rendered {
+                return;
+            }
+            let ticket = Arc::clone(&pending.ticket);
             let current = pending.controller.target.clone();
             let attested = pending.timer_attested;
             let token = pending.confirm_token.take();
@@ -4125,7 +4251,7 @@ pub fn launch_desktop_ui(
             } else {
                 pending.controller.try_allow_once_with_physical_gate(&current)
             };
-            match result {
+            let action = match result {
                 Ok(()) => {
                     if let Some((review_id, presentation_id, tx_slot)) = pending.mcp_reply.clone() {
                         *slot = None;
@@ -4147,7 +4273,8 @@ pub fn launch_desktop_ui(
                     }
                 }
                 Err(err) => AllowAction::Notice(err.plain_message().to_string()),
-            }
+            };
+            (action, ticket)
         };
         if !matches!(&action, AllowAction::Notice(_)) {
             let (timer_enabled, timer_ms) = {
@@ -4170,21 +4297,7 @@ pub fn launch_desktop_ui(
                         reason: "approved".into(),
                     });
                 }
-                #[cfg(windows)]
-                if let Some(ref s) = surf_allow {
-                    s.set_confirm(None);
-                    s.set_status(SurfaceState::Acting, "Working…", "");
-                }
-                if let Some(c) = conf_w.upgrade() {
-                    let _ = c.hide();
-                }
-            }
-            AllowAction::Overlay(review_id, presentation_id, token) => {
-                let confirmed = match token {
-                    Some(tok) => ov_allow.confirm_with_token(tok),
-                    None => ov_allow.confirm_if_physical(review_id, presentation_id),
-                };
-                if confirmed {
+                PendingAction::if_idle(&ac, || {
                     #[cfg(windows)]
                     if let Some(ref s) = surf_allow {
                         s.set_confirm(None);
@@ -4193,39 +4306,65 @@ pub fn launch_desktop_ui(
                     if let Some(c) = conf_w.upgrade() {
                         let _ = c.hide();
                     }
+                });
+            }
+            AllowAction::Overlay(review_id, presentation_id, token) => {
+                let confirmed = match token {
+                    Some(tok) => ov_allow.confirm_with_token(tok),
+                    None => ov_allow.confirm_if_physical(review_id, presentation_id),
+                };
+                if confirmed {
+                    PendingAction::if_idle(&ac, || {
+                        #[cfg(windows)]
+                        if let Some(ref s) = surf_allow {
+                            s.set_confirm(None);
+                            s.set_status(SurfaceState::Acting, "Working…", "");
+                        }
+                        if let Some(c) = conf_w.upgrade() {
+                            let _ = c.hide();
+                        }
+                    });
                 } else {
                     let msg = "Try clicking Allow again — physical input check expired or prompt changed.";
-                    #[cfg(windows)]
-                    if let Some(ref s) = surf_allow {
-                        s.set_confirm(Some(SurfaceConfirm {
+                    PendingAction::render(&ac, &ticket, || {
+                        #[cfg(windows)]
+                        if let Some(ref s) = surf_allow {
+                            s.set_confirm(Some(SurfaceConfirm {
                             title: "Try clicking Allow again".into(),
                             reason: msg.into(),
                             password_refused: false,
                             remaining_seconds: 25,
-                        }));
-                    }
-                    if let Some(c) = conf_w.upgrade() {
-                        c.set_decision_notice(msg.into());
-                    }
+                            }));
+                        }
+                        if let Some(c) = conf_w.upgrade() {
+                            c.set_decision_notice(msg.into());
+                        }
+                        true
+                    });
                 }
             }
             #[cfg(windows)]
             AllowAction::Dispatch(cmd, hwnd, title) => {
-                if let Some(ref s) = surf_allow {
-                    s.set_confirm(None);
-                }
-                if let Some(c) = conf_w.upgrade() {
-                    let _ = c.hide();
-                }
+                PendingAction::if_idle(&ac, || {
+                    if let Some(ref s) = surf_allow {
+                        s.set_confirm(None);
+                    }
+                    if let Some(c) = conf_w.upgrade() {
+                        let _ = c.hide();
+                    }
+                });
                 disp_conf(cmd, hwnd, title, true, false);
             }
             #[cfg(not(windows))]
             AllowAction::HideOnly => {
-                if let Some(c) = conf_w.upgrade() {
-                    let _ = c.hide();
-                }
+                PendingAction::if_idle(&ac, || {
+                    if let Some(c) = conf_w.upgrade() {
+                        let _ = c.hide();
+                    }
+                });
             }
             AllowAction::Notice(msg) => {
+                PendingAction::render(&ac, &ticket, || {
                 #[cfg(windows)]
                 if let Some(ref s) = surf_allow {
                     s.set_confirm(Some(SurfaceConfirm {
@@ -4238,6 +4377,8 @@ pub fn launch_desktop_ui(
                 if let Some(c) = conf_w.upgrade() {
                     c.set_decision_notice(msg.into());
                 }
+                true
+                });
             }
         }
     });
@@ -4251,6 +4392,9 @@ pub fn launch_desktop_ui(
     confirm.on_deny_clicked(move || {
         let was_review = {
             let mut slot = ac.lock().unwrap();
+            if slot.as_ref().is_some_and(|pending| !pending.rendered) {
+                return;
+            }
             if let Some(pending) = slot.take() {
                 let mut ctrl = pending.controller;
                 ctrl.deny_via_escape();
@@ -4273,27 +4417,29 @@ pub fn launch_desktop_ui(
                 false
             }
         };
-        if let Some(c) = conf_w.upgrade() {
-            let (timer_enabled, timer_ms) = {
-                let preferences = pr_deny.lock().unwrap();
-                (
-                    preferences.action_timer_enabled,
-                    preferences.action_timer_ms,
-                )
-            };
-            c.set_action_timer_enabled(timer_enabled);
-            c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
-            let _ = c.hide();
-        }
-        #[cfg(windows)]
-        if let Some(ref s) = surf_deny {
-            s.set_confirm(None);
-            if !was_review {
-                s.set_status(SurfaceState::Stopped, "Denied", "Action was denied.");
+        PendingAction::if_idle(&ac, || {
+            if let Some(c) = conf_w.upgrade() {
+                let (timer_enabled, timer_ms) = {
+                    let preferences = pr_deny.lock().unwrap();
+                    (
+                        preferences.action_timer_enabled,
+                        preferences.action_timer_ms,
+                    )
+                };
+                c.set_action_timer_enabled(timer_enabled);
+                c.set_action_timer_ms(timer_ms.clamp(500, 10_000) as i32);
+                let _ = c.hide();
             }
-        }
-        #[cfg(not(windows))]
-        let _ = was_review;
+            #[cfg(windows)]
+            if let Some(ref s) = surf_deny {
+                s.set_confirm(None);
+                if !was_review {
+                    s.set_status(SurfaceState::Stopped, "Denied", "Action was denied.");
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = was_review;
+        });
     });
 
     // Main window button opens the Pill surface with input focused.
@@ -4447,7 +4593,7 @@ pub fn launch_desktop_ui(
                             CredManStore::default(),
                             crate::config::EnvFileStore::new(dd_pf.join("env")),
                         );
-                        let preflight_err = match app_config_for_ui_selection_with_voice(
+                        let voice_config = app_config_for_ui_selection_with_voice(
                             &toml_pf,
                             pid_pf.as_deref(),
                             mid_pf.as_deref(),
@@ -4455,17 +4601,14 @@ pub fn launch_desktop_ui(
                             voice_local,
                             &stt_pf,
                             None,
-                        ) {
-                            Ok(mut cfg) => {
-                                if !voice_local {
-                                    attach_cloud_stt_fallback(&mut cfg, &store);
-                                }
-                                crate::models::routing::preflight_speech_endpoint(&cfg)
-                                    .await
-                                    .err()
+                        )
+                        .map(|mut cfg| {
+                            if !voice_local {
+                                attach_cloud_stt_fallback(&mut cfg, &store);
                             }
-                            Err(_) => None,
-                        };
+                            cfg
+                        });
+                        let preflight_err = preflight_voice_start(voice_config).await.err();
                         let preflight_failed = preflight_err.is_some();
                         let start: Result<(), String> = match preflight_err {
                             Some(err) => Err(err.to_string()),
@@ -5737,10 +5880,9 @@ pub fn launch_desktop_ui(
                 super::executor::set_manual_paused(false);
                 tsf.store(true, Ordering::Release);
                 at.store(false, Ordering::Release);
-                if let Some(pending) = ac_d.lock().unwrap().take()
-                    && let Some((rid, _)) = pending.overlay_review
-                {
-                    ov_d.cancel_review(rid);
+                let pending = ac_d.lock().unwrap().take();
+                if let Some(pending) = pending {
+                    pending.reject(|rid| ov_d.cancel_review(rid));
                 }
                 let h = h_d.clone();
                 rt_d.spawn(async move {
@@ -5765,14 +5907,16 @@ pub fn launch_desktop_ui(
                 }
             }
             #[cfg(windows)]
-            if deleted_active
-                && let Some(ref s) = surf_d
-            {
-                s.set_confirm(None);
-                s.set_reply(None);
-                s.set_mic_state(super::state::MicState::Off);
-                s.set_session_label(title);
-                s.set_status(SurfaceState::Idle, "Ready", "");
+            if deleted_active {
+                PendingAction::if_idle(&ac_d, || {
+                    if let Some(ref s) = surf_d {
+                        s.set_confirm(None);
+                        s.set_reply(None);
+                        s.set_mic_state(super::state::MicState::Off);
+                        s.set_session_label(title);
+                        s.set_status(SurfaceState::Idle, "Ready", "");
+                    }
+                });
             }
         });
     }
@@ -5846,10 +5990,9 @@ pub fn launch_desktop_ui(
             super::executor::set_manual_paused(false);
             tsf.store(true, Ordering::Release);
             at.store(false, Ordering::Release);
-            if let Some(pending) = ac_c.lock().unwrap().take()
-                && let Some((rid, _)) = pending.overlay_review
-            {
-                ov_c.cancel_review(rid);
+            let pending = ac_c.lock().unwrap().take();
+            if let Some(pending) = pending {
+                pending.reject(|rid| ov_c.cancel_review(rid));
             }
             let h = h_c.clone();
             rt_c.spawn(async move {
@@ -5869,14 +6012,16 @@ pub fn launch_desktop_ui(
                 u.set_mic_on(false);
                 u.set_mic_state("Off".into());
             }
-            #[cfg(windows)]
-            if let Some(ref s) = surf_c {
-                s.set_confirm(None);
-                s.set_reply(None);
-                s.set_mic_state(super::state::MicState::Off);
-                s.set_session_label(title);
-                s.set_status(SurfaceState::Idle, "Ready", "");
-            }
+            PendingAction::if_idle(&ac_c, || {
+                #[cfg(windows)]
+                if let Some(ref s) = surf_c {
+                    s.set_confirm(None);
+                    s.set_reply(None);
+                    s.set_mic_state(super::state::MicState::Off);
+                    s.set_session_label(title);
+                    s.set_status(SurfaceState::Idle, "Ready", "");
+                }
+            });
         });
     }
 
@@ -8792,6 +8937,25 @@ mod tests {
         assert!(is_voice_error_text("Local STT connection refused"));
         assert!(is_voice_error_text("WASAPI stream error"));
         assert!(!is_voice_error_text("Action denied by permission gate"));
+    }
+
+    #[tokio::test]
+    async fn voice_start_preserves_invalid_local_endpoint_error() {
+        let config = app_config_for_ui_selection_with_voice(
+            include_str!("../../config/models.toml"),
+            Some("ollama"),
+            Some("test-model"),
+            None,
+            true,
+            "",
+            Some("https://example.com/v1"),
+        );
+        let expected = match &config {
+            Err(crate::models::ModelError::Config(err)) => err.clone(),
+            _ => panic!("expected an invalid local endpoint"),
+        };
+        let error = preflight_voice_start(config).await.unwrap_err();
+        assert!(matches!(error, crate::models::ModelError::Config(err) if err == expected));
     }
 
     #[cfg(windows)]

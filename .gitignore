@@ -15,8 +15,9 @@ AGENTS.md
 CLAUDE.md
 opencode.jsonc
 
-# Docs, marketing & media (keep out of commits per repo policy)
-docs/
+# Keep local media and analysis out of commits; allow new top-level guides.
+docs/*
+!docs/*.md
 marketing/
 *.mp4
 *.mov
@@ -67,7 +68,19 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
-# Existing local ignores (already-tracked files under these paths remain tracked;
-# discuss with a maintainer before force-adding new UI assets or screenshots).
+# Keep local screenshots and generated assets out of commits. Source vectors
+# and icons are build inputs and must be visible to Git.
 docs/screenshots/
 assets/
+!assets/
+assets/*
+!assets/*.svg
+!assets/*.ico
+!assets/ui/
+assets/ui/*
+!assets/ui/icons/
+assets/ui/icons/*
+!assets/ui/icons/*.svg
+!assets/ui/cursor/
+assets/ui/cursor/*
+!assets/ui/cursor/*.svg

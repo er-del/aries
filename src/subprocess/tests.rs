@@ -491,7 +491,7 @@ mod windows {
     async fn semantic_worker_limits_and_oversized_output_rejected() {
         let oversized_frame = OsSupervisor
             .spawn(
-                cmd_config(HelperKind::SemanticWorker, "echo XXXX"),
+                cmd_config(HelperKind::SemanticWorker, "echo XXXX & set /p line="),
                 CancellationToken::new(),
             )
             .await
@@ -502,6 +502,7 @@ mod windows {
                 .expect("oversized frame receive hung"),
             Err(HelperError::LimitExceeded)
         );
+        oversized_frame.cancel();
 
         let mut input_cfg = cmd_config(HelperKind::SemanticWorker, "set /p line=");
         input_cfg.max_input_bytes = 8;
